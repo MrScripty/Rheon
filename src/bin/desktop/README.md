@@ -211,3 +211,25 @@ and optionally `--collision-policy surface` (default `solid`). `--collision-run`
 starts the real default material solver for 180 steps. Import errors fail startup
 instead of silently rendering an uncollidable visual model. These options do not
 replace the interactive controls or imply performance on a GPU.
+
+## Observe an external experiment
+
+`rheon-desktop --live-project /absolute/project/frame.json` opens an optional
+read-only egui view of atomically published experiment previews. It does not
+start the app's simulation worker or accept a learned pressure proposal. The
+normal simulation/archives remain available through Back to simulation.
+
+Publications declare schema_version1, session, sequence, phase, state, label,
+frame, time_s, counts_xyz, extents_m and tracer, with optional pressure and
+pressure_label. Fields are X-fastest at cell centres. Limits are2MiB per regular
+JSON file, counts2–128 per axis, at most65,536cells and latest64publications.
+Tracer/pressure values must be finite and match the complete count product.
+Sessions reset display history; repeated/backward sequences do not advance it.
+Missing/malformed files preserve the last display with a visible error. Running
+producers without new frames for5seconds show an explicit waiting status.
+
+Tracer points and box edges preserve physical aspect ratios. Pressure slices
+use physical cell widths and heights, with Pa units and an explicit producer
+label; a failed learned proposal is not displayed as accepted fluid state.
+Orbit/pan/zoom and retained-frame scrubbing remain available while updates arrive.
+This file is a preview protocol, not an archive/custody or scene-save format.

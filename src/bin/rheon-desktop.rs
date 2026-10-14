@@ -17,6 +17,8 @@ mod history;
 mod identity;
 #[path = "desktop/inspector.rs"]
 mod inspector;
+#[path = "desktop/live_project.rs"]
+mod live_project;
 #[path = "desktop/particle_view.rs"]
 mod particle_view;
 #[path = "desktop/settings.rs"]
@@ -509,6 +511,7 @@ fn run_material(
     result
 }
 struct App {
+    live_project: Option<live_project::LiveProject>,
     archive: archive_view::ArchiveView,
     collision: collision_ui::CollisionControls,
     selected: PressureImplementation,
@@ -552,6 +555,7 @@ impl Default for App {
         let thread_limit = available_threads();
         Self {
             archive: archive_view::ArchiveView::default(),
+            live_project: None,
             collision: collision_ui::CollisionControls::default(),
             selected: PressureImplementation::default(),
             domain_side: 1.0,
@@ -1009,6 +1013,12 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
+        if let Some(live) = self.live_project.as_mut() {
+            if !live.show(ctx) {
+                self.live_project = None;
+            }
+            return;
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.worker.is_some() {
             self.closing = true;
             self.cancel();
@@ -1204,7 +1214,11 @@ fn main() -> eframe::Result {
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([1250.0, 820.0])
-                .with_min_inner_size([900.0, 650.0]),
+                .with_min_inner_size(if std::env::args().any(|arg| arg == "--live-project") {
+                    [500.0, 400.0]
+                } else {
+                    [900.0, 650.0]
+                }),
             ..Default::default()
         },
         Box::new(|cc| {
@@ -1218,6 +1232,13 @@ fn main() -> eframe::Result {
             let mut run = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
+                    "--live-project" => {
+                        let path = args
+                            .next()
+                            .filter(|p| !p.is_empty() && !p.starts_with("--"))
+                            .ok_or("--live-project requires a frame publication path")?;
+                        app.live_project = Some(live_project::LiveProject::new(path.into()));
+                    }
                     "--collision-mesh" => {
                         app.collision.path = args
                             .next()
@@ -1240,6 +1261,9 @@ fn main() -> eframe::Result {
                 app.collision
                     .apply(app.domain_side)
                     .map_err(std::io::Error::other)?;
+            }
+            if run && app.live_project.is_some() {
+                return Err("External observation cannot launch a collision simulation".into());
             }
             if run {
                 app.start(false);
