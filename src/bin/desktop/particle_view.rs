@@ -188,7 +188,11 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("rheon-particle-view-{}.sqlite", std::process::id()));
         let mut writer = inspector
-            .begin(&sim, &path, rheon::recording::RecordingLimits::default())
+            .begin(
+                &sim,
+                Some(&path),
+                rheon::recording::RecordingLimits::default(),
+            )
             .unwrap();
         let mut view = ParticleView::default();
         view.refresh(&inspector);

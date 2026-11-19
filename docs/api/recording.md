@@ -19,9 +19,30 @@ Canonical storage is **SQLite with indexed metadata and contiguous binary field
 BLOBs, one row per field per step**; no per-cell SQL rows, compression or quantization.
 CSV is an explicit sample/particle export. Selection loads and hashes a complete
 bounded publication; efficient spatial subsets/field-only verified reads/time-series
-scans are not implemented. Append is synchronous FULL/DELETE-journal I/O. See the
+scans are not implemented. Disk append is synchronous FULL/DELETE-journal I/O. See the
 [measured storage decision](../plans/recorded-carrier-inspection/reports/storage-decision.md)
 for32³/64³ file size, latency, process RSS and host/cache qualification.
+
+## RAM-only storage
+
+`StepRecorder::in_memory(run, limits)` uses the same SQLite schema, transactions,
+field values, limits and lifecycle in an in-memory database. It creates no
+recording files and keeps temporary SQLite work in memory. The database byte cap
+limits database pages; rollback journal, selected-publication copies and allocator
+overhead use additional RAM. Disk creation and cold reopening retain their
+existing contracts and version 1 file format.
+
+`StepRecorder::reader()` returns a live reader of the same store. It serializes
+complete reads and appends through one connection, so UI selection cannot observe
+partial publications. A long audit or selection can delay the writer. Reader
+handles keep a RAM database alive after the worker/recorder ends; releasing the
+last handle releases it. RAM data cannot be cold reopened after app close.
+`path()` returns the marker `:memory:` for RAM recordings, not a filesystem path.
+
+The desktop defaults to **Numerical history storage → RAM only**; **Disk archive**
+is an explicit choice. Both modes support timeline scrubbing, numerical inspection
+and explicit VTK/CSV export. Preview images always use a separate RAM history
+budget. Neither storage choice changes physical sampling or solver behavior.
 
 ## Material field authority
 

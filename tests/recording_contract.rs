@@ -86,6 +86,113 @@ fn bits_equal(a: &[FluidParticle], b: &[FluidParticle]) {
     }
 }
 #[test]
+fn ram_history_matches_disk_and_survives_the_writer_for_selection_and_export() {
+    let mut sim = simulation();
+    let p = path("ram-parity");
+    let limits = RecordingLimits::default();
+    let metadata = run(&sim);
+    let mut ram = StepRecorder::in_memory(metadata.clone(), limits).unwrap();
+    let reader = ram.reader().unwrap();
+    let mut disk = StepRecorder::create(&p, metadata.clone(), limits).unwrap();
+    append(&mut ram, &sim, None);
+    append(&mut disk, &sim, None);
+    for _ in 0..3 {
+        let report = sim.step(controls().requested_dt, None, || false).unwrap();
+        append(&mut ram, &sim, Some(report));
+        append(&mut disk, &sim, Some(report));
+        // A previously opened RAM reader sees each newly committed step.
+        assert_eq!(reader.count().unwrap(), ram.recorded_count());
+        assert_eq!(
+            reader.select_generation(sim.generation()).unwrap().time,
+            sim.time()
+        );
+    }
+    ram.finish("completed", "all accepted steps retained", Some(3))
+        .unwrap();
+    disk.finish("completed", "all accepted steps retained", Some(3))
+        .unwrap();
+    drop(ram);
+    drop(disk);
+    drop(sim);
+    let cold = RecordingReader::open(&p, limits).unwrap();
+    reader.verify().unwrap();
+    assert_eq!(reader.run(), &metadata);
+    assert_eq!(reader.status().unwrap(), cold.status().unwrap());
+    for ordinal in [3, 0, 2, 1] {
+        let a = reader.select(ordinal).unwrap();
+        let b = cold.select(ordinal).unwrap();
+        assert_eq!(a.generation, b.generation);
+        assert_eq!(a.time.to_bits(), b.time.to_bits());
+        assert_eq!(a.dt, b.dt);
+        assert_eq!(a.controls, b.controls);
+        assert_eq!(a.fields, b.fields);
+        let material = RecordedMaterial::decode(&a).unwrap();
+        let mut vtk = Vec::new();
+        write_particles_vtp(
+            &mut vtk,
+            &metadata.identity,
+            a.generation,
+            a.time,
+            &material.particles,
+            None,
+        )
+        .unwrap();
+        assert!(!vtk.is_empty());
+    }
+    drop(cold);
+    clean(p);
+}
+
+#[test]
+fn ram_storage_exhaustion_preserves_the_committed_prefix() {
+    let mut sim = simulation();
+    let limits = RecordingLimits {
+        max_database_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    let mut writer = StepRecorder::in_memory(run(&sim), limits).unwrap();
+    let reader = writer.reader().unwrap();
+    append(&mut writer, &sim, None);
+    let error = loop {
+        let report = sim.step(controls().requested_dt, None, || false).unwrap();
+        let step = material_publication(
+            &sim,
+            Some(report),
+            Some(controls()),
+            writer.recorded_count(),
+            limits.max_record_bytes,
+        )
+        .unwrap();
+        if let Err(error) = writer.append(&step) {
+            break error;
+        }
+        assert!(
+            writer.recorded_count() < 100,
+            "RAM page budget was not enforced"
+        );
+    };
+    assert!(matches!(error, RecordingError::Sqlite(_)));
+    let retained = reader.count().unwrap();
+    assert_eq!(retained, writer.recorded_count());
+    assert!(retained > 0);
+    writer
+        .finish(
+            "failed",
+            "RAM recording budget reached",
+            Some(sim.generation()),
+        )
+        .unwrap();
+    drop(writer);
+    reader.verify().unwrap();
+    assert_eq!(reader.status().unwrap().outcome, "failed");
+    assert_eq!(
+        reader.select(retained - 1).unwrap().generation,
+        retained as u64 - 1
+    );
+    assert!(reader.select(retained).is_err());
+}
+
+#[test]
 fn exact_round_trip_selected_step_units_times_identity_and_existing_vtk_contract() {
     let mut sim = simulation();
     let p = path("roundtrip");

@@ -90,7 +90,7 @@ mod tests {
         .unwrap();
         let live = Inspector::default();
         let limits = RecordingLimits::default();
-        let mut writer = live.begin_carrier(&sim, &path, limits).unwrap();
+        let mut writer = live.begin_carrier(&sim, Some(&path), limits).unwrap();
         let source = SmokeSource {
             lower: [-1.9, 3.1, 5.1],
             upper: [-1.6, 3.7, 6.1],

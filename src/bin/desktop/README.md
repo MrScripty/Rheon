@@ -2,13 +2,14 @@
 
 Run `cargo run --locked --release --features desktop --bin rheon-desktop`.
 The desktop keeps the existing CPU solver and egui/eframe renderer. It displays
-perspective voxel concentration surfaces, the rotating emitter, the unit box
-and sampled worker positions. Surface threshold changes only the preview.
+transparent pressure-colored voxel volumes, the rotating emitter, the unit box
+and sampled worker positions. Occupancy threshold changes only the preview.
 
 The default material scene uses water, a 1 m cube, initial vacuum and Earth
-gravity. Domain, Fluid material, Emitter, Simulation, CPU workers, Viewport,
+gravity. Domain, Fluid material, Emitter, Simulation physics, Preview quality,
+Numerical history storage, CPU workers, Viewport,
 Diagnostics and Results have independently collapsible sections. Material controls
-run the bounded particle preview; Simulation can select the original carrier
+run the bounded particle preview; Simulation physics can select the original carrier
 mode for pressure-solver comparisons. Source sizes and positions are in metres.
 See [physical units and material model limits](../../../docs/material-fluids.md).
 
@@ -33,6 +34,34 @@ ordinary wheel events. Native pinch/rotate gestures work when supplied by the OS
 Mouse navigation retains Blender's middle-drag and Shift-pan conventions;
 left-drag offers the same controls for touchpads without a middle button.
 
+## Pressure colors and transparency
+
+Every displayed occupied sample participates in the pressure volume, including
+enclosed voxels. Samples blend from back to front so internal clusters remain
+visible. **Viewport & navigation → Volume opacity** adjusts transparency;
+opacity accounts for estimated occupied depth to keep sparse jets visible.
+The viewport renders every stored voxel at its native position, including
+previews above 48³. It applies no further grid downsampling. Camera-facing samples
+approximate a volume; they are not reconstructed solid voxel surfaces. Dense
+high-resolution frames require more renderer memory and time; the preview RAM
+budget excludes cached geometry and renderer allocations.
+
+The **Pressure (Pa)** legend shares the volume's blue/cyan/green/yellow/red
+palette, labels low, middle and high physical pressures, and normalizes over
+the displayed samples for each selected frame and occupancy threshold. Uniform
+pressure uses the middle color and a uniform-pressure label; an empty view says
+there are no visible voxels. Colors across different frames can represent
+different pressures, so compare their legend values. Transparency blends colors
+with deeper samples and the background; the legend shows unblended colors.
+
+Carrier frames capture fixed-box projection pressure immediately after an
+accepted step, relative to the solver's zero gauge. Material frames recompute
+pressure at accepted particle positions using the solver's density kernel and
+material equation of state. Gas pressure is absolute; liquid pressure is the
+nonnegative reduced-stiffness preview pressure. Pressure remains separate from
+occupancy and emitter pressure heads. Pressure at a pooled voxel comes from its
+strongest occupancy contributor, with higher-pressure ties preserving peaks.
+
 ## Ownership and live results
 
 The desktop owns one joinable worker, an immutable run request, and a scoped
@@ -43,6 +72,7 @@ does not hold that lock or borrow simulation fields. Cancellation/failure leaves
 accepted frames available. Close cancels and waits for the worker; Drop joins
 as a backstop. New runs replace the previous timeline after worker startup succeeds.
 
+<<<<<<< Updated upstream
 History defaults to a 96 MiB preview-payload/metadata budget; the Simulation
 section allows up to 4096 MiB. Numerical density and preview resolution have
 independent controls. New physical sampling/density requests support at most
@@ -71,8 +101,43 @@ allocations are fallible and bounded. See [density and resource contracts](../..
 Simulation arrays, recording, renderer/UI/GPU/allocator overhead, thread stacks
 and process RSS are separate; these are payload/work estimates, not RSS or
 elapsed-time guarantees.
+=======
+Preview history defaults to a 96 MiB payload and metadata budget;
+**Preview quality (appearance only)** allows selecting up to 65,536 MiB. Material preview requests support up to 512³
+cells with one occupancy byte and one linearly quantized pressure byte, plus
+physical pressure endpoints per frame. Both fields count against the history
+budget. **Stored and displayed** reports the actual resolution; a visible message
+explains any budget-driven reduction. Increase preview RAM or reduce simulation
+steps to retain the requested resolution. New settings require a new run.
+Carrier previews max-pool concentration over source cells;
+material previews splat physical parcels. The sidebar reports actual stored
+resolution and planned bytes for a single track before starting; comparisons
+share the same preview budget across both tracks. Long runs reduce resolution to
+fit the selected budget while retaining every accepted step. This is a visualization rather
+than a retained full-resolution numerical checkpoint. Simulation budgets,
+allocator overhead, thread stacks, transient particle-pressure samples, renderer
+meshes and process RSS are separate.
+>>>>>>> Stashed changes
 
-`viewport.rs` owns only camera, display settings and cached surface geometry.
+**Simulation physics → Particle sampling / side** controls physical particle
+spacing (longest domain side divided by the sample count). More samples change
+the numerical problem. **Preview quality → Preview voxels / side** controls only
+the image derived from those particles. In carrier mode, **Solver cells / side**
+controls the physical grid and the requested preview grid together. Liquid solver
+stiffness, time step and maximum particle count are physics controls.
+
+**Numerical history storage** defaults to **RAM only**. All accepted numerical
+publications remain selectable and exportable without creating a recording
+directory, database, journal or temporary file. Reset, a successful new run or app
+close releases the history; explicit VTK/CSV exports still write requested files.
+**Disk archive** retains the existing persistent SQLite path and cold reopen
+workflow. The numerical RAM/disk budget applies per track and is separate from
+the preview RAM budget. Both modes keep every accepted publication and stop the
+worker at storage limits, preserving the committed prefix. SQLite journal,
+allocator and solver overhead are outside those budgets. See the
+[recording API](../../../docs/api/recording.md) for lifecycle and field contracts.
+
+`viewport.rs` owns only camera, display settings and cached volume geometry.
 Scrubbing holds the selected accepted step while new steps arrive; Follow live
 returns to the newest step and current solver track. Playback uses recorded
 simulation timestamps and an adjustable speed. Solver comparisons retain
@@ -102,8 +167,8 @@ core compiles these probes away.
 
 ## Work coverage and batching
 
-Blue voxels visualize appearance concentration in carrier fluid; clear cells
-still belong to the pressure domain. Tracer interpolation skips provably zero
+Occupied voxels visualize pressure within appearance concentration in carrier
+fluid; clear cells still belong to the pressure domain. Tracer interpolation skips provably zero
 regions using exact donor support, expanded by velocity-bounded displacement
 and interpolation support. It does not threshold small concentrations or crop
 the pressure boundary to the display. The accepted frame records its actual
@@ -151,13 +216,17 @@ Desktop tests exercise the actual egui input path for primary-drag orbit/pan/zoo
 without Alt and native touchpad scroll/pinch. A gated real worker proves that
 accepted frames appear before join and scrubbing survives background work.
 History tests check adaptive long-run budgets and ordered publication.
+Pressure tests check carrier capture in pascals, initial gas snapshots,
+quantization, signed/zero/uniform ranges, enclosed volume samples, bounded mesh
+native-resolution geometry, transparency changes and legend updates through the actual egui renderer.
+An analytic gas fixture checks accepted pressure sampling after cancellation.
 Emitter contracts check vertical-axis rotation, both projected jets, bounded
 concentration, invalid-input/cancellation rollback and retry. Observation tests
 check actual worker coordinates, idle cleanup, thread-local ownership and
 bitwise equality with unobserved simulation. Existing numerical and parallel
 contracts remain applicable to both preserved pressure implementations.
 
-Local verification on 2026-10-12: 361 tests passed in the full release desktop
+Prior verification on 2026-10-12: 361 tests passed in the full release desktop
 suite, including the material pressure-energy and floor-rebound regressions,
 particle thread-count replay and real 256³ preview capture. Focused core-only
 pressure-energy and floor-rebound regressions also passed.
@@ -231,9 +300,19 @@ and optionally `--collision-policy surface` (default `solid`). `--collision-run`
 starts the real default material solver for 180 steps. Import errors fail startup
 instead of silently rendering an uncollidable visual model. These options do not
 replace the interactive controls or imply performance on a GPU.
+<<<<<<< Updated upstream
 
 ## Native / trained AI comparison
 
 Use **Compare Rheon / trained AI** or the dedicated `rheon-ai-compare` binary for
 fresh paired water simulations, native warm-up and a signed voxel error legend.
 See [deployment, context, controls and diagnostic limits](../../../docs/ai-pressure-comparison.md).
+=======
+Pressure-volume verification on 2026-10-12: the full release desktop feature
+suite passed, followed by all 25 desktop tests after final opacity and gas
+capture checks. The analytic accepted-pressure test also passed without default
+features. Desktop and core-only all-target Clippy passed with warnings denied;
+formatting, diff checks and the release desktop build passed. A native Linux
+run displayed transparent internal samples and the uniform-zero-pressure
+legend for the default emitted-water scene.
+>>>>>>> Stashed changes

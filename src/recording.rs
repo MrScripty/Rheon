@@ -1,4 +1,4 @@
-//! Disk-backed accepted publications. Version 1 is native, local, single-writer,
+//! RAM or disk-backed accepted publications. Version 1 is native, local, single-writer,
 //! keep-all/stop-at-limit storage. This preserves inspection fields, not complete
 //! integrator state. See `docs/api/recording.md` for the SQLite consumer contract.
 mod carrier;
@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fmt, fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -320,7 +321,7 @@ pub struct RecordingStatus {
 /// Exclusive fresh archive owner. Append failures poison admission; never retry
 /// an uncertain publication on this writer. Drop deliberately leaves `active`.
 pub struct StepRecorder {
-    connection: Connection,
+    connection: Arc<Mutex<Connection>>,
     path: PathBuf,
     run: RecordingRun,
     limits: RecordingLimits,
@@ -350,6 +351,24 @@ impl StepRecorder {
             .open(path)?;
         file.sync_all()?;
         let connection = connect(path, limits)?;
+        Self::initialize(connection, path.to_owned(), run, limits)
+    }
+    /// Keep the complete recording in RAM. No database, journal or temporary
+    /// file is created. Reader handles keep it alive after the writer ends.
+    pub fn in_memory(run: RecordingRun, limits: RecordingLimits) -> Result<Self, RecordingError> {
+        limits.validate()?;
+        run.validate()?;
+        let connection = Connection::open_in_memory()?;
+        configure(&connection, limits)?;
+        connection.execute_batch("PRAGMA temp_store=MEMORY;")?;
+        Self::initialize(connection, PathBuf::from(":memory:"), run, limits)
+    }
+    fn initialize(
+        connection: Connection,
+        path: PathBuf,
+        run: RecordingRun,
+        limits: RecordingLimits,
+    ) -> Result<Self, RecordingError> {
         connection.pragma_update(None, "page_size", PAGE_BYTES)?;
         let pages = limits.max_database_bytes / PAGE_BYTES;
         connection.pragma_update(None, "max_page_count", pages)?;
@@ -387,8 +406,8 @@ impl StepRecorder {
         )?;
         connection.execute_batch("COMMIT")?;
         Ok(Self {
-            connection,
-            path: path.to_owned(),
+            connection: Arc::new(Mutex::new(connection)),
+            path,
             run,
             limits,
             count: 0,
@@ -396,6 +415,19 @@ impl StepRecorder {
             state: WriterState::Open,
         })
     }
+    /// A live read handle to the same store. Reads and appends serialize on one
+    /// connection; each selection sees one complete committed publication.
+    pub fn reader(&self) -> Result<RecordingReader, RecordingError> {
+        let reader = RecordingReader {
+            connection: Arc::clone(&self.connection),
+            run: self.run.clone(),
+            limits: self.limits,
+            recorded_limits: self.limits,
+        };
+        reader.verify()?;
+        Ok(reader)
+    }
+    /// Disk path, or `:memory:` for a volatile recording.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -447,7 +479,8 @@ impl StepRecorder {
             return Err(RecordingError::Invalid("unrecorded initial steps"));
         }
         let digest = step.digest(&self.run.digest(self.limits));
-        let tx = self.connection.transaction()?;
+        let mut connection = lock_connection(&self.connection)?;
+        let tx = connection.transaction()?;
         tx.execute(
             "INSERT INTO steps VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
@@ -518,8 +551,8 @@ impl StepRecorder {
         // Once durable reconciliation or publication is attempted, never admit
         // another append or retry a terminal write on a guessed outcome.
         self.state = WriterState::TerminalAttempted;
-        let tail: Option<Vec<u8>> = self
-            .connection
+        let connection = lock_connection(&self.connection)?;
+        let tail: Option<Vec<u8>> = connection
             .query_row(
                 "SELECT generation FROM steps ORDER BY ordinal DESC LIMIT 1",
                 [],
@@ -534,7 +567,7 @@ impl StepRecorder {
                 ));
             }
         }
-        let changed=self.connection.execute("UPDATE lifecycle SET outcome=?1,detail=?2,accepted_generation=?3,digest=?4 WHERE id=1 AND outcome='active'",params![outcome,detail,accepted_generation.map(u64::to_le_bytes).as_ref().map(|b|b.as_slice()),status_digest(&self.run.digest(self.limits),outcome,detail,accepted_generation)])?;
+        let changed=connection.execute("UPDATE lifecycle SET outcome=?1,detail=?2,accepted_generation=?3,digest=?4 WHERE id=1 AND outcome='active'",params![outcome,detail,accepted_generation.map(u64::to_le_bytes).as_ref().map(|b|b.as_slice()),status_digest(&self.run.digest(self.limits),outcome,detail,accepted_generation)])?;
         if changed != 1 {
             return Err(RecordingError::Closed);
         }
@@ -545,7 +578,7 @@ impl StepRecorder {
 /// Indexed reader. Retains metadata and a connection, never an in-memory step
 /// index or unbounded frame cache. Each selection returns one bounded record.
 pub struct RecordingReader {
-    connection: Connection,
+    connection: Arc<Mutex<Connection>>,
     run: RecordingRun,
     limits: RecordingLimits,
     recorded_limits: RecordingLimits,
@@ -595,7 +628,7 @@ impl RecordingReader {
             return Err(RecordingError::Limit("recorded database bytes"));
         }
         let reader = Self {
-            connection,
+            connection: Arc::new(Mutex::new(connection)),
             run,
             limits,
             recorded_limits,
@@ -611,7 +644,10 @@ impl RecordingReader {
         self.recorded_limits
     }
     pub fn count(&self) -> Result<usize, RecordingError> {
-        let (n, last, first): (i64, Option<i64>, Option<i64>) = self.connection.query_row(
+        self.count_on(&*lock_connection(&self.connection)?)
+    }
+    fn count_on(&self, connection: &Connection) -> Result<usize, RecordingError> {
+        let (n, last, first): (i64, Option<i64>, Option<i64>) = connection.query_row(
             "SELECT count(*),max(ordinal),min(ordinal) FROM steps",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -630,8 +666,11 @@ impl RecordingReader {
         Ok(n)
     }
     pub fn status(&self) -> Result<RecordingStatus, RecordingError> {
-        let (outcome, detail, g, expected): (String, String, Option<Vec<u8>>, Vec<u8>) =
-            self.connection.query_row(
+        self.status_on(&*lock_connection(&self.connection)?)
+    }
+    fn status_on(&self, connection: &Connection) -> Result<RecordingStatus, RecordingError> {
+        let (outcome, detail, g, expected): (String, String, Option<Vec<u8>>, Vec<u8>) = connection
+            .query_row(
                 "SELECT outcome,detail,accepted_generation,digest FROM lifecycle WHERE id=1",
                 [],
                 |r| {
@@ -665,8 +704,7 @@ impl RecordingReader {
         })
     }
     pub fn select_generation(&self, generation: u64) -> Result<RecordedStep, RecordingError> {
-        let ordinal: Option<i64> = self
-            .connection
+        let ordinal: Option<i64> = lock_connection(&self.connection)?
             .query_row(
                 "SELECT ordinal FROM steps WHERE generation=?1",
                 [generation.to_le_bytes().as_slice()],
@@ -682,13 +720,18 @@ impl RecordingReader {
     }
     pub fn select(&self, ordinal: usize) -> Result<RecordedStep, RecordingError> {
         // A read transaction binds row metadata and all fields to one publication.
-        let _transaction = self.connection.unchecked_transaction()?;
-        self.select_record(ordinal)
+        let connection = lock_connection(&self.connection)?;
+        let _transaction = connection.unchecked_transaction()?;
+        self.select_record(&connection, ordinal)
     }
-    fn select_record(&self, ordinal: usize) -> Result<RecordedStep, RecordingError> {
-        self.verify_header()?;
+    fn select_record(
+        &self,
+        connection: &Connection,
+        ordinal: usize,
+    ) -> Result<RecordedStep, RecordingError> {
+        self.verify_header(connection)?;
         let ordinal_i64 = i64::try_from(ordinal).map_err(|_| RecordingError::Missing(ordinal))?;
-        let metadata=self.connection.query_row("SELECT generation,time,dt,stage,controls,field_count,payload_bytes,digest FROM steps WHERE ordinal=?1",[ordinal_i64],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Option<Vec<u8>>>(2)?,r.get::<_,i64>(3)?,bounded_text(r,4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,Vec<u8>>(7)?))).optional()?.ok_or(RecordingError::Missing(ordinal))?;
+        let metadata=connection.query_row("SELECT generation,time,dt,stage,controls,field_count,payload_bytes,digest FROM steps WHERE ordinal=?1",[ordinal_i64],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Option<Vec<u8>>>(2)?,r.get::<_,i64>(3)?,bounded_text(r,4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,Vec<u8>>(7)?))).optional()?.ok_or(RecordingError::Missing(ordinal))?;
         let (g, t, dt, stage, controls, count, bytes, expected) = metadata;
         if !(1..=MAX_FIELDS as i64).contains(&count)
             || bytes < 0
@@ -700,7 +743,7 @@ impl RecordingReader {
         {
             return Err(RecordingError::Limit("record payload/fields"));
         }
-        let aggregate:(i64,i64)=self.connection.query_row("SELECT count(*),coalesce(sum(length(data)+length(CAST(name AS BLOB))+length(CAST(units AS BLOB))+length(CAST(association AS BLOB))+length(CAST(stage AS BLOB))+length(CAST(scalar_type AS BLOB))),0) FROM fields WHERE ordinal=?1",[ordinal_i64],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let aggregate:(i64,i64)=connection.query_row("SELECT count(*),coalesce(sum(length(data)+length(CAST(name AS BLOB))+length(CAST(units AS BLOB))+length(CAST(association AS BLOB))+length(CAST(stage AS BLOB))+length(CAST(scalar_type AS BLOB))),0) FROM fields WHERE ordinal=?1",[ordinal_i64],|r|Ok((r.get(0)?,r.get(1)?)))?;
         if aggregate.0 != count || aggregate.1.checked_add(controls.len() as i64) != Some(bytes) {
             return Err(RecordingError::Integrity("field inventory"));
         }
@@ -708,7 +751,7 @@ impl RecordingReader {
         fields
             .try_reserve_exact(count as usize)
             .map_err(|_| RecordingError::Limit("allocation"))?;
-        let mut query=self.connection.prepare("SELECT field_index,name,units,association,stage,evaluation_time,dimensions,components,scalar_type,data FROM fields WHERE ordinal=?1 ORDER BY field_index")?;
+        let mut query=connection.prepare("SELECT field_index,name,units,association,stage,evaluation_time,dimensions,components,scalar_type,data FROM fields WHERE ordinal=?1 ORDER BY field_index")?;
         let mut rows = query.query([ordinal_i64])?;
         while let Some(r) = rows.next()? {
             if r.get::<_, i64>(0)? != fields.len() as i64 {
@@ -771,15 +814,14 @@ impl RecordingReader {
         // The inventory, fields and terminal tail must describe the same database
         // snapshot even if a producer is still active. A full audit may block
         // its writer; callers should pause the producer for long archives.
-        let _transaction = self.connection.unchecked_transaction()?;
-        self.verify_header()?;
-        let result: String = self
-            .connection
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        let connection = lock_connection(&self.connection)?;
+        let _transaction = connection.unchecked_transaction()?;
+        self.verify_header(&connection)?;
+        let result: String = connection.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if result != "ok" {
             return Err(RecordingError::Integrity("SQLite integrity_check"));
         }
-        let foreign_key_failure: bool = self.connection.query_row(
+        let foreign_key_failure: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
             [],
             |r| r.get(0),
@@ -788,9 +830,9 @@ impl RecordingReader {
             return Err(RecordingError::Integrity("orphan fields"));
         }
         let mut last: Option<(u64, f64)> = None;
-        let n = self.count()?;
+        let n = self.count_on(&connection)?;
         for ordinal in 0..n {
-            let s = self.select_record(ordinal)?;
+            let s = self.select_record(&connection, ordinal)?;
             if let Some((g, t)) = last {
                 if g.checked_add(1) != Some(s.generation)
                     || s.time <= t
@@ -805,7 +847,7 @@ impl RecordingReader {
             }
             last = Some((s.generation, s.time));
         }
-        let status = self.status()?;
+        let status = self.status_on(&connection)?;
         if status.outcome != "active"
             && last.is_some_and(|(generation, _)| {
                 status
@@ -824,6 +866,7 @@ impl RecordingReader {
         }
         Ok(())
     }
+<<<<<<< Updated upstream
     fn verify_header(&self) -> Result<(), RecordingError> {
         let application: i64 = self
             .connection
@@ -834,16 +877,19 @@ impl RecordingReader {
         let version: i64 = self
             .connection
             .pragma_query_value(None, "user_version", |r| r.get(0))?;
+=======
+    fn verify_header(&self, connection: &Connection) -> Result<(), RecordingError> {
+        let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+>>>>>>> Stashed changes
         if version != VERSION {
             return Err(RecordingError::Unsupported("archive version"));
         }
-        let actual = read_run(&self.connection)?;
-        let limits = read_limits(&self.connection)?;
+        let actual = read_run(connection)?;
+        let limits = read_limits(connection)?;
         let (expected, retention): (Vec<u8>, String) =
-            self.connection
-                .query_row("SELECT digest,retention FROM run WHERE id=1", [], |r| {
-                    Ok((r.get(0)?, bounded_text(r, 1)?))
-                })?;
+            connection.query_row("SELECT digest,retention FROM run WHERE id=1", [], |r| {
+                Ok((r.get(0)?, bounded_text(r, 1)?))
+            })?;
         if retention != "keep_all_stop" {
             return Err(RecordingError::Unsupported("retention"));
         }
@@ -860,6 +906,10 @@ impl RecordingReader {
 fn connect(path: &Path, limits: RecordingLimits) -> Result<Connection, RecordingError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
     let c = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    configure(&c, limits)?;
+    Ok(c)
+}
+fn configure(c: &Connection, limits: RecordingLimits) -> Result<(), RecordingError> {
     c.busy_timeout(Duration::from_millis(250))?;
     // Bounded page cache per connection; no memory mapped copy of the archive.
     c.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")?;
@@ -868,7 +918,14 @@ fn connect(path: &Path, limits: RecordingLimits) -> Result<Connection, Recording
         i32::try_from(limits.max_record_bytes + 4 * MAX_TEXT)
             .map_err(|_| RecordingError::Limit("SQLite length"))?,
     )?;
-    Ok(c)
+    Ok(())
+}
+fn lock_connection(
+    connection: &Mutex<Connection>,
+) -> Result<MutexGuard<'_, Connection>, RecordingError> {
+    connection
+        .lock()
+        .map_err(|_| RecordingError::Invalid("recording owner failed"))
 }
 fn read_run(c: &Connection) -> Result<RecordingRun, RecordingError> {
     let (id, revision, solver, configuration, geometry, provenance): (

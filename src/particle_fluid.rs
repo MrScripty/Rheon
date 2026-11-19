@@ -373,6 +373,34 @@ impl ParticleFluidSimulation {
     pub fn particle_spacing(&self) -> f64 {
         self.spacing
     }
+    /// Visit accepted particles and their pressure in pascals at their current
+    /// positions. Rebuilds only neighbor scratch; accepted state and clock are
+    /// untouched, including after a failed/cancelled step. Uses the same density
+    /// kernel and material equation of state as the force calculation.
+    pub fn visit_particle_pressures(
+        &mut self,
+        mut visit: impl FnMut(&FluidParticle, f64),
+    ) -> Result<(), ParticleFluidError> {
+        self.heads.fill(NONE);
+        for (i, p) in self.accepted.iter().enumerate() {
+            let bin = cell(p.position, &self.grid, self.support, self.bins);
+            self.next[i] = self.heads[bin];
+            self.heads[bin] = i;
+        }
+        let neighborhood = ParticleNeighborhood {
+            particles: &self.accepted,
+            grid: &self.grid,
+            support: self.support,
+            bins: self.bins,
+            heads: &self.heads,
+            next: &self.next,
+        };
+        for p in &self.accepted {
+            let t = neighborhood.thermodynamic(p, self.config)?;
+            visit(p, t.pressure);
+        }
+        Ok(())
+    }
     /// Coordinates and velocities are physical metres and metres/second.
     /// A failed step retains accepted particles, source credits and clock.
     pub fn step(
@@ -573,6 +601,14 @@ impl ParticleFluidSimulation {
         let next = &self.next;
         let bins = self.bins;
         let count = particles.len();
+        let neighborhood = ParticleNeighborhood {
+            particles,
+            grid,
+            support: h,
+            bins,
+            heads,
+            next,
+        };
         for lower in (0..count).step_by(16384) {
             if cancel() {
                 return Err(ParticleFluidError::Cancelled);
@@ -588,30 +624,7 @@ impl ParticleFluidSimulation {
                         let i = lower + start + local;
                         let p = particles[i];
                         probe.visit(coordinate(p.position, grid));
-                        let mut volume_density = 0.0;
-                        neighbors(p.position, grid, h, bins, heads, next, |j| {
-                            let q = particles[j];
-                            let r2 = (0..3)
-                                .map(|d| (p.position[d] - q.position[d]).powi(2))
-                                .sum::<f64>();
-                            if r2 < h2 {
-                                volume_density += q.mass / materials[q.material as usize].density
-                                    * poly
-                                    * (h2 - r2).powi(3);
-                            }
-                        });
-                        // Reference-volume density avoids interpreting a heavy
-                        // neighboring material's mass as this particle's material.
-                        let m = materials[p.material as usize];
-                        t.density = m.density * volume_density.max(0.05);
-                        t.pressure = m.pressure(
-                            t.density,
-                            p.temperature_kelvin,
-                            self.config.liquid_sound_speed,
-                        );
-                        if !t.density.is_finite() || !t.pressure.is_finite() {
-                            return Err(ParticleFluidError::ArithmeticFailure);
-                        }
+                        *t = neighborhood.thermodynamic(&p, self.config)?;
                     }
                     Ok(())
                 },
@@ -850,6 +863,53 @@ impl ParticleFluidSimulation {
             max_pressure,
             mean_temperature_kelvin: mean_temperature,
         })
+    }
+}
+struct ParticleNeighborhood<'a> {
+    particles: &'a [FluidParticle],
+    grid: &'a GridGeometry,
+    support: f64,
+    bins: [usize; 3],
+    heads: &'a [usize],
+    next: &'a [usize],
+}
+impl ParticleNeighborhood<'_> {
+    fn thermodynamic(
+        &self,
+        p: &FluidParticle,
+        config: ParticleFluidConfig,
+    ) -> Result<Thermodynamic, ParticleFluidError> {
+        let materials = [config.material, config.ambient_material];
+        let h2 = self.support * self.support;
+        let poly = 315.0 / (64.0 * std::f64::consts::PI * self.support.powi(9));
+        let mut volume_density = 0.0;
+        neighbors(
+            p.position,
+            self.grid,
+            self.support,
+            self.bins,
+            self.heads,
+            self.next,
+            |j| {
+                let q = self.particles[j];
+                let r2 = (0..3)
+                    .map(|d| (p.position[d] - q.position[d]).powi(2))
+                    .sum::<f64>();
+                if r2 < h2 {
+                    volume_density +=
+                        q.mass / materials[q.material as usize].density * poly * (h2 - r2).powi(3);
+                }
+            },
+        );
+        // Reference-volume density prevents a heavy neighbor's mass from being
+        // interpreted as this particle's material density.
+        let m = materials[p.material as usize];
+        let density = m.density * volume_density.max(0.05);
+        let pressure = m.pressure(density, p.temperature_kelvin, config.liquid_sound_speed);
+        if !density.is_finite() || !pressure.is_finite() {
+            return Err(ParticleFluidError::ArithmeticFailure);
+        }
+        Ok(Thermodynamic { density, pressure })
     }
 }
 fn coordinate(p: [f64; 3], grid: &GridGeometry) -> [usize; 3] {
@@ -1126,6 +1186,33 @@ mod physics_tests {
         assert!(s.step(1e-6, None, || false).is_err());
         assert_ne!(s.force[0].acceleration, before[0].acceleration);
         assert_eq!(s.particle_diagnostics().unwrap().1, before);
+    }
+    #[test]
+    fn accepted_pressure_sampling_matches_isolated_gas_eos_and_survives_cancellation() {
+        let material = FluidPreset::Argon.material();
+        let mut sim = fixture(1.0, material);
+        sim.accepted.push(parcel([0.5; 3], [0.0; 3], 0.003, 293.15));
+        let before = sim.particles().to_vec();
+        let expected_density = (0.003 * 315.0
+            / (64.0 * std::f64::consts::PI * sim.support.powi(3)))
+        .max(material.density * 0.05);
+        let expected = expected_density * material.gas_constant() * 293.15;
+        let mut values = Vec::new();
+        sim.visit_particle_pressures(|_, p| values.push(p)).unwrap();
+        assert!((values[0] - expected).abs() < expected * 1e-14);
+        let mut checkpoints = 0;
+        assert!(matches!(
+            sim.step(1e-6, None, || {
+                checkpoints += 1;
+                checkpoints >= 4
+            }),
+            Err(ParticleFluidError::Cancelled)
+        ));
+        let mut after = Vec::new();
+        sim.visit_particle_pressures(|_, p| after.push(p)).unwrap();
+        assert_eq!(values, after);
+        assert_eq!(sim.particles(), before);
+        assert_eq!(sim.time(), 0.0);
     }
     #[test]
     fn gravity_accelerates_in_metres_per_second_squared_at_both_scene_scales() {

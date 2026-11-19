@@ -333,6 +333,13 @@ impl Simulation {
             generation: self.generation,
         }
     }
+    /// Last fixed-box projection pressure in pascals, with gauge cell zero.
+    /// This is reusable solver scratch, not retained accepted state. Capture it
+    /// immediately after a successful ordinary step, before another operation.
+    /// Failed/cancelled steps and external box-flux workspaces do not publish it.
+    pub fn pressure_scratch(&self) -> &[f64] {
+        self.workspace.pressure()
+    }
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
     }

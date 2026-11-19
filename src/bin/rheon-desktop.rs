@@ -89,11 +89,15 @@ struct Request {
     material_color: [u8; 3],
     recording_limits: rheon::recording::RecordingLimits,
     recording_directory: String,
+<<<<<<< Updated upstream
     saved_set: Option<run_sets::RunSetRevision>,
     configured_set: Option<ConfiguredRequest>,
     /// Direct source run IDs to avoid even after producer-process restart.
     prior_run_ids: Vec<u64>,
     manifest_receipt: Option<Arc<std::sync::Mutex<std::path::PathBuf>>>,
+=======
+    record_to_disk: bool,
+>>>>>>> Stashed changes
     #[cfg(test)]
     progress_gate: Option<Arc<ProgressGate>>,
     #[cfg(test)]
@@ -270,7 +274,9 @@ fn validate_request(request: &Request) -> Result<(), String> {
             .recording_limits
             .validate()
             .map_err(|e| e.to_string())?;
-        if request.recording_directory.is_empty() || request.recording_directory.len() > 4096 {
+        if request.record_to_disk
+            && (request.recording_directory.is_empty() || request.recording_directory.len() > 4096)
+        {
             return Err("Invalid recording directory".into());
         }
     }
@@ -295,7 +301,7 @@ fn validate_request(request: &Request) -> Result<(), String> {
     {
         return Err("Invalid simulation settings".into());
     }
-    if !(16..=4096).contains(&request.history_budget_mib)
+    if !(16..=65536).contains(&request.history_budget_mib)
         || request
             .history_budget_mib
             .checked_mul(1024 * 1024)
@@ -420,6 +426,7 @@ fn run_simulations(
             actual_divergence_limit: 1e-5,
             max_courant: 1.0,
         };
+<<<<<<< Updated upstream
         let frozen = saved_set
             .as_ref()
             .map(|set| set.members[track].spec.clone());
@@ -521,6 +528,21 @@ fn run_simulations(
         };
         use rheon::recording::provider::runtime::{RuntimeTermination, RuntimeTerminationCause};
         let mut termination_cause = RuntimeTerminationCause::StorageFailure;
+=======
+        let mut sim =
+            Simulation::with_implementation(grid, config, method).map_err(|e| e.to_string())?;
+        let path = recording_path(&request, method.id())?;
+        let inspector = &history.carrier_inspectors[track];
+        let mut recorder = inspector
+            .begin_carrier(&sim, path.as_deref(), request.recording_limits)
+            .map_err(|e| {
+                format!(
+                    "Carrier recording start at {} failed: {e}",
+                    path.as_deref()
+                        .map_or_else(|| "RAM".into(), |p| p.display().to_string())
+                )
+            })?;
+>>>>>>> Stashed changes
         let result: Result<(), String> = (|| {
             if let Some(configured) = sim.configured() {
                 inspector.record_configured(&mut recorder, &configured.snapshot(), None)?;
@@ -702,7 +724,13 @@ fn run_simulations(
             publish_saved_revision(&request, set, &format!("member-{track}-finished.json"))?;
             pin.map_err(|e| {
                 format!(
+<<<<<<< Updated upstream
                     "Saved member unavailable: {e}; preserve archive and started/finished manifests"
+=======
+                    "{detail}; terminal status not confirmed at {}: {e}",
+                    path.as_deref()
+                        .map_or_else(|| "RAM".into(), |p| p.display().to_string())
+>>>>>>> Stashed changes
                 )
             })?;
         }
@@ -734,6 +762,7 @@ fn run_simulations(
     }
     Ok(rows)
 }
+<<<<<<< Updated upstream
 /// Publish immutable data first, then hand the exact acknowledged path to the UI.
 fn publish_saved_revision(
     request: &Request,
@@ -854,6 +883,15 @@ fn freeze_native_set(request: &mut Request) -> Result<std::path::PathBuf, String
     Ok(root.join("intent.json"))
 }
 
+=======
+fn recording_path(request: &Request, label: &str) -> Result<Option<std::path::PathBuf>, String> {
+    if request.record_to_disk {
+        new_recording_path(&request.recording_directory, label).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+>>>>>>> Stashed changes
 fn new_recording_path(directory: &str, label: &str) -> Result<std::path::PathBuf, String> {
     let directory = std::path::Path::new(directory);
     std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
@@ -891,16 +929,22 @@ fn run_material(
     let mut sim = rheon::ParticleFluidSimulation::new(grid, config).map_err(|e| e.to_string())?;
     sim.set_collision_mesh(request.collision_mesh.clone())
         .map_err(|e| e.to_string())?;
-    let path = new_recording_path(&request.recording_directory, "material")?;
+    let path = recording_path(&request, "material")?;
     let mut recorder = history
         .inspector
-        .begin(&sim, &path, request.recording_limits)
-        .map_err(|e| format!("Recording start at {} failed: {e}", path.display()))?;
+        .begin(&sim, path.as_deref(), request.recording_limits)
+        .map_err(|e| {
+            format!(
+                "Recording start at {} failed: {e}",
+                path.as_deref()
+                    .map_or_else(|| "RAM".into(), |p| p.display().to_string())
+            )
+        })?;
     let result = (|| {
         history.publish(
             0,
             PreviewFrame::capture_particles(
-                &sim,
+                &mut sim,
                 method,
                 history.preview_edge,
                 0,
@@ -940,7 +984,7 @@ fn run_material(
             history.publish(
                 0,
                 PreviewFrame::capture_particles(
-                    &sim,
+                    &mut sim,
                     method,
                     history.preview_edge,
                     step + 1,
@@ -1002,7 +1046,8 @@ fn run_material(
     if let Err(e) = recorder.finish(outcome, &detail, Some(sim.generation())) {
         return Err(format!(
             "{detail}; recording terminal status not confirmed at {}: {e}",
-            path.display()
+            path.as_deref()
+                .map_or_else(|| "RAM".into(), |p| p.display().to_string())
         ));
     }
     result
@@ -1027,6 +1072,7 @@ struct App {
     recording_database_mib: usize,
     recording_record_mib: usize,
     recording_directory: String,
+    record_to_disk: bool,
     materials: settings::MaterialControls,
     size: u64,
     steps: usize,
@@ -1078,6 +1124,7 @@ impl Default for App {
             recording_database_mib: 1024,
             recording_record_mib: 64,
             recording_directory: ".generated/recordings".into(),
+            record_to_disk: false,
             materials: settings::MaterialControls::default(),
             size: 32,
             steps: 1024,
@@ -1444,10 +1491,14 @@ impl App {
             material_color: self.materials.color(),
             recording_limits,
             recording_directory: self.recording_directory.clone(),
+<<<<<<< Updated upstream
             saved_set: None,
             configured_set: None,
             prior_run_ids: Vec::new(),
             manifest_receipt: None,
+=======
+            record_to_disk: self.record_to_disk,
+>>>>>>> Stashed changes
             #[cfg(test)]
             progress_gate: None,
             #[cfg(test)]
@@ -1701,6 +1752,7 @@ impl App {
                 } else if self.material_mode {ui.small("Emission off; only the initial domain contents evolve.");}
                 else {ui.small("Original smoke source; turns off halfway.");}
             });
+<<<<<<< Updated upstream
             egui::CollapsingHeader::new("Simulation").default_open(false).show(ui, |ui| {
                 if ui.checkbox(&mut self.material_mode,"Liquid / gas material simulation").changed() {
                     self.emitter.pressure_heads=if self.material_mode {[1000.0,800.0]} else {[0.12,0.08]};
@@ -1774,9 +1826,79 @@ impl App {
                 } else {
                     egui::ComboBox::from_id_salt("implementation").selected_text(self.selected.label()).width(240.0).show_ui(ui,|ui| {
                         for method in PressureImplementation::ALL {ui.selectable_value(&mut self.selected,method,method.label());}
-                    });
-                    ui.checkbox(&mut self.tight,"Tight pressure tolerance");
+=======
+            egui::CollapsingHeader::new("Simulation physics").default_open(false).show(ui, |ui| {
+                if ui.checkbox(&mut self.material_mode, "Liquid / gas material simulation").changed() {
+                    self.emitter.pressure_heads = if self.material_mode { [1000.0, 800.0] } else { [0.12, 0.08] };
+                    if !self.material_mode { self.size = self.size.min(128); }
                 }
+                ui.horizontal(|ui| {
+                    ui.label("Simulation steps");
+                    ui.add(egui::DragValue::new(&mut self.steps).range(1..=10000));
+                });
+                settings::quantity(ui, "Maximum time step", &mut self.requested_dt, "s", 0.001, 0.000001..=0.1);
+                ui.small("Actual time steps adapt to physical stability limits.");
+                if self.material_mode {
+                    ui.horizontal(|ui| {
+                        ui.label("Particle sampling / side");
+                        ui.add(egui::DragValue::new(&mut self.materials.config.samples_per_axis).range(4..=64));
+>>>>>>> Stashed changes
+                    });
+                    ui.small(format!("Physical particle spacing: {:.4} m", self.domain_side / self.materials.config.samples_per_axis as f64));
+                    ui.small("More samples resolve smaller fluid features and increase simulation cost.");
+                    ui.horizontal(|ui| {
+                        ui.label("Maximum particle count");
+                        ui.add(egui::DragValue::new(&mut self.materials.config.max_particles).range(32768..=262144));
+                    });
+                    settings::quantity(ui, "Liquid solver stiffness", &mut self.materials.config.liquid_sound_speed, "m/s", 1.0, 1.0..=100.0)
+                        .on_hover_text("Reduced acoustic speed for a weakly compressible liquid; higher stiffness needs shorter steps. Gas pressure uses the ideal-gas equation.");
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("Solver cells / side");
+                        ui.add(egui::DragValue::new(&mut self.size).range(4..=128).suffix("³"));
+                    });
+                    ui.small("The carrier solver uses this grid for physics. More cells increase simulation detail and cost.");
+                    egui::ComboBox::from_id_salt("implementation").selected_text(self.selected.label()).width(240.0).show_ui(ui, |ui| {
+                        for method in PressureImplementation::ALL { ui.selectable_value(&mut self.selected, method, method.label()); }
+                    });
+                    ui.checkbox(&mut self.tight, "Tight pressure tolerance");
+                }
+            });
+            egui::CollapsingHeader::new("Preview quality (appearance only)").default_open(false).show(ui, |ui| {
+                if self.material_mode {
+                    ui.horizontal(|ui| {
+                        ui.label("Preview voxels / side");
+                        ui.add(egui::DragValue::new(&mut self.size).range(4..=history::MAX_PREVIEW_EDGE as u64).suffix("³"));
+                    });
+                    ui.small("Finer voxels draw the same particles more precisely. This does not add physical simulation detail.");
+                } else {
+                    ui.small("Preview resolution follows the solver grid, subject to the preview RAM budget below.");
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Preview RAM budget");
+                    ui.add(egui::DragValue::new(&mut self.history_budget_mib).range(16..=65536).suffix(" MiB"));
+                });
+                if let Ok(plan) = LiveHistory::plan(self.size as usize, self.steps, 1, self.history_budget_mib.saturating_mul(1024 * 1024)) {
+                    ui.small(format!("Stored and displayed: {}³ · {:.1} MiB for every step", plan.edge, plan.bytes as f64 / 1048576.0));
+                    if plan.edge < self.size as usize {
+                        ui.colored_label(egui::Color32::YELLOW, "Preview reduced to fit RAM. Increase preview RAM or reduce steps for more detail.");
+                    }
+                }
+                ui.small("The viewport displays the stored resolution. Higher resolutions need more RAM and rendering time. Rerun to capture new preview settings.");
+            });
+            egui::CollapsingHeader::new("Numerical history storage").default_open(false).show(ui, |ui| {
+                ui.selectable_value(&mut self.record_to_disk, false, "RAM only");
+                ui.selectable_value(&mut self.record_to_disk, true, "Disk archive");
+                if self.record_to_disk {
+                    ui.label("Recording directory");
+                    ui.text_edit_singleline(&mut self.recording_directory);
+                    ui.small("Archives persist after reset and app close. Delete files explicitly when no longer needed. Journaling uses extra temporary disk.");
+                } else {
+                    ui.small("No recording files are written. Numerical history stays in RAM for scrubbing, inspection and export; reset, a new run or closing the app releases it.");
+                }
+                ui.add(egui::DragValue::new(&mut self.recording_database_mib).range(1..=65536).suffix(if self.record_to_disk { " MiB disk budget / track" } else { " MiB numerical RAM budget / track" }));
+                ui.add(egui::DragValue::new(&mut self.recording_record_mib).range(1..=64).suffix(" MiB per numerical step"));
+                ui.small("Every accepted step is kept. Simulation stops if numerical storage fills. This budget is separate from preview RAM; allocator, journal and solver overhead are additional.");
             });
             egui::CollapsingHeader::new("CPU workers").default_open(false).show(ui, |ui| {
                 if ui.checkbox(&mut self.automatic_threads,"Automatic hardware detection").changed() {self.refresh_threads(available_threads());}
@@ -1817,7 +1939,9 @@ impl App {
             ui.checkbox(&mut self.viewport.touchpad_mode,"Touchpad scroll / two-finger orbit").on_hover_text("Enable when your touchpad reports wheel events. Shift pans; Ctrl zooms. Native pinch is supported.");
             ui.checkbox(&mut self.viewport.camera.orthographic,"Orthographic");
             if ui.button("Frame scene [Home]").clicked() {self.viewport.camera=viewport::OrbitCamera::default();}
-            ui.horizontal(|ui| {ui.label("Surface threshold");ui.add(egui::Slider::new(&mut self.viewport.threshold,1..=80).show_value(false));});
+            ui.horizontal(|ui| {ui.label("Occupancy threshold");ui.add(egui::Slider::new(&mut self.viewport.threshold,1..=80).show_value(false));});
+            ui.add(egui::Slider::new(&mut self.viewport.opacity, 0.05..=0.98).text("Volume opacity")).on_hover_text("Lower opacity reveals interior pressure. The legend follows the displayed frame and occupancy threshold.");
+            ui.small("Pressure colors: blue low → red high. Range updates for displayed voxels.");
             ui.label("Mouse: middle drag orbit, Shift+middle pan, wheel zoom.");
             ui.label("Touchpad: left drag orbit, Shift+left pan, Ctrl+left zoom. Two-finger orbit, Shift-scroll pan, pinch/Ctrl-scroll zoom.");
             ui.label("1 front · 3 right · 7 top · 5 perspective/ortho · Home frame");
@@ -2629,6 +2753,52 @@ mod tests {
         assert!(app.status.contains("Collision mesh requires material"));
     }
     #[test]
+    fn ram_only_workers_keep_scrubbable_material_and_carrier_history_without_files() {
+        for material_mode in [true, false] {
+            let directory = std::env::temp_dir().join(format!(
+                "rheon-ram-only-{}-{material_mode}",
+                std::process::id()
+            ));
+            assert!(!directory.exists());
+            let mut app = App::default();
+            assert!(!app.record_to_disk);
+            app.recording_directory = directory.to_str().unwrap().into();
+            app.size = 8;
+            app.steps = 3;
+            app.requested_dt = if material_mode { 1e-5 } else { 0.02 };
+            app.material_mode = material_mode;
+            app.cylinder = false;
+            app.show_workers = false;
+            app.materials.config.samples_per_axis = 4;
+            app.materials.config.fill = rheon::DomainFill::EmittedFluid;
+            app.start(!material_mode);
+            wait_until(|| app.worker.as_ref().unwrap().handle.is_finished());
+            app.poll(&egui::Context::default());
+            assert!(!app.rows.is_empty(), "{}", app.status);
+            let history = app.history.as_ref().unwrap();
+            let inspectors = if material_mode {
+                vec![&history.inspector]
+            } else {
+                history.carrier_inspectors.iter().collect()
+            };
+            for inspector in inspectors {
+                assert!(inspector.archive_path().is_none());
+                assert_eq!(inspector.recorded_count().unwrap(), 4);
+                inspector.verify().unwrap();
+                for step in [3, 0, 1] {
+                    inspector.select_timestep(step).unwrap();
+                    assert_eq!(inspector.selected_identity().unwrap().1, step as u64);
+                }
+            }
+            assert!(
+                !directory.exists(),
+                "RAM mode created a recording directory"
+            );
+            app.reset_timeline();
+            assert!(app.history.is_none());
+        }
+    }
+    #[test]
     fn material_worker_accepts_and_captures_a_genuine_256_cube_preview() {
         let request = Request {
             collision_mesh: None,
@@ -2651,10 +2821,14 @@ mod tests {
             material_color: [85, 190, 245],
             recording_limits: rheon::recording::RecordingLimits::default(),
             recording_directory: ".generated/recordings".into(),
+<<<<<<< Updated upstream
             saved_set: None,
             configured_set: None,
             prior_run_ids: Vec::new(),
             manifest_receipt: None,
+=======
+            record_to_disk: false,
+>>>>>>> Stashed changes
             progress_gate: None,
             #[cfg(test)]
             failure_gate: None,
@@ -2815,6 +2989,15 @@ mod tests {
         for (section, child, open) in [
             ("Fluid material", "Viscosity", false),
             ("Domain & environment", "Domain side", true),
+            ("Simulation physics", "Particle sampling / side", true),
+            (
+                "Preview quality (appearance only)",
+                "Preview voxels / side",
+                true,
+            ),
+            ("Numerical history storage", "RAM only", true),
+            ("Disk archive", "Recording directory", true),
+            ("RAM only", "Recording directory", false),
         ] {
             let pos = text(&render(&mut app, vec![]))
                 .into_iter()
@@ -2844,6 +3027,7 @@ mod tests {
                 );
             }
         }
+        assert!(!app.record_to_disk);
     }
     #[test]
     fn material_worker_publishes_live_frames_and_retains_immutable_physical_scale() {
@@ -2870,10 +3054,14 @@ mod tests {
             material_color: [85, 190, 245],
             recording_limits: rheon::recording::RecordingLimits::default(),
             recording_directory: ".generated/recordings".into(),
+<<<<<<< Updated upstream
             saved_set: None,
             configured_set: None,
             prior_run_ids: Vec::new(),
             manifest_receipt: None,
+=======
+            record_to_disk: true,
+>>>>>>> Stashed changes
             progress_gate: Some(Arc::new(ProgressGate {
                 reached,
                 release: std::sync::Mutex::new(resume),
@@ -2927,10 +3115,14 @@ mod tests {
             material_color: [85, 190, 245],
             recording_limits: rheon::recording::RecordingLimits::default(),
             recording_directory: ".generated/recordings".into(),
+<<<<<<< Updated upstream
             saved_set: None,
             configured_set: None,
             prior_run_ids: Vec::new(),
             manifest_receipt: None,
+=======
+            record_to_disk: true,
+>>>>>>> Stashed changes
             progress_gate: Some(Arc::new(ProgressGate {
                 reached,
                 release: std::sync::Mutex::new(resume),
@@ -3014,10 +3206,14 @@ mod tests {
             material_color: [85, 190, 245],
             recording_limits: rheon::recording::RecordingLimits::default(),
             recording_directory: ".generated/recordings".into(),
+<<<<<<< Updated upstream
             saved_set: None,
             configured_set: None,
             prior_run_ids: Vec::new(),
             manifest_receipt: None,
+=======
+            record_to_disk: true,
+>>>>>>> Stashed changes
             progress_gate: Some(Arc::new(ProgressGate {
                 reached,
                 release: std::sync::Mutex::new(resume),
@@ -3101,10 +3297,14 @@ mod tests {
             material_color: [85, 190, 245],
             recording_limits: rheon::recording::RecordingLimits::default(),
             recording_directory: ".generated/recordings".into(),
+<<<<<<< Updated upstream
             saved_set: None,
             configured_set: None,
             prior_run_ids: Vec::new(),
             manifest_receipt: None,
+=======
+            record_to_disk: true,
+>>>>>>> Stashed changes
             progress_gate: None,
             #[cfg(test)]
             failure_gate: None,
@@ -3198,12 +3398,17 @@ mod tests {
                     material_color: [85, 190, 245],
                     recording_limits: rheon::recording::RecordingLimits::default(),
                     recording_directory: ".generated/recordings".into(),
+<<<<<<< Updated upstream
                     saved_set: None,
                     configured_set: None,
                     prior_run_ids: Vec::new(),
                     manifest_receipt: None,
                     progress_gate: None,
                     failure_gate: None
+=======
+                    record_to_disk: true,
+                    progress_gate: None
+>>>>>>> Stashed changes
                 },
                 &AtomicBool::new(true),
                 &AtomicUsize::new(0)

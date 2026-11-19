@@ -1,4 +1,4 @@
-//! Exact selected disk publication. The worker owns recording; UI owns selection.
+//! Exact selected RAM or disk publication. The worker owns recording; UI owns selection.
 use super::export_ui::ExportFile;
 use eframe::egui;
 use rheon::recording::provider::{
@@ -130,31 +130,46 @@ impl Inspector {
     pub fn begin(
         &self,
         sim: &ParticleFluidSimulation,
-        path: &Path,
+        path: Option<&Path>,
         limits: RecordingLimits,
     ) -> Result<StepRecorder, String> {
         let run=material_run(super::identity::new_identity("material"),sim,
-            "native desktop; caller-owned local path; source revision/build/toolchain not supplied; no restart guarantee")
+            "native desktop; RAM or caller-owned disk recording; source revision/build/toolchain not supplied; no restart guarantee")
             .map_err(|e|e.to_string())?;
-        let mut recorder = StepRecorder::create(path, run, limits).map_err(|e| e.to_string())?;
+        let mut recorder = match path {
+            Some(path) => StepRecorder::create(path, run, limits),
+            None => StepRecorder::in_memory(run, limits),
+        }
+        .map_err(|e| e.to_string())?;
         recorder
             .append(
                 &material_publication(sim, None, None, 0, limits.max_record_bytes)
                     .map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
-        self.reload(path, limits)?;
+        if let Some(path) = path {
+            self.reload(path, limits)?;
+        } else {
+            let reader = recorder.reader().map_err(|e| e.to_string())?;
+            let mut state = self.0.lock().map_err(|_| "Inspector owner failed")?;
+            *state = State {
+                reader: Some(reader),
+                limits,
+                ..Default::default()
+            };
+        }
         self.select_timestep(0)?;
         Ok(recorder)
     }
     pub fn begin_carrier(
         &self,
         sim: &Simulation,
-        path: &Path,
+        path: Option<&Path>,
         limits: RecordingLimits,
     ) -> Result<StepRecorder, String> {
         let run=carrier_run(super::identity::new_identity("carrier"),sim,
             "native desktop; source revision/build/toolchain not supplied; fixed sealed box; no restart guarantee").map_err(|e|e.to_string())?;
+<<<<<<< Updated upstream
         self.begin_bound_carrier(sim, path, limits, run)
     }
     pub fn begin_bound_carrier(
@@ -165,12 +180,29 @@ impl Inspector {
         run: rheon::recording::RecordingRun,
     ) -> Result<StepRecorder, String> {
         let mut recorder = StepRecorder::create(path, run, limits).map_err(|e| e.to_string())?;
+=======
+        let mut recorder = match path {
+            Some(path) => StepRecorder::create(path, run, limits),
+            None => StepRecorder::in_memory(run, limits),
+        }
+        .map_err(|e| e.to_string())?;
+>>>>>>> Stashed changes
         recorder
             .append(
                 &carrier_publication(sim, 0, limits.max_record_bytes).map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
-        self.reload(path, limits)?;
+        if let Some(path) = path {
+            self.reload(path, limits)?;
+        } else {
+            let reader = recorder.reader().map_err(|e| e.to_string())?;
+            let mut state = self.0.lock().map_err(|_| "Inspector owner failed")?;
+            *state = State {
+                reader: Some(reader),
+                limits,
+                ..Default::default()
+            };
+        }
         self.select_timestep(0)?;
         Ok(recorder)
     }
@@ -384,6 +416,8 @@ impl Inspector {
         ui.label("Numerical state at selected recorded timestep");
         if let Some(path) = &s.path {
             ui.small(format!("Archive: {}", path.display()));
+        } else if s.reader.is_some() {
+            ui.small("Storage: RAM only · released when this timeline is replaced or closed");
         }
         let mut metadata_error = None;
         if let Some(reader) = &s.reader {
@@ -777,7 +811,7 @@ mod tests {
         let inspector = Inspector::default();
         let path = test_path("history");
         let limits = RecordingLimits::default();
-        let mut writer = inspector.begin(&sim, &path, limits).unwrap();
+        let mut writer = inspector.begin(&sim, Some(&path), limits).unwrap();
         let initial = sim.particles().to_vec();
         let controls = MaterialStepControls {
             requested_dt: 1e-5,
@@ -926,7 +960,7 @@ mod tests {
         let inspector = Inspector::default();
         let limits = RecordingLimits::default();
         let mut writer = inspector
-            .begin_carrier(&sim, &archive_path, limits)
+            .begin_carrier(&sim, Some(&archive_path), limits)
             .unwrap();
         for _ in 0..2 {
             sim.step(0.01, None, |_| false).unwrap();
@@ -1050,7 +1084,7 @@ mod tests {
             )
             .unwrap();
             let inspector = Inspector::default();
-            let mut writer = inspector.begin(&sim, &path, limits).unwrap();
+            let mut writer = inspector.begin(&sim, Some(&path), limits).unwrap();
             writer.finish("completed", "initial", Some(0)).unwrap();
             drop(writer);
             let db = rusqlite::Connection::open(&path).unwrap();

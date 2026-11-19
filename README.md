@@ -2,7 +2,17 @@
 
 A general 3D fluid-physics solver in development. Rheon is intended to generate simulation datasets for training faster AI solvers, with a native laboratory for inspecting simulation states and comparing outcomes.
 
+<<<<<<< Updated upstream
 The current Rust implementation provides reusable numerical components, a desktop viewer and headless experiments. Solver development and the separate [surrogate-model lab](https://github.com/MrScripty/rheon-surrogate-lab) inform that larger goal.
+=======
+# Software design standards
+Rheon follows the standards library at `/media/jeremy/OrangeCream/Linux Software/repos/owned/developer-tooling/Coding-Standards/` for software design, implementation, documentation, testing, and architecture decisions.
+
+See `docs/standards.md` for how those standards apply to this project.
+
+# About the name
+Derived from rheology (study of flowing/deforming matter, especially non-Newtonian liquids) + Greek rhein (to flow)
+>>>>>>> Stashed changes
 
 ![Rheon's native fluid laboratory with material controls, 3D view and timeline](docs/native-app-review/material-preview-a552d0a/material-accepted-orbit.jpg)
 

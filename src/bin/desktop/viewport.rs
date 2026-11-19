@@ -1,4 +1,4 @@
-//! Perspective voxel surfaces and Blender-style navigation using egui's native
+//! Transparent pressure volumes and Blender-style navigation using egui's native
 //! mesh renderer. Camera changes never modify simulation or timeline state.
 use super::history::PreviewFrame;
 use eframe::egui::{self, Color32, Rect, Stroke};
@@ -31,8 +31,107 @@ fn mul(a: V3, s: f32) -> V3 {
 fn dot(a: V3, b: V3) -> f32 {
     a.into_iter().zip(b).map(|(a, b)| a * b).sum()
 }
+<<<<<<< Updated upstream
 pub use super::camera::OrbitCamera;
 #[derive(Clone, Debug)]
+=======
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn normalize(a: V3) -> V3 {
+    mul(a, 1.0 / dot(a, a).sqrt().max(1e-8))
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrbitCamera {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub target: V3,
+    pub orthographic: bool,
+}
+impl Default for OrbitCamera {
+    fn default() -> Self {
+        Self {
+            yaw: 0.72,
+            pitch: 0.42,
+            distance: 2.35,
+            target: [0.5; 3],
+            orthographic: false,
+        }
+    }
+}
+impl OrbitCamera {
+    fn basis(&self) -> (V3, V3, V3, V3) {
+        let eye = add(
+            self.target,
+            mul(
+                [
+                    self.yaw.sin() * self.pitch.cos(),
+                    self.pitch.sin(),
+                    self.yaw.cos() * self.pitch.cos(),
+                ],
+                self.distance,
+            ),
+        );
+        let forward = normalize(sub(self.target, eye));
+        let right = normalize(cross(forward, [0.0, 1.0, 0.0]));
+        let up = cross(right, forward);
+        (eye, forward, right, up)
+    }
+    pub fn orbit(&mut self, delta: Vec2) {
+        self.yaw -= delta.x * 0.006;
+        self.pitch = (self.pitch + delta.y * 0.006).clamp(-1.52, 1.52);
+    }
+    pub fn pan(&mut self, delta: Vec2, height: f32) {
+        let (_, _, right, up) = self.basis();
+        let scale = self.distance / height.max(1.0);
+        self.target = add(
+            self.target,
+            add(mul(right, -delta.x * scale), mul(up, delta.y * scale)),
+        )
+        .map(|v| v.clamp(-3.0, 4.0));
+    }
+    pub fn zoom(&mut self, log_delta: f32) {
+        self.distance = (self.distance * (-log_delta.clamp(-2.0, 2.0)).exp()).clamp(0.35, 12.0);
+    }
+    pub(super) fn project(&self, p: V3, rect: Rect) -> Option<(Pos2, f32)> {
+        self.project_prepared(p, rect, self.basis())
+    }
+    fn project_prepared(&self, p: V3, rect: Rect, basis: (V3, V3, V3, V3)) -> Option<(Pos2, f32)> {
+        let (eye, forward, right, up) = basis;
+        let relative = sub(p, eye);
+        let depth = dot(relative, forward);
+        if depth <= 0.015 {
+            return None;
+        }
+        let scale = rect.height() * 0.88
+            / if self.orthographic {
+                self.distance
+            } else {
+                depth
+            };
+        Some((
+            rect.center() + egui::vec2(dot(relative, right) * scale, -dot(relative, up) * scale),
+            depth,
+        ))
+    }
+}
+#[derive(Clone)]
+struct VolumeVoxel {
+    center: V3,
+    color: Color32,
+}
+struct PressureVolume {
+    voxels: Vec<VolumeVoxel>,
+    edge: usize,
+    range: Option<[f64; 2]>,
+}
+#[derive(Clone)]
+>>>>>>> Stashed changes
 struct Face {
     points: [V3; 4],
     color: Color32,
@@ -63,10 +162,16 @@ pub struct Viewport {
     pub touchpad_mode: bool,
     pub threshold: u8,
     pub domain_side: f64,
+    pub opacity: f32,
     frame: Option<Arc<PreviewFrame>>,
+<<<<<<< Updated upstream
     faces: Vec<Face>,
     surface_error: Option<String>,
+=======
+    volume: PressureVolume,
+>>>>>>> Stashed changes
     cached_threshold: u8,
+    cached_opacity: f32,
     scene: Option<CachedScene>,
 }
 impl Default for Viewport {
@@ -86,9 +191,19 @@ impl Default for Viewport {
             domain_side: 1.0,
             collision_mesh: None,
             frame: None,
+<<<<<<< Updated upstream
             faces: Vec::new(),
             surface_error: None,
+=======
+            volume: PressureVolume {
+                voxels: Vec::new(),
+                edge: 1,
+                range: None,
+            },
+            opacity: 0.75,
+>>>>>>> Stashed changes
             cached_threshold: 0,
+            cached_opacity: 0.0,
             scene: None,
         }
     }
@@ -178,6 +293,7 @@ impl Viewport {
             (None, None) => false,
             _ => true,
         };
+<<<<<<< Updated upstream
         if changed || self.cached_threshold != self.threshold {
             match frame
                 .as_ref()
@@ -192,8 +308,21 @@ impl Viewport {
                     self.surface_error = Some(error);
                 }
             }
+=======
+        if changed || self.cached_threshold != self.threshold || self.cached_opacity != self.opacity
+        {
+            self.volume = frame.as_ref().map_or_else(
+                || PressureVolume {
+                    voxels: Vec::new(),
+                    edge: 1,
+                    range: None,
+                },
+                |f| pressure_volume(f, self.threshold, self.opacity),
+            );
+>>>>>>> Stashed changes
             self.frame = frame.clone();
             self.cached_threshold = self.threshold;
+            self.cached_opacity = self.opacity;
             self.scene = None;
         }
         if let Some(error) = &self.surface_error {
@@ -226,6 +355,7 @@ impl Viewport {
         if self.scene.as_ref().is_none_or(|c| {
             c.camera != self.camera || c.rect != rect || c.emitter != emitter || c.time != time
         }) {
+<<<<<<< Updated upstream
             let emitter_faces = emitter.map_or_else(Vec::new, |e| cylinder_faces(e, time));
             let count = self.faces.len() + emitter_faces.len();
             let mut faces = Vec::new();
@@ -254,6 +384,44 @@ impl Viewport {
                 dot(center(b), forward).total_cmp(&dot(center(a), forward))
             });
             for face in faces {
+=======
+            let basis = self.camera.basis();
+            // Camera-facing splats include every occupied sample, including
+            // enclosed voxels. Back-to-front blending exposes inner pressure.
+            let radius = 0.48 / self.volume.edge as f32;
+            let right = mul(basis.2, radius);
+            let up = mul(basis.3, radius);
+            let emitter_faces = emitter.map_or_else(Vec::new, |e| cylinder_faces(e, time));
+            // Sort small depth/index pairs instead of allocating four corners
+            // per volume sample. Expand only while building the cached mesh.
+            let mut order: Vec<_> = self
+                .volume
+                .voxels
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (dot(v.center, basis.1), i))
+                .collect();
+            order.extend(emitter_faces.iter().enumerate().map(|(i, face)| {
+                let center = mul(face.points.into_iter().fold([0.0; 3], add), 0.25);
+                (dot(center, basis.1), self.volume.voxels.len() + i)
+            }));
+            order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            let mut mesh = egui::Mesh::default();
+            for (_, index) in order {
+                let face = if let Some(v) = self.volume.voxels.get(index) {
+                    Face {
+                        points: [
+                            sub(sub(v.center, right), up),
+                            add(sub(v.center, up), right),
+                            add(add(v.center, right), up),
+                            add(sub(v.center, right), up),
+                        ],
+                        color: v.color,
+                    }
+                } else {
+                    emitter_faces[index - self.volume.voxels.len()].clone()
+                };
+>>>>>>> Stashed changes
                 let projected = face
                     .points
                     .map(|p| self.camera.project_prepared(p, rect, basis));
@@ -417,19 +585,90 @@ impl Viewport {
             rect.left_top() + egui::vec2(14.0, 12.0),
             egui::Align2::LEFT_TOP,
             format!(
-                "3D / ORBIT VIEW · domain {:.3} m · preview voxel {:.3} mm",
+                "3D / ORBIT VIEW · domain {:.3} m · volume sample {:.3} mm",
                 self.domain_side,
-                self.domain_side * 1000.0 / frame.as_ref().map_or(grid_edge, |f| f.edge) as f64
+                self.domain_side * 1000.0
+                    / frame.as_ref().map_or(grid_edge, |_| self.volume.edge) as f64
             ),
             egui::FontId::monospace(12.0),
             Color32::from_rgb(115, 144, 171),
         );
+        self.pressure_legend(&painter, rect);
+        painter.text(rect.left_bottom()+egui::vec2(14.0,-12.0),egui::Align2::LEFT_BOTTOM,
+            "Drag orbit · Shift+drag pan · Ctrl+drag zoom · wheel/pinch zoom · 1/3/7 views · Home frame",egui::FontId::proportional(11.0),Color32::from_rgb(142,158,176));
+    }
+    fn pressure_legend(&self, painter: &egui::Painter, viewport: Rect) {
+        let width = 300.0_f32.min(viewport.width() - 24.0);
+        let rect = Rect::from_min_size(
+            viewport.left_bottom() + egui::vec2(12.0, -130.0),
+            egui::vec2(width, 94.0),
+        );
+        painter.rect_filled(rect, 5.0, Color32::from_rgba_unmultiplied(14, 20, 29, 235));
+        let text_color = Color32::from_rgb(220, 230, 240);
         painter.text(
-            rect.left_bottom() + egui::vec2(14.0, -12.0),
-            egui::Align2::LEFT_BOTTOM,
-            "Drag orbit · Shift pan · Ctrl zoom · Home frame",
+            rect.left_top() + egui::vec2(10.0, 8.0),
+            egui::Align2::LEFT_TOP,
+            "Pressure (Pa) · auto range",
+            egui::FontId::proportional(13.0),
+            text_color,
+        );
+        let Some([lo, hi]) = self.volume.range else {
+            painter.text(
+                rect.left_top() + egui::vec2(10.0, 37.0),
+                egui::Align2::LEFT_TOP,
+                "No visible voxels",
+                egui::FontId::proportional(12.0),
+                text_color,
+            );
+            return;
+        };
+        let bar = Rect::from_min_size(
+            rect.left_top() + egui::vec2(10.0, 30.0),
+            egui::vec2(width - 20.0, 13.0),
+        );
+        let mut mesh = egui::Mesh::default();
+        for i in 0..=64 {
+            let t = i as f32 / 64.0;
+            let [r, g, b] = pressure_color(if lo == hi { 0.5 } else { t });
+            let x = egui::lerp(bar.x_range(), t);
+            mesh.colored_vertex(egui::pos2(x, bar.top()), Color32::from_rgb(r, g, b));
+            mesh.colored_vertex(egui::pos2(x, bar.bottom()), Color32::from_rgb(r, g, b));
+            if i < 64 {
+                let first = (i * 2) as u32;
+                mesh.indices.extend_from_slice(&[
+                    first,
+                    first + 1,
+                    first + 2,
+                    first + 1,
+                    first + 3,
+                    first + 2,
+                ]);
+            }
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        for (t, align) in [
+            (0.0, egui::Align2::LEFT_TOP),
+            (0.5, egui::Align2::CENTER_TOP),
+            (1.0, egui::Align2::RIGHT_TOP),
+        ] {
+            painter.text(
+                egui::pos2(egui::lerp(bar.x_range(), t), bar.bottom() + 5.0),
+                align,
+                format!("{:.3e}", lo + (hi - lo) * t as f64),
+                egui::FontId::monospace(11.0),
+                text_color,
+            );
+        }
+        painter.text(
+            rect.left_top() + egui::vec2(10.0, 72.0),
+            egui::Align2::LEFT_TOP,
+            if lo == hi {
+                "Uniform pressure"
+            } else {
+                "Low → high · normalized for displayed voxels"
+            },
             egui::FontId::proportional(11.0),
-            Color32::from_rgb(142, 158, 176),
+            text_color,
         );
     }
     fn input(&mut self, ui: &egui::Ui, response: &egui::Response, rect: Rect, frame_distance: f32) {
@@ -521,6 +760,7 @@ impl Viewport {
         }
     }
 }
+<<<<<<< Updated upstream
 fn surface_faces(frame: &PreviewFrame, threshold: u8) -> Result<Vec<Face>, String> {
     let count = frame
         .edge
@@ -610,6 +850,77 @@ fn surface_faces(frame: &PreviewFrame, threshold: u8) -> Result<Vec<Face>, Strin
         }
     }
     Ok(faces)
+=======
+// Render every stored voxel at its native position. The preview history owns
+// the resolution budget; the viewport never pools it into a coarser grid.
+fn pressure_volume(frame: &PreviewFrame, threshold: u8, opacity: f32) -> PressureVolume {
+    let edge = frame.edge;
+    let samples = || {
+        frame
+            .density
+            .iter()
+            .copied()
+            .zip(frame.pressure.values.iter().copied())
+    };
+    let mut encoded_range: Option<[u8; 2]> = None;
+    let mut occupied = 0;
+    for (density, pressure) in samples() {
+        if density >= threshold.max(1) {
+            occupied += 1;
+            encoded_range = Some(encoded_range.map_or([pressure; 2], |[lo, hi]| {
+                [lo.min(pressure), hi.max(pressure)]
+            }));
+        }
+    }
+    let range = encoded_range.map(|r| r.map(|v| frame.pressure.decode(v)));
+    let mut voxels = Vec::with_capacity(occupied);
+    if let Some([lo, hi]) = encoded_range {
+        // Scale extinction by estimated occupied depth. Sparse jets stay
+        // visible, while resolution changes cannot create an opaque shell.
+        let depth = (occupied as f32).cbrt().max(1.0);
+        let alpha = ((1.0 - (1.0 - opacity.clamp(0.01, 0.99)).powf(1.0 / depth)) * 255.0)
+            .round()
+            .max(1.0) as u8;
+        for (i, (density, pressure)) in samples().enumerate() {
+            if density < threshold.max(1) {
+                continue;
+            }
+            let t = if lo == hi {
+                0.5
+            } else {
+                (pressure - lo) as f32 / (hi - lo) as f32
+            };
+            let [r, g, b] = pressure_color(t);
+            voxels.push(VolumeVoxel {
+                center: [i % edge, (i / edge) % edge, i / (edge * edge)]
+                    .map(|v| (v as f32 + 0.5) / edge as f32),
+                color: Color32::from_rgba_unmultiplied(r, g, b, alpha),
+            });
+        }
+    }
+    PressureVolume {
+        voxels,
+        edge,
+        range,
+    }
+}
+// Shared by volume samples and the legend. No lighting changes the color scale.
+fn pressure_color(t: f32) -> [u8; 3] {
+    const STOPS: [[u8; 3]; 5] = [
+        [55, 100, 245],
+        [30, 205, 230],
+        [65, 220, 125],
+        [250, 220, 55],
+        [245, 65, 45],
+    ];
+    let position = t.clamp(0.0, 1.0) * 4.0;
+    let index = (position.floor() as usize).min(3);
+    let fraction = position - index as f32;
+    std::array::from_fn(|d| {
+        (STOPS[index][d] as f32 * (1.0 - fraction) + STOPS[index + 1][d] as f32 * fraction).round()
+            as u8
+    })
+>>>>>>> Stashed changes
 }
 fn emitter_strengths(emitter: RotatingCylinderEmitter) -> [f64; 2] {
     emitter
@@ -680,6 +991,7 @@ fn cylinder_faces(emitter: RotatingCylinderEmitter, time: f64) -> Vec<Face> {
 #[cfg(test)]
 mod tests {
     use super::*;
+<<<<<<< Updated upstream
     use eframe::egui::Pos2;
     #[test]
     fn excessive_surface_is_refused_without_downsampling() {
@@ -711,6 +1023,130 @@ mod tests {
         );
         assert_eq!(frame.edge, 64);
         assert!(resource_estimate(10000).contains("1000000000000 voxel visits"));
+=======
+    fn filled_frame(edge: usize) -> PreviewFrame {
+        PreviewFrame {
+            method: rheon::PressureImplementation::default(),
+            step: 1,
+            time: 0.02,
+            seconds: 0.1,
+            edge,
+            nonzero_tracer_cells: edge.pow(3),
+            density: vec![255; edge.pow(3)],
+            pressure: super::super::history::PressurePreview {
+                values: vec![128; edge.pow(3)],
+                range: [-20.0, 80.0],
+            },
+            report: None,
+            particle_report: None,
+            material_color: None,
+        }
+    }
+    #[test]
+    fn pressure_volume_includes_enclosed_voxels_and_normalizes_visible_pressure() {
+        let mut frame = filled_frame(3);
+        frame.pressure.values[0] = 0;
+        frame.pressure.values[13] = 255; // Fully enclosed high-pressure voxel.
+        let volume = pressure_volume(&frame, 1, 0.75);
+        assert_eq!(volume.voxels.len(), 27);
+        assert_eq!(volume.range, Some([-20.0, 80.0]));
+        let center = volume.voxels.iter().find(|v| v.center == [0.5; 3]).unwrap();
+        let [r, g, b] = pressure_color(1.0);
+        assert_eq!(
+            center.color,
+            Color32::from_rgba_unmultiplied(r, g, b, center.color.a())
+        );
+        assert!(
+            volume
+                .voxels
+                .iter()
+                .all(|v| v.color.a() > 0 && v.color.a() < 255)
+        );
+        frame.density[0] = 0;
+        frame.density[13] = 0;
+        let volume = pressure_volume(&frame, 1, 0.75);
+        assert_eq!(volume.voxels.len(), 25);
+        assert_eq!(volume.range, Some([frame.pressure.decode(128); 2]));
+        let [r, g, b] = pressure_color(0.5);
+        assert!(
+            volume
+                .voxels
+                .iter()
+                .all(|v| v.color == Color32::from_rgba_unmultiplied(r, g, b, v.color.a()))
+        );
+        frame.density.fill(0);
+        assert_eq!(pressure_volume(&frame, 1, 0.75).range, None);
+    }
+    #[test]
+    fn volume_opacity_is_adjustable_and_native_resolution_is_preserved() {
+        let frame = filled_frame(4);
+        let transparent = pressure_volume(&frame, 1, 0.1);
+        let opaque = pressure_volume(&frame, 1, 0.95);
+        assert!(transparent.voxels[0].color.a() < opaque.voxels[0].color.a());
+        let large = pressure_volume(&filled_frame(65), 1, 0.75);
+        assert_eq!(large.edge, 65);
+        assert_eq!(large.voxels.len(), 65_usize.pow(3));
+    }
+    #[test]
+    fn adjacent_high_resolution_voxels_reach_the_painted_mesh_without_pooling() {
+        let edge = 256_usize;
+        let mut frame = filled_frame(edge);
+        frame.density.fill(0);
+        let first = 128 + edge * (128 + edge * 128);
+        frame.density[first] = 255;
+        frame.density[first + 1] = 255;
+        frame.pressure.values[first] = 0;
+        frame.pressure.values[first + 1] = 255;
+        let frame = Arc::new(frame);
+        let ctx = egui::Context::default();
+        let mut viewport = Viewport::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                viewport.show(ui, Some(Arc::clone(&frame)), None, &[], edge, None);
+            });
+        });
+        assert_eq!(viewport.volume.edge, edge);
+        assert_eq!(viewport.volume.voxels.len(), 2);
+        let dx = viewport.volume.voxels[1].center[0] - viewport.volume.voxels[0].center[0];
+        assert_eq!(dx, 1.0 / edge as f32);
+        assert_ne!(
+            viewport.volume.voxels[0].color,
+            viewport.volume.voxels[1].color
+        );
+        assert_eq!(viewport.scene.as_ref().unwrap().mesh.vertices.len(), 8);
+    }
+    #[test]
+    fn pressure_legend_tracks_the_selected_frame_and_updates_opacity_through_egui() {
+        let ctx = egui::Context::default();
+        let mut viewport = Viewport::default();
+        let mut low = filled_frame(3);
+        low.pressure.range = [10.0; 2];
+        let low = Arc::new(low);
+        let mut high = filled_frame(3);
+        high.pressure.range = [90.0; 2];
+        let high = Arc::new(high);
+        let mut render = |frame: Arc<PreviewFrame>, opacity: f32, expected: &str| {
+            viewport.opacity = opacity;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        viewport.show(ui, Some(Arc::clone(&frame)), None, &[], 3, None)
+                    });
+                },
+            );
+            assert!(output.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.job.text == expected)
+            ));
+            viewport.volume.voxels[0].color.a()
+        };
+        let alpha = render(Arc::clone(&low), 0.75, "1.000e1");
+        render(high, 0.75, "9.000e1");
+        assert!(render(low, 0.1, "1.000e1") < alpha);
+>>>>>>> Stashed changes
     }
     #[test]
     fn emitter_visual_strengths_follow_selected_mode_and_zero_disables_jets() {
@@ -786,6 +1222,7 @@ mod tests {
         assert_eq!(viewport.engineering_camera.distance, 1.8);
     }
     #[test]
+<<<<<<< Updated upstream
     fn voxel_surface_culls_internal_faces() {
         let frame = PreviewFrame {
             method: rheon::PressureImplementation::default(),
@@ -802,6 +1239,9 @@ mod tests {
         assert_eq!(surface_faces(&frame, 1).unwrap().len(), 24);
     }
     #[test]
+=======
+
+>>>>>>> Stashed changes
     fn primary_drag_orbits_pans_and_zooms_without_alt() {
         let ctx = egui::Context::default();
         let mut viewport = Viewport::default();
