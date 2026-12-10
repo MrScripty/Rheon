@@ -240,7 +240,7 @@ impl IdealGas {
         positive: bool,
     ) -> Result<ConservativeState, CompressibleError> {
         let p = self.primitive(u)?;
-        let mut flux = flux(u, p, axis.index());
+        let mut flux = flux(u, p.velocity[axis.index()], p.pressure, axis.index());
         if flux.iter().any(|v| !v.is_finite()) {
             return Err(CompressibleError::Arithmetic(failure(
                 CompressibleStage::Candidate,
@@ -256,12 +256,24 @@ impl IdealGas {
     }
 }
 
-fn flux(u: ConservativeState, p: CompressiblePrimitive, axis: usize) -> ConservativeState {
-    let normal = p.velocity[axis];
+fn flux(u: ConservativeState, normal: f64, pressure: f64, axis: usize) -> ConservativeState {
     let mut f = u.map(|v| v * normal);
-    f[axis + 1] += p.pressure;
-    f[4] += p.pressure * normal;
+    f[axis + 1] += pressure;
+    f[4] += pressure * normal;
     f
+}
+
+#[derive(Clone, Copy, Default)]
+struct FluxPrimitive {
+    velocity: [f64; 3],
+    pressure: f64,
+    sound_speed: f64,
+}
+
+impl FluxPrimitive {
+    fn signal_speed(self, axis: usize) -> f64 {
+        self.velocity[axis].abs() + self.sound_speed
+    }
 }
 
 /// Deterministic cooperative checkpoints; no hard latency bound.
@@ -351,7 +363,7 @@ pub struct CompressibleSimulation {
     cfl: f64,
     accepted: Vec<ConservativeState>,
     candidate: Vec<ConservativeState>,
-    change: Vec<ConservativeState>,
+    flux_primitives: Vec<FluxPrimitive>,
     rates: Vec<f64>,
     bytes: usize,
     time: f64,
@@ -370,8 +382,9 @@ fn reserve<T: Clone>(n: usize, value: T) -> Result<Vec<T>, CompressibleError> {
 }
 
 impl CompressibleSimulation {
-    /// Construct a uniform accepted state at t=0. Payload cap covers three U
-    /// buffers and one rate buffer; excludes caller data, stack, allocator/RSS.
+    /// Construct a uniform accepted state at t=0. Payload cap covers two U
+    /// buffers, flux primitives and incident rates, excluding caller data,
+    /// stack and allocator/RSS.
     pub fn new(
         grid: GridGeometry,
         eos: IdealGas,
@@ -397,7 +410,9 @@ impl CompressibleSimulation {
         }
         let n = grid.cell_len();
         let required = n
-            .checked_mul(3 * size_of::<ConservativeState>() + size_of::<f64>())
+            .checked_mul(
+                2 * size_of::<ConservativeState>() + size_of::<FluxPrimitive>() + size_of::<f64>(),
+            )
             .ok_or(CompressibleError::CapacityOverflow)?;
         if required > payload_limit {
             return Err(CompressibleError::BufferLimit {
@@ -407,22 +422,19 @@ impl CompressibleSimulation {
         }
         let mut accepted = reserve(n, [0.0; 5])?;
         let candidate = reserve(n, [0.0; 5])?;
-        let change = reserve(n, [0.0; 5])?;
+        let flux_primitives = reserve(n, FluxPrimitive::default())?;
         let rates = reserve(n, 0.0)?;
-        let bytes = [accepted.capacity(), candidate.capacity(), change.capacity()]
-            .into_iter()
-            .try_fold(0usize, |sum, count| {
-                count
-                    .checked_mul(size_of::<ConservativeState>())
-                    .and_then(|v| sum.checked_add(v))
-            })
-            .and_then(|sum| {
-                rates
-                    .capacity()
-                    .checked_mul(size_of::<f64>())
-                    .and_then(|v| sum.checked_add(v))
-            })
-            .ok_or(CompressibleError::CapacityOverflow)?;
+        let bytes = [
+            (accepted.capacity(), size_of::<ConservativeState>()),
+            (candidate.capacity(), size_of::<ConservativeState>()),
+            (flux_primitives.capacity(), size_of::<FluxPrimitive>()),
+            (rates.capacity(), size_of::<f64>()),
+        ]
+        .into_iter()
+        .try_fold(0usize, |sum, (count, size)| {
+            count.checked_mul(size).and_then(|v| sum.checked_add(v))
+        })
+        .ok_or(CompressibleError::CapacityOverflow)?;
         if bytes > payload_limit {
             return Err(CompressibleError::BufferLimit {
                 required: bytes,
@@ -456,7 +468,7 @@ impl CompressibleSimulation {
             cfl,
             accepted,
             candidate,
-            change,
+            flux_primitives,
             rates,
             bytes,
             time: 0.0,
@@ -690,16 +702,20 @@ impl CompressibleSimulation {
             for i in 0..self.accepted.len() {
                 checkpoint(cancel, CompressibleStage::Cfl, 0, Some(i))?;
                 let j = neighbor(i, axis, counts);
-                let left = self
-                    .eos
-                    .derive(self.accepted[i], CompressibleStage::Cfl, Some(i))
-                    .map_err(CompressibleError::InvalidState)?;
-                let right = self
-                    .eos
-                    .derive(self.accepted[j], CompressibleStage::Cfl, Some(j))
-                    .map_err(CompressibleError::InvalidState)?;
-                let alpha = (left.velocity[axis].abs() + left.sound_speed)
-                    .max(right.velocity[axis].abs() + right.sound_speed);
+                if axis == 0 {
+                    // Derive the first cell of each X row, then each new right
+                    // endpoint in turn. The wrap reuses the first cell, even
+                    // on a singleton axis.
+                    if i.is_multiple_of(counts[0]) {
+                        self.flux_primitives[i] = self.derive_flux_primitive(i)?;
+                    }
+                    if j > i {
+                        self.flux_primitives[j] = self.derive_flux_primitive(j)?;
+                    }
+                }
+                let left = self.flux_primitives[i];
+                let right = self.flux_primitives[j];
+                let alpha = left.signal_speed(axis).max(right.signal_speed(axis));
                 let rate = alpha / dx;
                 self.rates[i] += rate;
                 self.rates[j] += rate;
@@ -722,13 +738,27 @@ impl CompressibleSimulation {
         Ok((self.rates[control], control))
     }
 
+    fn derive_flux_primitive(&self, cell: usize) -> Result<FluxPrimitive, CompressibleError> {
+        let p = self
+            .eos
+            .derive(self.accepted[cell], CompressibleStage::Cfl, Some(cell))
+            .map_err(CompressibleError::InvalidState)?;
+        Ok(FluxPrimitive {
+            velocity: p.velocity,
+            pressure: p.pressure,
+            sound_speed: p.sound_speed,
+        })
+    }
+
     fn update(
         &mut self,
         dt: f64,
         attempt: u8,
         cancel: &mut impl FnMut(CompressibleCheckpoint) -> bool,
     ) -> Result<(), CompressibleError> {
-        self.change.fill([0.0; 5]);
+        // Accumulate dU/dt in candidate scratch, then update it in place.
+        // Every retry starts from the same accepted U and its flux primitives.
+        self.candidate.fill([0.0; 5]);
         let counts = self.grid.counts();
         for (axis, dx) in self.grid.spacing().into_iter().enumerate() {
             for i in 0..self.accepted.len() {
@@ -739,27 +769,20 @@ impl CompressibleSimulation {
                 } // Self-periodic face has exactly zero divergence.
                 let ul = self.accepted[i];
                 let ur = self.accepted[j];
-                let pl = self
-                    .eos
-                    .derive(ul, CompressibleStage::Candidate, Some(i))
-                    .map_err(CompressibleError::InvalidState)?;
-                let pr = self
-                    .eos
-                    .derive(ur, CompressibleStage::Candidate, Some(j))
-                    .map_err(CompressibleError::InvalidState)?;
-                let alpha = (pl.velocity[axis].abs() + pl.sound_speed)
-                    .max(pr.velocity[axis].abs() + pr.sound_speed);
-                let fl = flux(ul, pl, axis);
-                let fr = flux(ur, pr, axis);
+                let pl = self.flux_primitives[i];
+                let pr = self.flux_primitives[j];
+                let alpha = pl.signal_speed(axis).max(pr.signal_speed(axis));
+                let fl = flux(ul, pl.velocity[axis], pl.pressure, axis);
+                let fr = flux(ur, pr.velocity[axis], pr.pressure, axis);
                 for d in 0..5 {
                     let shared = 0.5 * fl[d] + 0.5 * fr[d] - (0.5 * alpha) * (ur[d] - ul[d]);
                     let rate = shared / dx;
-                    self.change[i][d] -= rate;
-                    self.change[j][d] += rate;
+                    self.candidate[i][d] -= rate;
+                    self.candidate[j][d] += rate;
                     if !shared.is_finite()
                         || !rate.is_finite()
-                        || !self.change[i][d].is_finite()
-                        || !self.change[j][d].is_finite()
+                        || !self.candidate[i][d].is_finite()
+                        || !self.candidate[j][d].is_finite()
                     {
                         return Err(CompressibleError::Arithmetic(failure(
                             CompressibleStage::Candidate,
@@ -774,7 +797,7 @@ impl CompressibleSimulation {
         for i in 0..self.accepted.len() {
             checkpoint(cancel, CompressibleStage::Candidate, attempt, Some(i))?;
             self.candidate[i] =
-                std::array::from_fn(|d| self.accepted[i][d] + dt * self.change[i][d]);
+                std::array::from_fn(|d| self.accepted[i][d] + dt * self.candidate[i][d]);
             self.eos
                 .derive(self.candidate[i], CompressibleStage::Candidate, Some(i))
                 .map_err(CompressibleError::InvalidState)?;

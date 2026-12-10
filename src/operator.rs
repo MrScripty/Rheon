@@ -40,6 +40,11 @@ impl fmt::Display for OperatorError {
 
 impl std::error::Error for OperatorError {}
 
+struct PreparedBox<'a> {
+    face_weights: [&'a [f64]; 3],
+    diagonal: &'a [f64],
+}
+
 /// Symmetric integrated pressure operator for a single connected rectangular
 /// domain with fixed impermeable walls. Pressure is cell centered, speed is
 /// face centered, and units are metres, seconds, kilograms.
@@ -52,6 +57,7 @@ pub struct PressureOperator<'a> {
     surface: Option<crate::column_surface::PressureSurface<'a>>,
     flat_columns: Option<crate::FlatColumnMacGeometry<'a>>,
     face_densities: Option<[&'a [f64]; 3]>,
+    prepared_box: Option<PreparedBox<'a>>,
 }
 
 impl<'a> PressureOperator<'a> {
@@ -93,6 +99,7 @@ impl<'a> PressureOperator<'a> {
             surface: None,
             flat_columns: None,
             face_densities: None,
+            prepared_box: None,
         })
     }
 
@@ -133,6 +140,52 @@ impl<'a> PressureOperator<'a> {
             surface: None,
             flat_columns: None,
             face_densities: Some(densities),
+            prepared_box: None,
+        })
+    }
+
+    /// Materialize the fixed coefficients of one variable-density solve in
+    /// caller-owned scratch. Velocity correction uses the original face
+    /// densities to divide the signed pressure difference by density times spacing.
+    pub(crate) fn prepare_box<'scratch>(
+        &self,
+        mut weights: [&'scratch mut [f64]; 3],
+        diagonal: &'scratch mut [f64],
+    ) -> Result<PressureOperator<'scratch>, OperatorError>
+    where
+        'a: 'scratch,
+    {
+        let densities = self
+            .face_densities
+            .ok_or(OperatorError::InvalidPressureDomain)?;
+        if diagonal.len() != self.grid.cell_len()
+            || (0..3).any(|d| weights[d].len() != densities[d].len())
+        {
+            return Err(OperatorError::LengthMismatch);
+        }
+        for (d, values) in weights.iter_mut().enumerate() {
+            let spacing = self.grid.spacing()[d];
+            for (weight, &density) in values.iter_mut().zip(densities[d]) {
+                *weight = self.face_area[d] / (density * spacing);
+            }
+        }
+        let [nx, ny, nz] = self.grid.counts();
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let p = [i, j, k];
+                    diagonal[self.grid.cell_unchecked(p)] = self.sum_diagonal(p, |axis, q| {
+                        weights[axis.index()][self.grid.face_unchecked(axis, q)]
+                    });
+                }
+            }
+        }
+        Ok(PressureOperator {
+            prepared_box: Some(PreparedBox {
+                face_weights: weights.map(|axis| &*axis),
+                diagonal,
+            }),
+            ..*self
         })
     }
 
@@ -380,6 +433,9 @@ impl<'a> PressureOperator<'a> {
         if out.len() != self.grid.cell_len() {
             return Err(OperatorError::LengthMismatch);
         }
+        if let Some(prepared) = &self.prepared_box {
+            return self.apply_prepared_box(pressure, out, prepared.face_weights);
+        }
         let [nx, ny, _] = self.grid.counts();
         let counts = self.grid.counts();
         let strides = [1, nx, nx * ny];
@@ -442,6 +498,54 @@ impl<'a> PressureOperator<'a> {
                                 } else {
                                     self.face_weight(Axis::ALL[d], neighbor) * pressure[row]
                                 };
+                            }
+                        }
+                        if !value.is_finite() {
+                            return Err(OperatorError::ArithmeticFailure);
+                        }
+                        *output = value;
+                    }
+                    Ok(())
+                })
+            },
+        )
+    }
+
+    fn apply_prepared_box(
+        &self,
+        pressure: &[f64],
+        out: &mut [f64],
+        weights: [&[f64]; 3],
+    ) -> Result<(), OperatorError> {
+        let counts = self.grid.counts();
+        let [nx, ny, _] = counts;
+        // Each MAC field is extended only along its own normal axis.
+        let normal_strides = [1, nx, nx * ny];
+        crate::parallel::try_for_each_chunk_mut(
+            out,
+            crate::observation::CalculationStage::PressureOperator,
+            2048,
+            |start, out| {
+                let probe = crate::observation::WorkProbe::new(
+                    crate::observation::CalculationStage::PressureOperator,
+                );
+                crate::parallel::for_each_row_mut(out, start, counts, |row_start, origin, out| {
+                    let first_face = Axis::ALL.map(|axis| self.grid.face_unchecked(axis, origin));
+                    for (local, output) in out.iter_mut().enumerate() {
+                        let p = [origin[0] + local, origin[1], origin[2]];
+                        let row = row_start + local;
+                        let center = pressure[row];
+                        probe.visit(p);
+                        let mut value = 0.0;
+                        for d in 0..3 {
+                            let face = first_face[d] + local;
+                            if p[d] > 0 {
+                                value +=
+                                    weights[d][face] * (center - pressure[row - normal_strides[d]]);
+                            }
+                            if p[d] + 1 < counts[d] {
+                                value += weights[d][face + normal_strides[d]]
+                                    * (center - pressure[row + normal_strides[d]]);
                             }
                         }
                         if !value.is_finite() {
@@ -810,6 +914,23 @@ impl<'a> PressureOperator<'a> {
         Ok(())
     }
 
+    pub(crate) fn uniform_row_diagonals(&self, origin: [usize; 3]) -> Option<[f64; 3]> {
+        self.uniform_box_weights()?;
+        let counts = self.grid.counts();
+        // Y and Z neighbors are shared by the whole X row.
+        let mut mask = 0;
+        for d in 1..3 {
+            mask |= usize::from(origin[d] > 0) << (2 * d);
+            mask |= usize::from(origin[d] + 1 < counts[d]) << (2 * d + 1);
+        }
+        let neighbor = usize::from(counts[0] > 1);
+        Some([
+            self.box_diagonals[mask | (neighbor << 1)],
+            self.box_diagonals[mask | 3],
+            self.box_diagonals[mask | neighbor],
+        ])
+    }
+
     pub(crate) fn diagonal(&self, coordinate: [usize; 3]) -> f64 {
         if self.uniform_box_weights().is_some() {
             let counts = self.grid.counts();
@@ -820,18 +941,29 @@ impl<'a> PressureOperator<'a> {
             }
             return self.box_diagonals[mask];
         }
+        if let Some(prepared) = &self.prepared_box {
+            return prepared.diagonal[self.grid.cell_unchecked(coordinate)];
+        }
         if !self.is_wet(self.grid.cell_unchecked(coordinate)) {
             return 1.0;
         }
+        self.sum_diagonal(coordinate, |axis, p| self.face_weight(axis, p))
+    }
+
+    fn sum_diagonal(
+        &self,
+        coordinate: [usize; 3],
+        weight: impl Fn(Axis, [usize; 3]) -> f64,
+    ) -> f64 {
         let mut value = 0.0;
         for d in 0..3 {
             if coordinate[d] > 0 {
-                value += self.face_weight(Axis::ALL[d], coordinate);
+                value += weight(Axis::ALL[d], coordinate);
             }
             if coordinate[d] + 1 < self.grid.counts()[d] {
                 let mut hi = coordinate;
                 hi[d] += 1;
-                value += self.face_weight(Axis::ALL[d], hi);
+                value += weight(Axis::ALL[d], hi);
             }
         }
         value
@@ -895,6 +1027,42 @@ mod fixed_box_tests {
                 .is_some()
         );
     }
+
+    #[test]
+    fn prepared_box_matches_current_face_densities_bit_for_bit() {
+        let grid = GridGeometry::new([7, 1, 5], [0.17, 0.31, 0.26], [0.0; 3]).unwrap();
+        let [nx, ny, _] = grid.counts();
+        let pressure: Vec<_> = (0..grid.cell_len()).map(|i| (i as f64).sin()).collect();
+        let mut weights = Axis::ALL.map(|axis| vec![f64::NAN; grid.face_len(axis)]);
+        let mut diagonal = vec![f64::NAN; grid.cell_len()];
+        let mut expected = vec![0.0; grid.cell_len()];
+        let mut actual = vec![0.0; grid.cell_len()];
+
+        for offset in [0, 11] {
+            let density = Axis::ALL.map(|axis| {
+                (0..grid.face_len(axis))
+                    .map(|i| 1.0 + ((i + offset) % 17) as f64 * 3.1)
+                    .collect::<Vec<_>>()
+            });
+            let operator =
+                PressureOperator::with_face_densities(&grid, density.each_ref().map(Vec::as_slice))
+                    .unwrap();
+            let prepared = operator
+                .prepare_box(weights.each_mut().map(Vec::as_mut_slice), &mut diagonal)
+                .unwrap();
+            operator.apply_full(&pressure, &mut expected).unwrap();
+            prepared.apply_full(&pressure, &mut actual).unwrap();
+
+            for i in 0..grid.cell_len() {
+                let p = [i % nx, (i / nx) % ny, i / (nx * ny)];
+                assert_eq!(
+                    prepared.diagonal(p).to_bits(),
+                    operator.diagonal(p).to_bits()
+                );
+                assert_eq!(actual[i].to_bits(), expected[i].to_bits());
+            }
+        }
+    }
     #[test]
     fn cached_boundary_diagonals_match_original_order_for_every_row() {
         for counts in [[5, 4, 3], [1, 7, 2], [3, 1, 1], [1, 1, 1]] {
@@ -903,6 +1071,8 @@ mod fixed_box_tests {
             let counts = grid.counts();
             for z in 0..counts[2] {
                 for y in 0..counts[1] {
+                    let [left, interior, right] =
+                        operator.uniform_row_diagonals([0, y, z]).unwrap();
                     for x in 0..counts[0] {
                         let p = [x, y, z];
                         let mut original = 0.0_f64;
@@ -917,6 +1087,14 @@ mod fixed_box_tests {
                             }
                         }
                         assert_eq!(operator.diagonal(p).to_bits(), original.to_bits());
+                        let row_diagonal = if x == 0 {
+                            left
+                        } else if x + 1 == counts[0] {
+                            right
+                        } else {
+                            interior
+                        };
+                        assert_eq!(row_diagonal.to_bits(), original.to_bits());
                     }
                 }
             }

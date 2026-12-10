@@ -41,8 +41,9 @@ allocator bookkeeping, renderer/history/recording and process RSS. Those owners
 must charge their own memory when composing the complete mode. The coupled
 owner includes both state buffers, transport, stress and PCG, with minimum
 payload `8*(14*N+9*sum_face_lengths)` and actual-capacity admission. Construction
-supports counts4–64 per axis; it does not promise an allocation or runtime bound
-from counts alone. There is no performance claim.
+supports 4–64 cells per axis. Actual capacity determines memory admission.
+Whole-step CPU measurements cover motion, hydrostatic layers and rest.
+[CPU solve speed](../../docs/implementation/solve-speed.md)
 
 `tests/voxel_material_pressure_contract.rs` contains independent graph and
 half-column pressure oracles plus validation/state-preservation cases. Existing

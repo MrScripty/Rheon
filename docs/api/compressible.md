@@ -80,8 +80,9 @@ must return normally; caller panics are outside the typed error contract.
 
 `view()` borrows immutable accepted fields and the last accepted report. No
 scratch or mutable array escapes. A view cannot coexist with a mutating call.
-`allocated_bytes()` measures actual retained vector capacities: three five-f64
-state buffers plus one f64 incident-rate buffer (normally 128 bytes/cell).
+`allocated_bytes()` measures the retained capacities of two five-f64 state
+buffers, one five-f64 flux-primitive buffer, and one f64 incident-rate buffer.
+The payload is normally 128 bytes per cell.
 Checked capacity arithmetic, fallible reservations and actual capacity checking
 obey the caller's payload cap. This excludes caller inputs, stack/geometry/report
 values, allocator metadata, process RSS and export/storage/UI resources. Steps
@@ -148,6 +149,8 @@ Formula/one-step roundoff allowances and continuum accuracy have distinct gates.
 retries, diagnostics and cancellation callbacks, excluding exports.
 `host_kernel_seconds` accumulates candidate flux/update time across attempts.
 Both observations are separate from physical time and imply no speedup or real-time claim.
+Whole-step CPU comparisons include acoustic and shock fixtures.
+[CPU solve speed](../implementation/solve-speed.md)
 
 ## Disposable native reference output v1 and prospective refinement
 

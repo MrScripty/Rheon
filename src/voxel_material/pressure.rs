@@ -137,12 +137,18 @@ impl MaterialProjectionWorkspace {
             self.face_density.each_ref().map(|v| v.as_slice()),
         )?;
         operator.build_rhs_f64(predictor, dt, &mut self.rhs)?;
+        // These buffers hold velocity and divergence only after the solve.
+        // Borrow them for the fixed face weights and Jacobi diagonal first.
+        let prepared = operator.prepare_box(
+            self.velocity.each_mut().map(Vec::as_mut_slice),
+            &mut self.divergence,
+        )?;
+        let pressure =
+            self.pressure
+                .solve_rhs(&prepared, &self.rhs, dt, settings, &mut cancelled)?;
         for (out, input) in self.velocity.iter_mut().zip(predictor) {
             out.copy_from_slice(input);
         }
-        let pressure =
-            self.pressure
-                .solve_rhs(&operator, &self.rhs, dt, settings, &mut cancelled)?;
         let [x, y, z] = &mut self.velocity;
         operator.correct_candidate_f64(self.pressure.pressure(), dt, [x, y, z])?;
         operator.divergence_f64(

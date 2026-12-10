@@ -535,7 +535,7 @@ impl PressureWorkspace {
         &mut self,
         operator: &PressureOperator<'_>,
     ) -> Result<f64, PressureError> {
-        let grid = operator.geometry();
+        let counts = operator.geometry().counts();
         if operator.has_gauge() {
             self.residual[0] = 0.0;
             self.preconditioned.set(0, 0.0);
@@ -548,27 +548,33 @@ impl PressureWorkspace {
                 let probe = crate::observation::WorkProbe::new(
                     crate::observation::CalculationStage::Jacobi,
                 );
-                crate::parallel::for_each_row_mut(
-                    out,
-                    start,
-                    grid.counts(),
-                    |row_start, origin, out| {
-                        for (local, value) in out.iter_mut().enumerate() {
-                            let row = row_start + local;
-                            let p = [origin[0] + local, origin[1], origin[2]];
-                            probe.visit(p);
-                            if row == 0 && operator.has_gauge() {
-                                continue;
-                            }
-                            let diagonal = operator.diagonal(p);
-                            if !diagonal.is_finite() || diagonal <= 0.0 {
-                                return Err(PressureError::Breakdown { iteration: 0 });
-                            }
-                            *value = self.residual[row] / diagonal;
+                crate::parallel::for_each_row_mut(out, start, counts, |row_start, origin, out| {
+                    let uniform_diagonals = operator.uniform_row_diagonals(origin);
+                    for (local, value) in out.iter_mut().enumerate() {
+                        let row = row_start + local;
+                        let p = [origin[0] + local, origin[1], origin[2]];
+                        probe.visit(p);
+                        if row == 0 && operator.has_gauge() {
+                            continue;
                         }
-                        Ok(())
-                    },
-                )
+                        let diagonal = if let Some([left, interior, right]) = uniform_diagonals {
+                            if p[0] == 0 {
+                                left
+                            } else if p[0] + 1 == counts[0] {
+                                right
+                            } else {
+                                interior
+                            }
+                        } else {
+                            operator.diagonal(p)
+                        };
+                        if !diagonal.is_finite() || diagonal <= 0.0 {
+                            return Err(PressureError::Breakdown { iteration: 0 });
+                        }
+                        *value = self.residual[row] / diagonal;
+                    }
+                    Ok(())
+                })
             },
         )?;
         Ok(self.preconditioned.dot(&self.residual))
