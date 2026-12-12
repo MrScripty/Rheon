@@ -236,6 +236,8 @@ pub mod recording;
 mod compressible;
 pub use compressible::{
     COMPRESSIBLE_METHOD, CompressibleCause, CompressibleCheckpoint, CompressibleDiagnostics,
-    CompressibleError, CompressibleFailure, CompressiblePrimitive, CompressibleSimulation,
-    CompressibleStage, CompressibleStepReport, CompressibleView, ConservativeState, IdealGas,
+    CompressibleError, CompressibleFace, CompressibleFailure, CompressiblePrimitive,
+    CompressibleSimulation, CompressibleStage, CompressibleStepReport, CompressibleView,
+    ConservativeState, GasMixtureFace, GasMixtureProperties, GasMixtureSimulation, GasMixtureView,
+    GasSpeciesBalance, IdealGas,
 };
