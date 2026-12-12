@@ -17,7 +17,7 @@ pub struct RotatingCylinderEmitter {
     pub pressure_heads: [f64; 2],
     pub tracer_rate: f64,
     /// Positive jet peak velocity relative to the nozzle at time zero (m/s).
-    /// None retains pressure-head forcing. Some([0;3]) disables both jets.
+    /// `None` retains pressure-head forcing. `Some([0; 3])` disables both jets.
     pub emitted_velocity: Option<[f64; 3]>,
     /// Translation of the emitter centre in world m/s, independently of jet speed.
     pub motion_velocity: [f64; 3],
