@@ -2,6 +2,8 @@
 //! does not infer a volume; solid admission is deliberately limited to a
 //! connected, consistently wound, watertight convex shell. Response is a
 //! conservative swept contact, not an SPH pressure/shear boundary or body solver.
+mod distance;
+
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -44,7 +46,7 @@ impl fmt::Display for MeshCollisionError {
 }
 impl std::error::Error for MeshCollisionError {}
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Bounds {
     low: [f64; 3],
     high: [f64; 3],
@@ -84,7 +86,7 @@ impl Bounds {
         true
     }
 }
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Node {
     bounds: Bounds,
     begin: usize,
@@ -95,7 +97,7 @@ struct Node {
 /// Immutable validated geometry and balanced BVH. Construction owns bounded
 /// allocations; collision queries allocate nothing. Input vector capacities are
 /// included in `allocated_bytes`, including caller over-allocation.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct CollisionMesh {
     vertices: Vec<[f64; 3]>,
     triangles: Vec<[usize; 3]>,
@@ -225,20 +227,99 @@ impl CollisionMesh {
             + self.order.capacity() * std::mem::size_of::<usize>()
             + self.nodes.capacity() * std::mem::size_of::<Node>()
     }
+    // Retain validated immutable geometry with canonical capacities independent
+    // of any caller over-allocation. No second topology validation is needed.
+    pub(crate) fn compact_bytes(&self) -> usize {
+        std::mem::size_of_val(self.vertices())
+            + std::mem::size_of_val(self.triangles())
+            + std::mem::size_of_val(self.normals.as_slice())
+            + std::mem::size_of_val(self.order.as_slice())
+            + std::mem::size_of_val(self.nodes.as_slice())
+    }
+    pub(crate) fn compact_copy(&self) -> Result<Self, MeshCollisionError> {
+        fn copy<T: Copy>(data: &[T]) -> Result<Vec<T>, MeshCollisionError> {
+            let mut target = reserve(data.len())?;
+            target.extend_from_slice(data);
+            Ok(target)
+        }
+        Ok(Self {
+            vertices: copy(&self.vertices)?,
+            triangles: copy(&self.triangles)?,
+            normals: copy(&self.normals)?,
+            order: copy(&self.order)?,
+            nodes: copy(&self.nodes)?,
+            bounds: self.bounds,
+            policy: self.policy,
+            epsilon: self.epsilon,
+        })
+    }
+    // Test the open segment between a shear sample and a wall patch.
+    // Stop just outside the target triangle's contact prism. Any earlier
+    // surface crossing invalidates the proposed sample in a reentrant part.
+    pub(crate) fn visible_from_wall(
+        &self,
+        wall: [f64; 3],
+        sample: [f64; 3],
+        normal_gap: f64,
+    ) -> bool {
+        let t = 4.0 * self.epsilon / normal_gap;
+        if !(0.0..0.01).contains(&t) {
+            return false;
+        }
+        let end = std::array::from_fn(|d| wall[d] + t * (sample[d] - wall[d]));
+        self.resolve_segment(sample, end, [0.; 3])
+            .is_ok_and(|(hit, _)| hit == end)
+    }
+    fn contact_bounds(&self, d: usize) -> std::ops::RangeInclusive<f64> {
+        (self.bounds.low[d] - self.epsilon)..=(self.bounds.high[d] + self.epsilon)
+    }
+
+    fn in_half_space(&self, point: [f64; 3], normal: [f64; 3], anchor: usize) -> bool {
+        dot(normal, sub(point, self.vertices[anchor])) <= self.epsilon
+    }
+
     /// Inside or within the numerical contact tolerance of an admitted convex
     /// solid. Surface policy never labels any point as an interior.
     pub fn contains_or_touches(&self, point: [f64; 3]) -> bool {
         self.policy == MeshPolicy::ConvexSolid
             && point.iter().all(|v| v.is_finite())
-            && (0..3).all(|d| {
-                point[d] >= self.bounds.low[d] - self.epsilon
-                    && point[d] <= self.bounds.high[d] + self.epsilon
-            })
+            && (0..3).all(|d| self.contact_bounds(d).contains(&point[d]))
             && self
                 .triangles
                 .iter()
                 .zip(&self.normals)
-                .all(|(t, n)| dot(*n, sub(point, self.vertices[t[0]])) <= self.epsilon)
+                .all(|(t, n)| self.in_half_space(point, *n, t[0]))
+    }
+
+    /// Pointwise contact on a finite, increasing row of grid centres.
+    pub(crate) fn convex_x_span(&self, xs: &[f64], y: f64, z: f64) -> std::ops::Range<usize> {
+        debug_assert_eq!(self.policy, MeshPolicy::ConvexSolid);
+        if !self.contact_bounds(1).contains(&y) || !self.contact_bounds(2).contains(&z) {
+            return 0..0;
+        }
+        let bounds = self.contact_bounds(0);
+        let mut start = xs.partition_point(|x| x < bounds.start());
+        let mut end = xs.partition_point(|x| x <= bounds.end());
+        for (t, &normal) in self.triangles.iter().zip(&self.normals) {
+            if start == end {
+                break;
+            }
+            // Signed distance is monotone along X. Trim only the outside end
+            // using the same rounded dot product as contains_or_touches.
+            // Solving for the continuous crossing and rounding to an index
+            // can misclassify centres at the contact tolerance.
+            let outside = |i: usize| !self.in_half_space([xs[i], y, z], normal, t[0]);
+            if normal[0] < 0.0 {
+                while start < end && outside(start) {
+                    start += 1;
+                }
+            } else {
+                while start < end && outside(end - 1) {
+                    end -= 1;
+                }
+            }
+        }
+        start..end
     }
     fn validate_solid(&mut self) -> Result<(), MeshCollisionError> {
         // Distinct indices at the same position are not a solid seam weld.

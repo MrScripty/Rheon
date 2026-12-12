@@ -62,6 +62,99 @@ fn bits(s: &VoxelMaterialSimulation) -> Vec<u64> {
 }
 
 #[test]
+fn water_air_wraps_either_way_on_each_axis_with_free_slip_side_walls() {
+    let grid = GridGeometry::new([5, 6, 7], [0.19, 0.17, 0.13], [0.25, -0.5, 1.0]).unwrap();
+    let counts = grid.counts();
+    let dt = 0.015;
+    let mut max_fraction_error = 0.0_f64;
+    let mut max_speed_error = 0.0_f64;
+    let mut max_relative_mass_drift = 0.0_f64;
+    for (d, axis) in AXES.into_iter().enumerate() {
+        let mut periodic = [false; 3];
+        periodic[d] = true;
+        let mut fraction = vec![0.0; grid.cell_len()];
+        for z in 0..counts[2] {
+            for y in 0..counts[1] {
+                for x in 0..counts[0] {
+                    let p = [x, y, z];
+                    fraction[grid.cell_index(p).unwrap()] = if p[d] < 2 { 1.0 } else { 0.0 };
+                }
+            }
+        }
+        for sign in [-1.0, 1.0] {
+            let mut acceleration = [0.0; 3];
+            acceleration[d] = sign * 1.5;
+            let mut s = VoxelMaterialSimulation::new_with_periodic_axes(
+                grid.clone(),
+                MaterialPair::water_air(),
+                &fraction,
+                config(acceleration),
+                periodic,
+            )
+            .unwrap();
+            let initial = s.step(dt, |_| false).unwrap().phase_masses;
+            let mut expected: Vec<f64> = (0..counts[d])
+                .map(|i| if i < 2 { 1.0 } else { 0.0 })
+                .collect();
+            for step in 1..13 {
+                let mut last = VoxelMaterialStage::BeforeTransport;
+                let report = s
+                    .step(dt, |stage| {
+                        last = stage;
+                        false
+                    })
+                    .unwrap_or_else(|error| {
+                        panic!("{axis:?} sign={sign} step={step} after {last:?}: {error:?}")
+                    });
+                assert_eq!(report.dt, dt);
+                let courant = step as f64 * dt * acceleration[d].abs() * dt / grid.spacing()[d];
+                let before = expected.clone();
+                for (i, f) in expected.iter_mut().enumerate() {
+                    let donor = if sign > 0.0 {
+                        (i + counts[d] - 1) % counts[d]
+                    } else {
+                        (i + 1) % counts[d]
+                    };
+                    *f = (1.0 - courant) * before[i] + courant * before[donor];
+                }
+                for z in 0..counts[2] {
+                    for y in 0..counts[1] {
+                        for x in 0..counts[0] {
+                            let p = [x, y, z];
+                            let actual = s.state().liquid_fraction()[grid.cell_index(p).unwrap()];
+                            max_fraction_error =
+                                max_fraction_error.max((actual - expected[p[d]]).abs());
+                        }
+                    }
+                }
+                for (actual, before) in report.phase_masses.into_iter().zip(initial) {
+                    max_relative_mass_drift =
+                        max_relative_mass_drift.max((actual - before).abs() / before);
+                }
+                assert!(report.viscosity.dissipation < 1e-20);
+                assert!(report.projection.actual_divergence_max < 1e-9);
+                let speed = (step + 1) as f64 * dt * acceleration[d];
+                for &u in s.state().velocity(axis) {
+                    max_speed_error = max_speed_error.max((u - speed).abs());
+                }
+            }
+            let saved = bits(&s);
+            assert!(matches!(
+                s.step(dt, |stage| stage == VoxelMaterialStage::BeforeCommit),
+                Err(VoxelMaterialError::Cancelled)
+            ));
+            assert_eq!(bits(&s), saved);
+        }
+    }
+    eprintln!(
+        "mixed channel max fraction error={max_fraction_error:e}, max speed error={max_speed_error:e} m/s, max relative phase mass drift={max_relative_mass_drift:e}"
+    );
+    assert!(max_fraction_error < 1e-10);
+    assert!(max_speed_error < 1e-10);
+    assert!(max_relative_mass_drift < 1e-10);
+}
+
+#[test]
 fn one_phase_limits_and_arbitrary_material_zero_gravity_remain_at_rest() {
     let g = GridGeometry::new([4; 3], [0.25; 3], [0.0; 3]).unwrap();
     for f in [

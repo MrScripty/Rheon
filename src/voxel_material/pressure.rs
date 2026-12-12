@@ -1,9 +1,220 @@
 use super::{
     VoxelMaterialError, VoxelMaterialState, allocate, capacity, check_limit, faces, payload,
 };
+use crate::operator::OpenPressureBoundary;
 use crate::{
-    Axis, GridGeometry, PressureOperator, PressureReport, PressureSettings, PressureWorkspace,
+    Axis, GridGeometry, PressureError, PressureOperator, PressureReport, PressureSettings,
+    PressureWorkspace,
 };
+
+/// Selects the pressure preconditioner and execution device. Optional
+/// cut-cell transport and viscosity acceleration are selected separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "desktop",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum PressureBackend {
+    #[default]
+    Cpu,
+    Cuda,
+    /// CPU PCG with a symmetric aggregation multigrid cycle.
+    Multigrid,
+    /// CUDA PCG with a device-resident symmetric aggregation multigrid cycle.
+    CudaMultigrid,
+}
+
+impl PressureBackend {
+    pub const fn is_cuda(self) -> bool {
+        matches!(self, Self::Cuda | Self::CudaMultigrid)
+    }
+
+    pub const fn is_multigrid(self) -> bool {
+        matches!(self, Self::Multigrid | Self::CudaMultigrid)
+    }
+
+    /// Persistent numerical device arrays only. Excludes driver, CUDA and
+    /// cuBLAS overhead. Available for planning on a CPU-only host.
+    pub fn device_array_bytes(self, grid: &GridGeometry) -> Result<usize, VoxelMaterialError> {
+        if !self.is_cuda() {
+            return Ok(0);
+        }
+        if !super::supports_counts(grid) {
+            return Err(VoxelMaterialError::UnsupportedCounts);
+        }
+        // native/cuda reserves five stencil and five Krylov fields, then
+        // five stencil and three V-cycle fields per coarse cell.
+        let mut bytes = payload(10, 0, grid)?;
+        if self.is_multigrid() {
+            let mut shape = grid.counts();
+            while shape.iter().any(|&n| n > 2) {
+                shape = shape.map(|n| n.div_ceil(2));
+                bytes += shape.iter().product::<usize>() * 8 * size_of::<f64>();
+            }
+        }
+        Ok(bytes)
+    }
+
+    pub const fn is_compiled(self) -> bool {
+        match self {
+            Self::Cpu | Self::Multigrid => true,
+            Self::Cuda | Self::CudaMultigrid => cfg!(all(
+                feature = "cuda",
+                target_os = "linux",
+                target_arch = "x86_64"
+            )),
+        }
+    }
+
+    pub(super) fn hierarchy_bytes(self, grid: &GridGeometry) -> Result<usize, VoxelMaterialError> {
+        if self == Self::Multigrid {
+            PressureWorkspace::hierarchy_bytes(grid).ok_or(VoxelMaterialError::CapacityOverflow)
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub(super) fn host_pressure_cell_arrays(self) -> usize {
+        match self {
+            Self::Cpu | Self::Multigrid => 6,
+            // Three lower-face arrays, Dirichlet terms, pressure and residual.
+            // CUDA borrows the prepared diagonal while uploading the stencil.
+            Self::Cuda | Self::CudaMultigrid => 6,
+        }
+    }
+}
+
+/// For a sealed box, keep small differences in the low-density phase
+/// resolvable. Choose the first lightest fluid cell in storage order.
+/// Both solve and recording use the same accepted fraction field.
+pub(crate) fn multigrid_reference(
+    grid: &GridGeometry,
+    materials: super::MaterialPair,
+    fraction: &[f64],
+    solid: Option<crate::solid_mask::SolidView<'_>>,
+) -> usize {
+    let mut minimum = f64::INFINITY;
+    let mut reference = 0;
+    for (i, &f) in fraction.iter().enumerate() {
+        let density = materials.density(f);
+        if density < minimum && !solid.is_some_and(|s| s.contains_index(grid, i)) {
+            minimum = density;
+            reference = i;
+        }
+    }
+    reference
+}
+
+pub(super) fn open_boundary(
+    state: &VoxelMaterialState,
+    homogeneous: bool,
+) -> Option<OpenPressureBoundary> {
+    (!state.open.is_empty()).then(|| OpenPressureBoundary {
+        pressure: state.open.0.map(|pair| {
+            pair.map(|face| {
+                face.and_then(|face| face.pressure())
+                    .map(|p| if homogeneous { 0.0 } else { p })
+            })
+        }),
+        normal_velocity: state.open.0.map(|[lo, hi]| {
+            [
+                lo.and_then(|face| face.prescribed_speed(0)).unwrap_or(0.0),
+                hi.and_then(|face| face.prescribed_speed(1)).unwrap_or(0.0),
+            ]
+        }),
+    })
+}
+
+enum PressureSolver {
+    Cpu(PressureWorkspace),
+    #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+    Cuda(super::cuda_pressure::CudaPressure, PressureBackend),
+}
+
+impl PressureSolver {
+    fn new(
+        grid: &GridGeometry,
+        limit: usize,
+        backend: PressureBackend,
+    ) -> Result<Self, VoxelMaterialError> {
+        match backend {
+            PressureBackend::Cpu => Ok(Self::Cpu(PressureWorkspace::new(grid, limit)?)),
+            PressureBackend::Multigrid => {
+                Ok(Self::Cpu(PressureWorkspace::with_multigrid(grid, limit)?))
+            }
+            PressureBackend::Cuda | PressureBackend::CudaMultigrid => {
+                #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+                {
+                    Ok(Self::Cuda(
+                        super::cuda_pressure::CudaPressure::new(grid, limit, backend)?,
+                        backend,
+                    ))
+                }
+                #[cfg(not(all(feature = "cuda", target_os = "linux", target_arch = "x86_64")))]
+                {
+                    Err(VoxelMaterialError::CudaPressureUnavailable(
+                        "build with the cuda feature on x86-64 Linux".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Cpu(workspace) => workspace.allocated_bytes(),
+            #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+            Self::Cuda(workspace, _) => workspace.allocated_bytes(),
+        }
+    }
+
+    fn pressure(&self) -> &[f64] {
+        match self {
+            Self::Cpu(workspace) => workspace.pressure(),
+            #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+            Self::Cuda(workspace, _) => workspace.pressure(),
+        }
+    }
+
+    fn solve_rhs(
+        &mut self,
+        operator: &PressureOperator<'_>,
+        state: &VoxelMaterialState,
+        rhs: &[f64],
+        dt: f64,
+        settings: PressureSettings,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<PressureReport, VoxelMaterialError> {
+        let reference = || {
+            if operator.has_gauge() {
+                super::multigrid_reference(
+                    state.geometry(),
+                    state.materials(),
+                    state.liquid_fraction(),
+                    state.solid(),
+                )
+            } else {
+                0
+            }
+        };
+        match self {
+            Self::Cpu(workspace) => {
+                workspace.set_multigrid_reference(reference);
+                Ok(workspace.solve_rhs(operator, rhs, dt, settings, cancelled)?)
+            }
+            #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+            Self::Cuda(workspace, backend) => {
+                let gauge = if backend.is_multigrid() {
+                    reference()
+                } else {
+                    0
+                };
+                workspace.solve(operator, rhs, dt, settings, gauge, cancelled)
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectionReport {
@@ -29,7 +240,7 @@ impl ProjectedVelocity<'_> {
     }
 }
 
-/// Jacobi-PCG scratch for a filled box. Payload admission includes the supplied
+/// Pressure projection scratch for a filled box. Payload admission includes the supplied
 /// authoritative state and all owned actual Vec capacities, including PCG.
 pub struct MaterialProjectionWorkspace {
     grid: GridGeometry,
@@ -37,13 +248,23 @@ pub struct MaterialProjectionWorkspace {
     face_density: [Vec<f64>; 3],
     rhs: Vec<f64>,
     divergence: Vec<f64>,
-    pressure: PressureWorkspace,
+    pressure: PressureSolver,
     allocated_bytes: usize,
 }
 impl MaterialProjectionWorkspace {
     pub fn new(state: &VoxelMaterialState, limit: usize) -> Result<Self, VoxelMaterialError> {
+        Self::new_with_backend(state, limit, PressureBackend::Cpu)
+    }
+
+    pub fn new_with_backend(
+        state: &VoxelMaterialState,
+        limit: usize,
+        backend: PressureBackend,
+    ) -> Result<Self, VoxelMaterialError> {
         let grid = state.geometry();
-        let own_minimum = payload(8, 2, grid)?; // two cell scratch + six PCG; two face fields
+        let own_minimum = payload(2 + backend.host_pressure_cell_arrays(), 2, grid)?
+            .checked_add(backend.hierarchy_bytes(grid)?)
+            .ok_or(VoxelMaterialError::CapacityOverflow)?;
         let aggregate = own_minimum
             .checked_add(state.allocated_bytes())
             .ok_or(VoxelMaterialError::CapacityOverflow)?;
@@ -65,7 +286,7 @@ impl MaterialProjectionWorkspace {
                 required: aggregate,
                 limit,
             })?;
-        let pressure = PressureWorkspace::new(grid, remaining)?;
+        let pressure = PressureSolver::new(grid, remaining, backend)?;
         let allocated_bytes = own
             .checked_add(pressure.allocated_bytes())
             .ok_or(VoxelMaterialError::CapacityOverflow)?;
@@ -97,6 +318,73 @@ impl MaterialProjectionWorkspace {
         predictor: [&[f64]; 3],
         dt: f64,
         settings: PressureSettings,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<ProjectedVelocity<'a>, VoxelMaterialError> {
+        self.project_with_face_pressure(state, predictor, dt, settings, false, cancelled)
+    }
+
+    pub(super) fn project_for_step<'a>(
+        &'a mut self,
+        state: &VoxelMaterialState,
+        predictor: [&[f64]; 3],
+        dt: f64,
+        settings: PressureSettings,
+        cancelled: impl FnMut() -> bool,
+        #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))] device: Option<
+            &mut rheon_cuda::CutWorkspace,
+        >,
+    ) -> Result<ProjectedVelocity<'a>, VoxelMaterialError> {
+        #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+        let mut cancelled = cancelled;
+        #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+        // The fused cut projection only encodes uniform exterior data.
+        // A nested interface uses host assembly and the same GPU PCG.
+        if !state.refinement_axes().contains(&true)
+            && let Some(bulk) = device
+            && let PressureSolver::Cuda(pcg, PressureBackend::CudaMultigrid) = &mut self.pressure
+        {
+            if state.geometry() != &self.grid {
+                return Err(VoxelMaterialError::GeometryMismatch);
+            }
+            let scratch = super::cuda_pressure::CutScratch {
+                density: self.face_density.each_mut().map(Vec::as_mut_slice),
+                rhs: &mut self.rhs,
+                velocity: &mut self.velocity,
+                divergence: &mut self.divergence,
+            };
+            let report = match pcg.project_cut(
+                state,
+                predictor,
+                (dt, settings),
+                bulk,
+                scratch,
+                &mut cancelled,
+            ) {
+                // Reassemble near-solenoidal predictors with shared,
+                // compensated face fluxes. Keep the same CUDA PCG solver.
+                Err(VoxelMaterialError::Pressure(PressureError::IncompatibleRhs { .. }))
+                    if state.open.is_empty() =>
+                {
+                    return self.project(state, predictor, dt, settings, cancelled);
+                }
+                result => result.map_err(projection_error)?,
+            };
+            return Ok(ProjectedVelocity {
+                velocity: &self.velocity,
+                pressure: self.pressure.pressure(),
+                report,
+            });
+        }
+        self.project(state, predictor, dt, settings, cancelled)
+    }
+
+    pub(crate) fn project_with_face_pressure<'a>(
+        &'a mut self,
+        state: &VoxelMaterialState,
+        predictor: [&[f64]; 3],
+        dt: f64,
+        settings: PressureSettings,
+        homogeneous: bool,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<ProjectedVelocity<'a>, VoxelMaterialError> {
         if state.geometry() != &self.grid {
@@ -115,8 +403,13 @@ impl MaterialProjectionWorkspace {
                         let p = [i, j, k];
                         let mut lo = p;
                         let mut hi = p;
-                        lo[d] = p[d].saturating_sub(1);
-                        hi[d] = p[d].min(counts[d] - 1);
+                        if state.periodic.0[d] {
+                            hi[d] = state.periodic.canonical_face(d, p[d], counts[d]);
+                            lo[d] = state.periodic.previous(d, hi[d], counts[d]);
+                        } else {
+                            lo[d] = p[d].saturating_sub(1);
+                            hi[d] = p[d].min(counts[d] - 1);
+                        }
                         let a = state
                             .materials
                             .density(state.liquid_fraction[self.grid.cell_unchecked(lo)]);
@@ -132,10 +425,17 @@ impl MaterialProjectionWorkspace {
                 }
             }
         }
-        let operator = PressureOperator::with_face_densities(
+        let open = open_boundary(state, homogeneous);
+        let operator = PressureOperator::with_periodic_face_densities(
             &self.grid,
             self.face_density.each_ref().map(|v| v.as_slice()),
-        )?;
+            state.periodic,
+        )?
+        .with_solid(state.solid())
+        .with_open_faces(open)
+        .with_interface_normals(std::array::from_fn(|d| {
+            state.interface_phase[d].map(|_| state.velocity[d].as_slice())
+        }));
         operator.build_rhs_f64(predictor, dt, &mut self.rhs)?;
         // These buffers hold velocity and divergence only after the solve.
         // Borrow them for the fixed face weights and Jacobi diagonal first.
@@ -143,9 +443,33 @@ impl MaterialProjectionWorkspace {
             self.velocity.each_mut().map(Vec::as_mut_slice),
             &mut self.divergence,
         )?;
-        let pressure =
+        let mut result =
             self.pressure
-                .solve_rhs(&prepared, &self.rhs, dt, settings, &mut cancelled)?;
+                .solve_rhs(&prepared, state, &self.rhs, dt, settings, &mut cancelled);
+        if matches!(
+            result,
+            Err(VoxelMaterialError::Pressure(
+                PressureError::IncompatibleRhs { .. }
+            ))
+        ) && state.open.is_empty()
+        {
+            // The predictor may be almost solenoidal. Differencing speeds
+            // before multiplying by area then loses bits on the scale of
+            // velocity, while compatibility is tested on the much smaller
+            // flux residual. Reassemble shared face fluxes once. The same
+            // strict compatibility and divergence gates still apply.
+            compensated_closed_rhs(
+                &self.grid,
+                state.cut_cell_geometry(),
+                predictor,
+                dt,
+                &mut self.rhs,
+            )?;
+            result =
+                self.pressure
+                    .solve_rhs(&prepared, state, &self.rhs, dt, settings, &mut cancelled);
+        }
+        let pressure = result.map_err(projection_error)?;
         for (out, input) in self.velocity.iter_mut().zip(predictor) {
             out.copy_from_slice(input);
         }
@@ -173,5 +497,43 @@ impl MaterialProjectionWorkspace {
                 actual_divergence_max,
             },
         })
+    }
+}
+
+// Used only after the operator has validated face lengths, seams and walls.
+// Each interior face contributes the same binary64 value with opposite
+// signs to its two cells. No mean subtraction or gauge-cell repair.
+fn compensated_closed_rhs(
+    grid: &GridGeometry,
+    cut: Option<&crate::CutCellGeometry>,
+    velocity: [&[f64]; 3],
+    dt: f64,
+    rhs: &mut [f64],
+) -> Result<(), VoxelMaterialError> {
+    let [x, y, z] = grid.spacing();
+    let area = [y * z, x * z, x * y];
+    for (i, value) in rhs.iter_mut().enumerate() {
+        let p = super::coordinate(grid, i);
+        let flux = super::sum(Axis::ALL.into_iter().flat_map(|axis| {
+            let d = axis.index();
+            let mut hi = p;
+            hi[d] += 1;
+            let rate = |q| {
+                let face = grid.face_unchecked(axis, q);
+                cut.map_or(area[d], |c| c.open_areas(axis)[face]) * velocity[d][face]
+            };
+            [rate(p), -rate(hi)]
+        }))?;
+        *value = super::divide(flux, dt)?;
+    }
+    Ok(())
+}
+
+fn projection_error(error: VoxelMaterialError) -> VoxelMaterialError {
+    match error {
+        VoxelMaterialError::Pressure(PressureError::Cancelled { .. }) => {
+            VoxelMaterialError::Cancelled
+        }
+        error => error,
     }
 }

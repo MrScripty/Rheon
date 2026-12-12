@@ -1,0 +1,359 @@
+//! Symmetric V-cycle for the integrated, variable-density voxel operator.
+//! P assigns one pressure per 2x2x2 aggregate of fluid cells. Pᵀ sums
+//! integrated residuals. In PᵀAP internal edges cancel and every crossing
+//! edge retains its original conductance, including periodic seam edges.
+//! Full cells inside a solid have no transfer and no incident edges.
+use super::{PressureError, PressureOperator, allocate, compensated_sum};
+
+const DAMPING: f64 = 2.0 / 3.0;
+const COARSE_SWEEPS: usize = 16;
+// Piecewise constant prolongation concentrates the gradient on one face
+// in two. A positive correction scale preserves symmetry and definiteness.
+const CORRECTION: f64 = 1.6;
+
+#[derive(Clone, Copy, Default)]
+struct Row {
+    lower: [f64; 3],
+    boundary: f64,
+    relax: f64,
+}
+
+struct Level {
+    counts: [usize; 3],
+    rows: Vec<Row>,
+    rhs: Vec<f64>,
+    x: Vec<f64>,
+    work: Vec<f64>,
+}
+
+pub(super) struct Multigrid {
+    pub(super) reference: usize,
+    levels: Vec<Level>,
+}
+
+fn shapes(counts: [usize; 3]) -> impl Iterator<Item = [usize; 3]> {
+    std::iter::successors(Some(counts), |n| {
+        n.iter().any(|&x| x > 2).then(|| n.map(|x| x.div_ceil(2)))
+    })
+    .skip(1)
+}
+
+fn index([nx, ny, _]: [usize; 3], [i, j, k]: [usize; 3]) -> usize {
+    i + nx * (j + ny * k)
+}
+
+fn visit_cells(counts: [usize; 3], mut visit: impl FnMut([usize; 3], usize)) {
+    let [nx, ny, nz] = counts;
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let p = [i, j, k];
+                visit(p, index(counts, p));
+            }
+        }
+    }
+}
+
+fn parent(counts: [usize; 3], p: [usize; 3]) -> usize {
+    index(counts, p.map(|v| v / 2))
+}
+
+impl Multigrid {
+    pub(super) fn minimum_bytes(counts: [usize; 3]) -> Option<usize> {
+        shapes(counts).try_fold(0usize, |total, n| {
+            let cells = n.into_iter().try_fold(1usize, usize::checked_mul)?;
+            let data = cells.checked_mul(size_of::<Row>() + 3 * size_of::<f64>())?;
+            total.checked_add(size_of::<Level>())?.checked_add(data)
+        })
+    }
+
+    pub(super) fn new(counts: [usize; 3]) -> Result<Self, PressureError> {
+        let mut levels = Vec::new();
+        levels
+            .try_reserve_exact(shapes(counts).count())
+            .map_err(|_| PressureError::AllocationFailed)?;
+        for counts in shapes(counts) {
+            let cells = counts.iter().product();
+            let mut rows = Vec::new();
+            rows.try_reserve_exact(cells)
+                .map_err(|_| PressureError::AllocationFailed)?;
+            rows.resize(cells, Row::default());
+            levels.push(Level {
+                counts,
+                rows,
+                rhs: allocate(cells)?,
+                x: allocate(cells)?,
+                work: allocate(cells)?,
+            });
+        }
+        Ok(Self {
+            levels,
+            reference: 0,
+        })
+    }
+
+    pub(super) fn allocated_bytes(&self) -> Result<usize, PressureError> {
+        let mut total = self.levels.capacity() * size_of::<Level>();
+        for level in &self.levels {
+            for bytes in [
+                level.rows.capacity() * size_of::<Row>(),
+                level.rhs.capacity() * size_of::<f64>(),
+                level.x.capacity() * size_of::<f64>(),
+                level.work.capacity() * size_of::<f64>(),
+            ] {
+                total = total
+                    .checked_add(bytes)
+                    .ok_or(PressureError::AllocationFailed)?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Reuse allocations, but rebuild coefficients on every changed RHS.
+    /// The same workspace can see different fractions and boundary types.
+    pub(super) fn prepare(&mut self, op: &PressureOperator<'_>) -> Result<(), PressureError> {
+        let counts = op.geometry().counts();
+        let (first, rest) = self
+            .levels
+            .split_first_mut()
+            .ok_or(PressureError::InvalidSettings)?;
+        first.rows.fill(Row::default());
+        op.visit_box_edges(|p, lower| first.add_child(p, lower, 0.0))?;
+        let [nx, ny, _] = counts;
+        op.pressure_faces(|i, weight, _| {
+            let p = [i % nx, i / nx % ny, i / (nx * ny)];
+            first.rows[parent(first.counts, p)].boundary += weight;
+            Ok(())
+        })?;
+        first.finish()?;
+        let mut previous = first;
+        for next in rest {
+            next.rows.fill(Row::default());
+            visit_cells(previous.counts, |p, i| {
+                let cell = previous.rows[i];
+                next.add_child(p, cell.lower, cell.boundary);
+            });
+            next.finish()?;
+            previous = next;
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        op: &PressureOperator<'_>,
+        rhs: &mut [f64],
+        x: &mut [f64],
+        work: &mut [f64],
+    ) -> Result<(), PressureError> {
+        // Lift a gauge-eliminated residual back to the full compatible
+        // system. The adjoint map subtracts x[reference] on return. Only scratch
+        // changes here. The original physical RHS is always tested intact.
+        let gauge = op.has_gauge();
+        if gauge {
+            rhs[self.reference] = 0.0;
+            rhs[self.reference] = -compensated_sum(rhs.iter().copied());
+        }
+        let diagonal = op.prepared_diagonal()?;
+        for ((v, &r), &d) in x.iter_mut().zip(rhs.iter()).zip(diagonal) {
+            *v = DAMPING * r / d;
+        }
+        op.apply_full(x, work)?;
+        correct(op.geometry().counts(), rhs, work, x, &mut self.levels);
+        op.clear_solid_pressure(x);
+        op.apply_full(x, work)?;
+        for (((v, &r), &a), &d) in x.iter_mut().zip(rhs.iter()).zip(work.iter()).zip(diagonal) {
+            *v += DAMPING * (r - a) / d;
+        }
+        if gauge {
+            rhs[self.reference] = 0.0;
+            let shift = x[self.reference];
+            for v in &mut *x {
+                *v -= shift;
+            }
+            op.clear_solid_pressure(x);
+        }
+        Ok(())
+    }
+}
+
+impl Level {
+    fn add_child(&mut self, p: [usize; 3], lower: [f64; 3], boundary: f64) {
+        let row = &mut self.rows[parent(self.counts, p)];
+        row.boundary += boundary;
+        for d in 0..3 {
+            // Skip edges inside one aggregate, including a collapsed seam.
+            if p[d].is_multiple_of(2) && self.counts[d] > 1 {
+                row.lower[d] += lower[d];
+            }
+        }
+    }
+
+    fn edges(counts: [usize; 3], rows: &[Row], mut visit: impl FnMut(usize, usize, f64)) {
+        let [nx, ny, _] = counts;
+        let stride = [1, nx, nx * ny];
+        visit_cells(counts, |p, i| {
+            for d in 0..3 {
+                let j = if p[d] == 0 {
+                    i + (counts[d] - 1) * stride[d]
+                } else {
+                    i - stride[d]
+                };
+                visit(i, j, rows[i].lower[d]);
+            }
+        });
+    }
+
+    fn finish(&mut self) -> Result<(), PressureError> {
+        // Use the RHS as temporary storage for the diagonal.
+        for (v, row) in self.rhs.iter_mut().zip(&self.rows) {
+            *v = row.boundary;
+        }
+        let diagonal = &mut self.rhs;
+        Self::edges(self.counts, &self.rows, |i, j, w| {
+            diagonal[i] += w;
+            diagonal[j] += w;
+        });
+        for (row, &d) in self.rows.iter_mut().zip(&self.rhs) {
+            if !d.is_finite() || d < 0.0 {
+                return Err(PressureError::Breakdown { iteration: 0 });
+            }
+            row.relax = if d > 0.0 { DAMPING / d } else { 0.0 };
+        }
+        Ok(())
+    }
+
+    fn multiply(&mut self) {
+        let out = &mut self.work;
+        for ((v, row), x) in out.iter_mut().zip(&self.rows).zip(&self.x) {
+            *v = row.boundary * x;
+        }
+        Self::edges(self.counts, &self.rows, |i, j, w| {
+            let flux = w * (self.x[i] - self.x[j]);
+            out[i] += flux;
+            out[j] -= flux;
+        });
+    }
+
+    fn smooth(&mut self) {
+        self.multiply();
+        for (((v, &r), &ax), row) in self
+            .x
+            .iter_mut()
+            .zip(&self.rhs)
+            .zip(&self.work)
+            .zip(&self.rows)
+        {
+            *v += row.relax * (r - ax);
+        }
+    }
+}
+
+fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &mut [Level]) {
+    let (level, rest) = levels
+        .split_first_mut()
+        .expect("voxel grids have at least four cells per axis");
+    level.rhs.fill(0.0);
+    visit_cells(counts, |p, i| {
+        level.rhs[parent(level.counts, p)] += rhs[i] - ax[i]
+    });
+    for ((v, &r), row) in level.x.iter_mut().zip(&level.rhs).zip(&level.rows) {
+        *v = row.relax * r;
+    }
+    if rest.is_empty() {
+        // A fixed count keeps the preconditioner linear even for a singular
+        // sealed box. The incoming residual lies in its compatible subspace.
+        for _ in 1..COARSE_SWEEPS {
+            level.smooth();
+        }
+    } else {
+        level.multiply();
+        correct(level.counts, &level.rhs, &level.work, &mut level.x, rest);
+        level.smooth();
+    }
+    visit_cells(counts, |p, i| {
+        x[i] += CORRECTION * level.x[parent(level.counts, p)]
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Axis, GridGeometry, SolidMask, operator::OpenPressureBoundary, periodic::PeriodicAxes,
+        solid_mask::SolidView,
+    };
+
+    #[test]
+    fn coarse_energy_matches_fine_fluxes_and_the_cycle_is_symmetric() {
+        // Exercise an odd periodic seam, a baffle, the collapsed axes in
+        // deep levels, and pressure faces when reusing the same buffers.
+        let grid = GridGeometry::new([17, 7, 5], [0.13, 0.2, 0.4], [0.0; 3]).unwrap();
+        let mask = SolidMask::from_cells(&grid, [[2, 1, 1], [2, 1, 2], [2, 2, 2]]).unwrap();
+        let density = Axis::ALL.map(|axis| {
+            (0..grid.face_len(axis))
+                .map(|i| 1.0 + (i % 13) as f64 * 2.25)
+                .collect::<Vec<_>>()
+        });
+        let mut weights = Axis::ALL.map(|axis| vec![0.0; grid.face_len(axis)]);
+        let n = grid.cell_len();
+        let mut diagonal = vec![0.0; n];
+        let mut mg = Multigrid::new(grid.counts()).unwrap();
+        mg.reference = 11;
+        for open in [true, false] {
+            let op = PressureOperator::with_periodic_face_densities(
+                &grid,
+                density.each_ref().map(Vec::as_slice),
+                PeriodicAxes([!open, true, false]),
+            )
+            .unwrap()
+            .with_solid(Some(SolidView::Mask(&mask)))
+            .with_open_faces(open.then_some(OpenPressureBoundary {
+                pressure: [[None, Some(2.0)], [None; 2], [Some(-1.0), None]],
+                normal_velocity: [[0.0; 2]; 3],
+            }));
+            let prepared = op
+                .prepare_box(weights.each_mut().map(Vec::as_mut_slice), &mut diagonal)
+                .unwrap();
+            mg.prepare(&prepared).unwrap();
+            for (depth, level) in mg.levels.iter_mut().enumerate() {
+                for (i, v) in level.x.iter_mut().enumerate() {
+                    *v = (i % 7) as f64 - 4.0;
+                }
+                level.multiply();
+                let mut values = vec![0.0; n];
+                let mut expected = vec![0.0; level.rows.len()];
+                let mut product = vec![0.0; n];
+                let map = |p: [usize; 3]| index(level.counts, p.map(|v| v >> (depth + 1)));
+                visit_cells(grid.counts(), |p, i| {
+                    if !mask.contains_cell(p) {
+                        values[i] = level.x[map(p)];
+                    }
+                });
+                op.apply_full(&values, &mut product).unwrap();
+                visit_cells(grid.counts(), |p, i| expected[map(p)] += product[i]);
+                for (a, b) in level.work.iter().zip(expected) {
+                    assert!((a - b).abs() < 5e-13, "level {depth}: {a} vs {b}");
+                }
+            }
+            let mut cycle = |seed| {
+                let mut r = (0..n)
+                    .map(|i| ((i * seed) % 23) as f64 - 11.0)
+                    .collect::<Vec<_>>();
+                prepared.clear_solid_pressure(&mut r);
+                if !open {
+                    r[mg.reference] = 0.0;
+                }
+                let mut x = vec![0.0; n];
+                mg.apply(&prepared, &mut r, &mut x, &mut vec![0.0; n])
+                    .unwrap();
+                (r, x)
+            };
+            let (r, x) = cycle(5usize);
+            let (s, y) = cycle(13usize);
+            let dot = |a: &[f64], b: &[f64]| compensated_sum(a.iter().zip(b).map(|(a, b)| a * b));
+            assert!(dot(&r, &x) > 0.0 && dot(&s, &y) > 0.0);
+            assert!((dot(&r, &y) - dot(&s, &x)).abs() < 1e-12 * dot(&r, &x));
+        }
+    }
+}

@@ -7,6 +7,7 @@
 mod geometry;
 mod observation;
 mod parallel;
+mod periodic;
 #[cfg(feature = "parallel")]
 pub use observation::CalculationStage;
 #[cfg(feature = "work-observation")]
@@ -21,6 +22,8 @@ pub use geometry::{
     Axis, BufferPlan, GeometryError, GridGeometry, MAX_CELLS_PER_METRE, MAX_GRID_EDGE,
 };
 mod collision;
+mod cut_cell;
+pub use cut_cell::{CutCellError, CutCellGeometry, CutCellWall};
 pub mod mesh_collision;
 pub use mesh_collision::{CollisionMesh, MeshCollisionError, MeshPolicy};
 // Native filesystem import is unavailable in the wasm32 browser host.
@@ -30,7 +33,11 @@ pub use collision::{
     ClippedSegment, HitFacing, SurfaceError, SurfaceHit, SurfaceSettings, SurfaceStamp,
     TriangleSurface,
 };
+mod solid_box;
+mod solid_mask;
 mod static_obstacle;
+pub use solid_box::SolidBox;
+pub use solid_mask::{SolidMask, SolidMaskError};
 pub use static_obstacle::{
     NO_FLUID_COMPONENT, ObstacleAllocation, ObstacleError, ObstacleFace, ObstacleStage,
     StaticObstacleGeometry,
