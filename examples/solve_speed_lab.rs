@@ -1,9 +1,12 @@
-//! Whole-step CPU timings with field capture outside the clock.
-//! Run with `voxel|gas NX[xNYxNZ] workers steps scenario`.
-//! Voxel scenarios are `motion`, `hydrostatic` and `rest`.
+//! Whole-step timings with field capture outside the clock.
+//! Run with `voxel|voxel-mg|voxel-cuda|voxel-cuda-mg|gas NX[xNYxNZ] workers steps scenario`.
+//! Voxel scenarios are `motion`, `obstacle`, `mirrored`, `hydrostatic` and `rest`.
 //! Gas scenarios are `acoustic` and `sod`.
-use rheon::voxel_material::{MaterialPair, VoxelMaterialConfig, VoxelMaterialSimulation};
-use rheon::{Axis, CompressibleSimulation, GridGeometry, IdealGas, PressureSettings};
+use rheon::voxel_material::{
+    MaterialPair, PressureBackend, VoxelMaterialConfig, VoxelMaterialPhysics,
+    VoxelMaterialSimulation,
+};
+use rheon::{Axis, CompressibleSimulation, GridGeometry, IdealGas, PressureSettings, SolidBox};
 use std::{error::Error, time::Instant};
 
 type LabError = Box<dyn Error + Send + Sync>;
@@ -44,14 +47,24 @@ impl Measurement {
     }
 }
 
-fn run_voxel(grid: GridGeometry, steps: usize, scenario: &str) -> Result<(), LabError> {
-    if grid.counts().iter().any(|n| !(4..=64).contains(n)) {
-        return Err("voxel counts must be between 4 and 64 on each axis".into());
+fn run_voxel(
+    grid: GridGeometry,
+    steps: usize,
+    scenario: &str,
+    backend: PressureBackend,
+) -> Result<(), LabError> {
+    if grid.counts().iter().any(|n| !(4..=128).contains(n)) {
+        return Err("voxel counts must be between 4 and 128 on each axis".into());
     }
     let [nx, ny, _] = grid.counts();
     let fraction = match scenario {
-        "motion" => (0..grid.cell_len())
+        "motion" | "obstacle" => (0..grid.cell_len())
             .map(|i| f64::from(i % nx < nx / 2))
+            .collect(),
+        // Mirror the gravity-driven water column so cell zero is in air
+        // for comparisons with the fixed-gauge CPU and CUDA solvers.
+        "mirrored" => (0..grid.cell_len())
+            .map(|i| f64::from(i % nx >= nx.div_ceil(2)))
             .collect(),
         "hydrostatic" => (0..grid.cell_len())
             .map(|i| f64::from((i / nx) % ny < ny / 2))
@@ -65,7 +78,7 @@ fn run_voxel(grid: GridGeometry, steps: usize, scenario: &str) -> Result<(), Lab
         } else {
             [0.0, -9.81, 0.0]
         },
-        memory_limit: 128 * 1024 * 1024,
+        memory_limit: 1024 * 1024 * 1024,
         pressure: PressureSettings {
             relative_residual: 1e-11,
             absolute_residual: 1e-12,
@@ -73,15 +86,45 @@ fn run_voxel(grid: GridGeometry, steps: usize, scenario: &str) -> Result<(), Lab
             max_iterations: 2000,
         },
     };
-    let mut simulation =
-        VoxelMaterialSimulation::new(grid, MaterialPair::water_air(), &fraction, config)?;
+    let physics = VoxelMaterialPhysics {
+        solid_box: if matches!(scenario, "obstacle" | "mirrored") {
+            let counts = grid.counts();
+            Some(SolidBox::new(
+                &grid,
+                counts.map(|n| 3 * n / 8),
+                counts.map(|n| (5 * n).div_ceil(8)),
+            )?)
+        } else {
+            None
+        },
+        ..Default::default()
+    };
+    let mut simulation = VoxelMaterialSimulation::new_with_pressure_backend(
+        grid,
+        MaterialPair::water_air(),
+        &fraction,
+        config,
+        physics,
+        backend,
+    )?;
+    let mut max_divergence = 0.0_f64;
+    let mut max_residual = 0.0_f64;
+    let mut first_mass: Option<[f64; 2]> = None;
+    let mut max_mass_drift = [0.0_f64; 2];
     let mut measurement = Measurement::new(steps);
     for _ in 0..steps {
         let started = Instant::now();
         let report = simulation.step(0.002, |_| false)?;
         measurement.samples.push(started.elapsed().as_secs_f64());
         let pressure = report.projection.pressure;
+        let reference = first_mass.get_or_insert(report.phase_masses);
+        for d in 0..2 {
+            max_mass_drift[d] =
+                max_mass_drift[d].max((report.phase_masses[d] - reference[d]).abs());
+        }
         measurement.iterations += pressure.iterations;
+        max_divergence = max_divergence.max(report.projection.actual_divergence_max);
+        max_residual = max_residual.max(pressure.true_residual_l2);
         measurement.attempts += report.attempts;
         let state = simulation.state();
         measurement.record(state.liquid_fraction().iter().copied());
@@ -104,6 +147,15 @@ fn run_voxel(grid: GridGeometry, steps: usize, scenario: &str) -> Result<(), Lab
             report.projection.actual_divergence_max,
             report.attempts as f64,
         ]);
+    }
+    println!(
+        "pressure_backend={backend:?} max_divergence={max_divergence:e} max_residual_l2={max_residual:e}"
+    );
+    if let Some(load) = simulation.last_report().and_then(|r| r.solid_load) {
+        println!(
+            "final_pressure_force_n={:?} max_mass_change_since_step_one_kg={max_mass_drift:?}",
+            load.pressure.force_n
+        );
     }
     measurement.print(simulation.state().time(), simulation.allocated_bytes());
     Ok(())
@@ -159,7 +211,9 @@ fn run_gas(grid: GridGeometry, steps: usize, scenario: &str) -> Result<(), LabEr
 fn main() -> Result<(), LabError> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [solver, shape, workers, steps, scenario] = args.as_slice() else {
-        return Err("expected voxel|gas NX[xNYxNZ] workers steps scenario".into());
+        return Err(
+            "expected voxel|voxel-mg|voxel-cuda|voxel-cuda-mg|gas NX[xNYxNZ] workers steps scenario".into(),
+        );
     };
     let dimensions = shape
         .split('x')
@@ -179,7 +233,13 @@ fn main() -> Result<(), LabError> {
     match solver.as_str() {
         "gas" if workers == 1 => run_gas(grid, steps, scenario),
         "gas" => Err("the compressible solver uses one worker".into()),
-        "voxel" => {
+        "voxel" | "voxel-mg" | "voxel-cuda" | "voxel-cuda-mg" => {
+            let backend = match solver.as_str() {
+                "voxel-mg" => PressureBackend::Multigrid,
+                "voxel-cuda" => PressureBackend::Cuda,
+                "voxel-cuda-mg" => PressureBackend::CudaMultigrid,
+                _ => PressureBackend::Cpu,
+            };
             #[cfg(feature = "parallel")]
             {
                 let scheduler = rheon::CpuScheduler::new();
@@ -187,7 +247,7 @@ fn main() -> Result<(), LabError> {
                     .num_threads(workers)
                     .build_scoped(
                         |thread| scheduler.scope(|| thread.run()),
-                        |pool| pool.install(|| run_voxel(grid, steps, scenario)),
+                        |pool| pool.install(|| run_voxel(grid, steps, scenario, backend)),
                     )?
             }
             #[cfg(not(feature = "parallel"))]
@@ -195,7 +255,7 @@ fn main() -> Result<(), LabError> {
                 if workers != 1 {
                     return Err("multiple workers require the parallel feature".into());
                 }
-                run_voxel(grid, steps, scenario)
+                run_voxel(grid, steps, scenario, backend)
             }
         }
         _ => Err("unknown solver".into()),

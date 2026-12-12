@@ -10,6 +10,8 @@ use crate::{
 };
 use std::f64::consts::PI;
 
+mod planar;
+mod startup;
 mod transient;
 
 const LIMIT: usize = 32 << 20;
@@ -107,7 +109,7 @@ fn empty_plate(n: usize, offset: f64) -> VoxelMaterialState {
     .unwrap()
 }
 
-fn fixture(n: usize, offset: f64, profile: &Profile) -> VoxelMaterialState {
+fn fixture(n: usize, offset: f64, velocity: impl Fn(f64) -> f64) -> VoxelMaterialState {
     let mut state = empty_plate(n, offset);
     let grid = state.geometry().clone();
     let [nx, ny, nz] = grid.face_counts(Axis::X);
@@ -117,7 +119,7 @@ fn fixture(n: usize, offset: f64, profile: &Profile) -> VoxelMaterialState {
                 let p = [i, j, k];
                 if state.face_active(Axis::X, p) {
                     let distance = grid.face_position(Axis::X, p).unwrap()[1] - TOP;
-                    state.velocity[0][grid.face_unchecked(Axis::X, p)] = profile.velocity(distance);
+                    state.velocity[0][grid.face_unchecked(Axis::X, p)] = velocity(distance);
                 }
             }
         }
@@ -126,6 +128,24 @@ fn fixture(n: usize, offset: f64, profile: &Profile) -> VoxelMaterialState {
         .periodic
         .copy_seam(&grid, Axis::X, &mut state.velocity[0]);
     state
+}
+
+fn central_square([x, y, z]: [f64; 3]) -> bool {
+    (y - TOP).abs() <= 1e-12 && [x, z].into_iter().all(|s| (0.375..0.625).contains(&s))
+}
+
+fn force_and_loss(state: &VoxelMaterialState, workspace: &MaterialViscosityWorkspace) -> [f64; 2] {
+    let force = workspace.wall_reaction.force_n[0];
+    let power = workspace.dissipation;
+    let fluid_work_rate: f64 = workspace.ku[0]
+        .iter()
+        .zip(&state.velocity[0])
+        .map(|(k, u)| -k * u)
+        .sum();
+    assert_eq!(workspace.wall_reaction.force_n[1..], [0., 0.]);
+    assert!((workspace.ku[0].iter().sum::<f64>() - force).abs() < 1e-13);
+    assert!(power > 0. && (fluid_work_rate + power).abs() < 1e-13);
+    [force, power]
 }
 
 // Research comparison only. On a straight line normal to the wall, fit
@@ -147,7 +167,7 @@ fn cubic(h: f64, r: f64, speeds: [f64; 3]) -> [f64; 2] {
 
 fn compare(n: usize, phase: f64, t: f64) -> [f64; 5] {
     let profile = Profile::at(t);
-    let state = fixture(n, phase, &profile);
+    let state = fixture(n, phase, |s| profile.velocity(s));
     let grid = state.geometry();
     let h = grid.spacing()[1];
     let distance = h * if phase == 0. { 0.5 } else { 1.5 - phase };
@@ -158,8 +178,7 @@ fn compare(n: usize, phase: f64, t: f64) -> [f64; 5] {
     let mut cubic_force = 0.;
     let mut cubic_loss = 0.;
     for wall in cut.walls() {
-        let [x, y, z] = wall.centroid_m;
-        if (y - TOP).abs() > 1e-12 || ![x, z].into_iter().all(|s| (0.375..0.625).contains(&s)) {
+        if !central_square(wall.centroid_m) {
             continue;
         }
         let area = wall.area_vector_m2[1];
@@ -192,15 +211,7 @@ fn compare(n: usize, phase: f64, t: f64) -> [f64; 5] {
         cubic_loss += area * loss;
     }
     assert!((total_area - AREA).abs() < 1e-13);
-    let force = workspace.wall_reaction.force_n[0];
-    let power = workspace.dissipation;
-    let fluid_work_rate: f64 = workspace.ku[0]
-        .iter()
-        .zip(&state.velocity[0])
-        .map(|(k, u)| -k * u)
-        .sum();
-    assert!((workspace.ku[0].iter().sum::<f64>() - force).abs() < 1e-13);
-    assert!((fluid_work_rate + power).abs() < 1e-13);
+    let [force, power] = force_and_loss(&state, &workspace);
     assert!((power - force * profile.velocity(distance)).abs() < 1e-13);
     let exact_force = AREA * profile.shear();
     let exact_power = AREA * profile.loss(distance);
@@ -261,7 +272,8 @@ fn planar_wall_alignment_vector_interpolation() {
     // Independently prescribe a profile cubic in the normal coordinate
     // and bilinear in both tangential coordinates. Triangle fragments
     // straddling the diagonal have off-centre centroids.
-    let mut state = fixture(32, 0.25, &Profile::at(0.125));
+    let profile = Profile::at(0.125);
+    let mut state = fixture(32, 0.25, |s| profile.velocity(s));
     let grid = state.geometry().clone();
     let amplitude = |axis, x: f64, z: f64| {
         if axis == Axis::X {
@@ -332,10 +344,12 @@ fn planar_wall_alignment_noise_gain() {
 fn planar_wall_alignment_cuda_parity() {
     // CUDA assembles the bulk strains. The wall pass is shared on the
     // host. Compare complete updates, including every active face.
-    for phase in OFFSETS {
+    for (planar, phase) in OFFSETS.into_iter().flat_map(|p| [(false, p), (true, p)]) {
         let profile = Profile::at(0.125);
-        let mut cpu = fixture(32, phase, &profile);
-        let mut gpu = fixture(32, phase, &profile);
+        let mut cpu = fixture(32, phase, |s| profile.velocity(s));
+        let mut gpu = fixture(32, phase, |s| profile.velocity(s));
+        cpu.planar_wall_traction = planar;
+        gpu.planar_wall_traction = planar;
         let mut host = MaterialViscosityWorkspace::new(cpu.geometry(), LIMIT).unwrap();
         let mut device = MaterialViscosityWorkspace::new(gpu.geometry(), LIMIT).unwrap();
         let bytes = crate::voxel_material::VoxelMaterialSimulation::cuda_viscosity_device_bytes(
@@ -365,7 +379,7 @@ fn planar_wall_alignment_cuda_parity() {
             }
         }
         eprintln!(
-            "CUDA phase={phase} dt={dt:.6e} relative_loss={loss_error:.6e} velocity_m_s={velocity_error:.6e}"
+            "CUDA phase={phase} planar={planar} dt={dt:.6e} relative_loss={loss_error:.6e} velocity_m_s={velocity_error:.6e}"
         );
         assert!(loss_error < 1e-11 && velocity_error < 1e-12);
     }

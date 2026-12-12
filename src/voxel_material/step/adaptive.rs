@@ -104,6 +104,7 @@ impl AdaptiveCutCells {
             limit - used,
         )?;
         spare.open = state.open;
+        spare.planar_wall_traction = state.uses_planar_wall_traction();
         spare.no_slip_walls = state.no_slip_walls;
         Ok(Self {
             simulation,

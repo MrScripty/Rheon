@@ -10,6 +10,7 @@ const HEIGHT: f64 = 0.375;
 const SPEED: f64 = 5.;
 const RATE: f64 = 1.;
 const END: f64 = 0.0125;
+const PHASES: [f64; 4] = [0., 1. / 64., 0.5, 7. / 8.];
 
 fn window(r: f64) -> [f64; 4] {
     let b = 1. - r * r;
@@ -50,6 +51,7 @@ fn field(axis: Axis, [x, y, z]: [f64; 3]) -> (f64, f64) {
 struct Face {
     index: usize,
     mass: f64,
+    initial: f64,
     source: f64,
 }
 
@@ -78,6 +80,7 @@ fn initialize(state: &mut VoxelMaterialState) -> [Vec<Face>; 3] {
                     faces.push(Face {
                         index,
                         mass,
+                        initial: u,
                         source,
                     });
                 }
@@ -134,8 +137,31 @@ fn normal_force(state: &VoxelMaterialState) -> [f64; 3] {
     force
 }
 
-fn compare(n: usize, phase: f64) -> f64 {
+// Compare at active MAC coordinates in the mass norm. Restricting the
+// refinement to Y leaves a contribution from the fixed X and Z spacing.
+fn velocity_error(state: &VoxelMaterialState, faces: &[Vec<Face>; 3]) -> f64 {
+    let decay = (-RATE * END).exp();
+    let mut error = 0.;
+    let mut reference = 0.;
+    for axis in Axis::ALL {
+        for f in &faces[axis.index()] {
+            let exact = f.initial * decay;
+            error += f.mass * (state.velocity(axis)[f.index] - exact).powi(2);
+            reference += f.mass * exact * exact;
+        }
+    }
+    (error / reference).sqrt()
+}
+
+struct PlateResult {
+    impulse_error: f64,
+    velocity_error: f64,
+    steps: usize,
+}
+
+fn compare(n: usize, phase: f64, planar: bool) -> PlateResult {
     let mut state = empty_plate(n, phase);
+    state.planar_wall_traction = planar;
     let grid = state.geometry().clone();
     let faces = initialize(&mut state);
     let mut ws = MaterialViscosityWorkspace::new(&grid, LIMIT).unwrap();
@@ -149,6 +175,7 @@ fn compare(n: usize, phase: f64) -> f64 {
     let mut source = [0.; 3];
     let mut patch = [0.; 3];
     let mut normal = [0.; 3];
+    let mut work_residual = 0_f64;
     for step in 0..steps {
         for (sum, f) in normal.iter_mut().zip(normal_force(&state)) {
             *sum += dt * f;
@@ -161,17 +188,23 @@ fn compare(n: usize, phase: f64) -> f64 {
                 *sum += dt * area * traction;
             }
         }
+        let previous = state.velocity.clone();
         let report = ws.apply(&mut state, dt, || false).unwrap();
         assert_eq!(report.prescribed_work_j, 0.);
         assert!(
             report.work_error <= report.work_budget
                 && report.identity_error <= report.arithmetic_budget
         );
+        // Recover viscous work from the actual change of face momenta
+        // before adding the acceleration source. Stationary walls do no work.
+        let mut work = 0.;
         let factor = dt * (-RATE * step as f64 * dt).exp();
         for axis in Axis::ALL {
             let d = axis.index();
             wall[d] += dt * report.wall_reaction.force_n[d];
             for f in &faces[d] {
+                let old = previous[d][f.index];
+                work += f.mass * old * (state.velocity[d][f.index] - old);
                 let delta = factor * f.source;
                 state.velocity[d][f.index] += delta;
                 source[d] += f.mass * delta;
@@ -180,6 +213,9 @@ fn compare(n: usize, phase: f64) -> f64 {
                 .periodic
                 .copy_seam(&grid, axis, &mut state.velocity[d]);
         }
+        let imbalance = (work + dt * report.dissipation).abs();
+        assert!(work < 0. && imbalance < 1e-13);
+        work_residual = work_residual.max(imbalance);
     }
     let after = momentum(&state, &faces);
     let mut residual = 0_f64;
@@ -196,36 +232,61 @@ fn compare(n: usize, phase: f64) -> f64 {
     let exact = force * (-(-RATE * END).exp_m1()) / RATE;
     let error = wall[0] / exact - 1.;
     let source_error = source[0] / exact - 1.;
+    let velocity = velocity_error(&state, &faces);
     eprintln!(
-        "PLATE n={n} phase={phase} steps={steps} impulse={:.9e} exact={exact:.9e} relative={error:.7e} source={source_error:.7e} transverse={:.8e} residual={residual:.3e} normal={:.3e}",
+        "PLATE n={n} phase={phase} planar={planar} steps={steps} impulse={:.9e} exact={exact:.9e} relative={error:.7e} source={source_error:.7e} transverse={:.8e} residual={residual:.3e} normal={:.3e} work_J={work_residual:.3e} velocity={velocity:.7e}",
         wall[0],
         wall[1].hypot(wall[2]),
         normal[0]
     );
     assert!(wall[1].hypot(wall[2]) < 1e-13);
     assert!(source_error.abs() < 0.32);
-    error.abs()
+    PlateResult {
+        impulse_error: error.abs(),
+        velocity_error: velocity,
+        steps,
+    }
 }
 
-fn check_offsets(n: usize, limits: [f64; 4]) {
-    for (phase, limit) in [0., 1. / 64., 0.5, 7. / 8.].into_iter().zip(limits) {
-        let error = compare(n, phase);
+fn check_offsets(n: usize, limits: [f64; 4], planar_limits: [f64; 4]) -> [f64; 4] {
+    std::array::from_fn(|i| {
+        let phase = PHASES[i];
+        let standard = compare(n, phase, false);
+        let planar = compare(n, phase, true);
+        assert_eq!(standard.steps, planar.steps);
         assert!(
-            error < limit,
-            "n={n} phase={phase} impulse error {error} exceeds {limit}"
+            standard.impulse_error < limits[i] && planar.impulse_error < planar_limits[i],
+            "n={n} phase={phase} impulse errors {} and {}",
+            standard.impulse_error,
+            planar.impulse_error
         );
+        assert!(
+            planar.impulse_error < 0.6 * standard.impulse_error
+                && planar.velocity_error < standard.velocity_error,
+            "n={n} phase={phase} insufficient improvement in impulse or velocity"
+        );
+        planar.impulse_error
+    })
+}
+
+fn check_refinement(coarse: [f64; 4], fine: [f64; 4]) {
+    for ((phase, a), b) in PHASES.into_iter().zip(coarse).zip(fine) {
+        assert!(b < 0.7 * a, "phase={phase} coarse={a} fine={b}");
     }
 }
 
 #[test]
 fn evolved_plate_impulse() {
-    // Regression limits for the current solver, not physical acceptance limits.
-    check_offsets(16, [0.44, 0.91, 0.74, 0.53]);
-    check_offsets(32, [0.22, 0.61, 0.46, 0.29]);
+    // Fixture regression limits for the original and opt-in operators.
+    let coarse = check_offsets(16, [0.44, 0.91, 0.74, 0.53], [0.20, 0.21, 0.41, 0.27]);
+    let medium = check_offsets(32, [0.22, 0.61, 0.46, 0.29], [0.065, 0.065, 0.11, 0.10]);
+    check_refinement(coarse, medium);
 }
 
 #[test]
 #[ignore = "extended 16 x 64 x 16 transient sweep"]
 fn evolved_plate_impulse_fine() {
-    check_offsets(64, [0.09, 0.41, 0.31, 0.16]);
+    let medium = PHASES.map(|phase| compare(32, phase, true).impulse_error);
+    let fine = check_offsets(64, [0.09, 0.41, 0.31, 0.16], [0.03, 0.025, 0.01, 0.065]);
+    check_refinement(medium, fine);
 }

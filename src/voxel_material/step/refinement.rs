@@ -580,6 +580,9 @@ impl RefinedCutCells {
             backend,
             &geometry,
         )?;
+        if state.uses_planar_wall_traction() {
+            child.enable_planar_wall_traction()?;
+        }
         child.state.interface_phase = interface_phase;
         child.candidate.interface_phase = interface_phase;
         if parent.uses_cuda_momentum() {

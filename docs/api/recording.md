@@ -516,6 +516,12 @@ reader that supports the expanded range.
 
 ### Fixed cut-cell solids
 
+The profiles in this section specify full-cell wall traction. With
+[experimental planar traction](../implementation/voxel-planar-traction.md)
+enabled, both `voxel_material_run` and `voxel_material_publication` return
+`RecordingError::Unsupported("planar wall traction")` because the
+stored method would be ambiguous.
+
 Donor and limited linear simulations from `new_with_cut_cells` and
 `new_with_subcycled_cut_cells` use `rheon-voxel-two-material-mac-v17/conservative-cut-cells-v1` and
 `RVM17:`, even if the solid covers no cell completely. The first 525

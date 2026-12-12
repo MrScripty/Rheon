@@ -6,7 +6,7 @@ use crate::{
     CollisionMesh, GridGeometry,
     mesh_import::{MeshPlacement, import_mesh},
     solid_mask::OccupiedSolid,
-    voxel_material::{MaterialPair, MaterialProperties, ViscosityReport},
+    voxel_material::{CutWallStencil, MaterialPair, MaterialProperties, ViscosityReport},
 };
 use std::f64::consts::SQRT_2;
 
@@ -21,6 +21,8 @@ const H: f64 = 0.375;
 const L: f64 = 0.5;
 const SLOPE: f64 = 27. / 4.;
 const SHIFTS: [f64; 3] = [0., 11. / 16., 7. / 8.];
+// Put the two inner walls on x and y face 14 of the 32-cell grid.
+const ALIGNED_BRACKET: f64 = 14. - 32. * INNER;
 
 // A(s) = 27/4 s(1-s)^2 on [0,1], B(v) = (1-v^2)^2 on [-1,1].
 // Both vanish elsewhere. The analytical integrals are independent of
@@ -130,7 +132,7 @@ impl Solid {
         Some(profile * self.reference().peak)
     }
 
-    fn field(self, n: u64, shift: f64) -> VoxelMaterialState {
+    fn field(self, n: u64, shift: f64, planar: bool) -> VoxelMaterialState {
         let h = 1. / n as f64;
         let grid = GridGeometry::new(
             [n, n, NZ],
@@ -149,6 +151,7 @@ impl Solid {
             LIMIT,
         )
         .unwrap();
+        state.planar_wall_traction = planar;
         let [nx, ny, nz] = grid.counts();
         for j in 0..ny {
             for i in 0..nx {
@@ -170,23 +173,63 @@ impl Solid {
     }
 }
 
-fn measure(solid: Solid, n: u64, shift: f64) -> [f64; 5] {
-    let state = solid.field(n, shift);
+// Count whole panels on the two loaded bracket walls from their physical
+// extents. End caps and cut edges leave incomplete tangential apertures.
+// With an aligned corner the first full panel touches the other wall.
+fn planar_area(solid: Solid, n: u64, shift: f64) -> [f64; 2] {
+    if matches!(solid, Solid::Prism) {
+        return [0.; 2];
+    }
+    let n = n as f64;
+    let nz = NZ as f64;
+    let width = ((INNER + WIDTH) * n + shift).floor() - (INNER * n + shift).ceil();
+    let depth = ((1. + DEPTH) * nz / 2.).floor() - ((1. - DEPTH) * nz / 2.).ceil();
+    let strip = 2. * depth / (n * nz);
+    if shift == ALIGNED_BRACKET {
+        [0., (width - 1.) * strip]
+    } else {
+        [width * strip, 0.]
+    }
+}
+
+fn measure(solid: Solid, n: u64, shift: f64, planar: bool) -> [f64; 5] {
+    let state = solid.field(n, shift, planar);
     let cut = state.cut_cell_geometry().unwrap();
     let exact = solid.reference();
     let mut area = 0.;
+    let mut blended_area = 0.;
+    let mut extrapolated_area = 0.;
     let mut force = 0.;
+    let mut torque = [0.; 3];
+    let [cx, cy, _] = cut.solid_centroid_m();
     let mut leak = 0.;
     let mut rms = 0.;
     let mut peak = 0_f64;
     let mut fit_rms = 0.;
     let mut fit_area = 0.;
+    let mut diagnostics = state.cut_wall_units();
     for row in state.cut_wall_shear_pa() {
         let (wall, tau) = row.unwrap();
+        let units = diagnostics.next().unwrap().unwrap();
+        assert_eq!(wall, units.wall);
+        assert_eq!(tau, units.shear_pa);
+        if !planar {
+            assert_eq!(units.stencil, CutWallStencil::FullCell);
+        }
         let patch = patch_area(wall).unwrap();
         assert_eq!([tau[0], tau[1]], [0.; 2]);
         force += patch * tau[2];
+        torque[0] += (wall.centroid_m[1] - cy) * patch * tau[2];
+        torque[1] -= (wall.centroid_m[0] - cx) * patch * tau[2];
         if let Some(reference) = solid.traction(wall) {
+            match units.stencil {
+                CutWallStencil::FullCell => {}
+                CutWallStencil::PlanarBlend { cut_weight } => {
+                    assert!(cut_weight > 0. && cut_weight < 1.);
+                    blended_area += patch;
+                }
+                CutWallStencil::PlanarExtrapolation => extrapolated_area += patch,
+            }
             let error = (tau[2] - reference) / exact.peak;
             area += patch;
             rms += patch * error.powi(2);
@@ -199,10 +242,12 @@ fn measure(solid: Solid, n: u64, shift: f64) -> [f64; 5] {
             leak += patch * tau[2].abs();
         }
     }
+    assert!(diagnostics.next().is_none());
     assert!((area - exact.area).abs() < 1e-12);
     assert!((fit_area - exact.area).abs() < 1e-12);
     let mut workspace = MaterialViscosityWorkspace::new(state.geometry(), LIMIT).unwrap();
-    workspace.assemble(&state, || false).unwrap();
+    let bound = workspace.assemble(&state, || false).unwrap();
+    assert!(bound.is_finite() && bound > 0.);
     // K u is the negative of the force applied to the fluid. Integrate
     // all active face forces and their work independently of strain sums.
     let reaction = workspace.wall_reaction.force_n[2];
@@ -213,7 +258,11 @@ fn measure(solid: Solid, n: u64, shift: f64) -> [f64; 5] {
         .map(|(k, u)| k * u)
         .sum::<f64>();
     let power = workspace.dissipation;
+    assert_eq!(workspace.wall_reaction.force_n[..2], [0.; 2]);
     assert!((force - reaction).abs() < 1e-12);
+    for (moment, applied) in torque.into_iter().zip(workspace.wall_reaction.torque_n_m) {
+        assert!((moment - applied).abs() < 1e-12);
+    }
     assert!((fluid_force + reaction).abs() < 1e-12);
     assert!((work + power).abs() < 1e-12);
     assert_eq!(workspace.prescribed_power, 0.);
@@ -223,20 +272,25 @@ fn measure(solid: Solid, n: u64, shift: f64) -> [f64; 5] {
     let force_error = reaction / exact.force - 1.;
     let loss_error = power / exact.power - 1.;
     eprintln!(
-        "GEOMETRY {solid:?} n={n} shift={shift} rms={rms:.8e} peak={peak:.8e} fit={fit_rms:.8e} support={fit_area:.8e} force={force_error:.8e} leak={leak:.8e} loss={loss_error:.8e} work_W={work:.8e}"
+        "GEOMETRY {solid:?} n={n} shift={shift} rms={rms:.8e} peak={peak:.8e} fit={fit_rms:.8e} support={fit_area:.8e} force={force_error:.8e} leak={leak:.8e} loss={loss_error:.8e} work_W={work:.8e} planar={planar} blend_m2={blended_area:.8e} extrapolated_m2={extrapolated_area:.8e} bound={bound:.8e}"
     );
+    if planar {
+        let [blend, extrapolated] = planar_area(solid, n, shift);
+        assert!((blended_area - blend).abs() < 1e-12);
+        assert!((extrapolated_area - extrapolated).abs() < 1e-12);
+    }
     [rms, peak, fit_rms, force_error.abs(), loss_error.abs()]
 }
 
-fn worst_errors(solid: Solid, n: u64, limits: [f64; 5]) -> [f64; 5] {
+fn worst_errors(solid: Solid, n: u64, limits: [f64; 5], planar: bool) -> [f64; 5] {
     let mut worst = [0_f64; 5];
     for phase in SHIFTS {
-        for (m, e) in worst.iter_mut().zip(measure(solid, n, phase)) {
+        for (m, e) in worst.iter_mut().zip(measure(solid, n, phase, planar)) {
             assert!(e.is_finite());
             *m = m.max(e);
         }
     }
-    eprintln!("ENVELOPE {solid:?} n={n} worst={worst:.7?}");
+    eprintln!("ENVELOPE {solid:?} n={n} worst={worst:.7?} planar={planar}");
     let metrics = ["matched RMS", "peak", "fit RMS", "force", "loss"];
     for ((name, e), limit) in metrics.into_iter().zip(worst).zip(limits) {
         assert!(e < limit, "{solid:?} n={n} {name} {e} exceeds {limit}");
@@ -244,13 +298,27 @@ fn worst_errors(solid: Solid, n: u64, limits: [f64; 5]) -> [f64; 5] {
     worst
 }
 
-#[test]
-fn manufactured_geometry_traction_and_work() {
+fn traction_and_work(planar: bool) {
     for solid in [Solid::Prism, Solid::Bracket] {
+        // Only the bracket carries shear on the new stencil. Peak error
+        // can still occur next to a corner or a cap on the original one.
+        let limits = if planar && matches!(solid, Solid::Bracket) {
+            [
+                [0.15, 0.38, 0.08, 0.065, 0.06],
+                [0.10, 0.30, 0.04, 0.030, 0.05],
+                [0.04, 0.18, 0.01, 0.016, 0.045],
+            ]
+        } else {
+            [
+                [0.32, 0.53, 0.18, 0.50, 0.10],
+                [0.18, 0.30, 0.05, 0.27, 0.12],
+                [0.09, 0.18, 0.012, 0.14, 0.08],
+            ]
+        };
         let errors = [
-            worst_errors(solid, 16, [0.32, 0.53, 0.18, 0.50, 0.10]),
-            worst_errors(solid, 32, [0.18, 0.30, 0.05, 0.27, 0.12]),
-            worst_errors(solid, 64, [0.09, 0.18, 0.012, 0.14, 0.08]),
+            worst_errors(solid, 16, limits[0], planar),
+            worst_errors(solid, 32, limits[1], planar),
+            worst_errors(solid, 64, limits[2], planar),
         ];
         for pair in errors.windows(2) {
             // Dissipation is less accurate on some intermediate grids.
@@ -262,11 +330,36 @@ fn manufactured_geometry_traction_and_work() {
 }
 
 #[test]
+fn manufactured_geometry_traction_and_work() {
+    traction_and_work(false);
+}
+
+#[test]
 #[ignore = "extended 128 x 128 x 12 wall alignment sweep"]
 fn manufactured_geometry_fine_alignment() {
     for solid in [Solid::Prism, Solid::Bracket] {
-        worst_errors(solid, 128, [0.05, 0.11, 0.003, 0.07, 0.05]);
+        worst_errors(solid, 128, [0.05, 0.11, 0.003, 0.07, 0.05], false);
     }
+}
+
+#[test]
+fn planar_geometry_traction_and_work() {
+    traction_and_work(true);
+}
+
+#[test]
+#[ignore = "extended 128 x 128 x 12 planar traction alignment sweep"]
+fn planar_geometry_fine_alignment() {
+    worst_errors(Solid::Prism, 128, [0.05, 0.11, 0.003, 0.07, 0.05], true);
+    worst_errors(Solid::Bracket, 128, [0.02, 0.11, 0.003, 0.01, 0.015], true);
+}
+
+#[test]
+fn planar_geometry_aligned_bracket_improves_force() {
+    let baseline = measure(Solid::Bracket, 32, ALIGNED_BRACKET, false);
+    let planar = measure(Solid::Bracket, 32, ALIGNED_BRACKET, true);
+    assert!(planar[0] < baseline[0] && planar[3] < baseline[3]);
+    assert!(planar[3] < 0.025 && planar[4] < 0.10);
 }
 
 #[test]
@@ -333,8 +426,8 @@ fn audit_update(solid: Solid, state: &VoxelMaterialState, dt: f64, report: Visco
     assert!(report.identity_error <= report.arithmetic_budget);
 }
 
-fn advance(solid: Solid, shift: f64) -> (VoxelMaterialState, f64, ViscosityReport) {
-    let mut state = solid.field(32, shift);
+fn advance(solid: Solid, shift: f64, planar: bool) -> (VoxelMaterialState, f64, ViscosityReport) {
+    let mut state = solid.field(32, shift, planar);
     let mut workspace = MaterialViscosityWorkspace::new(state.geometry(), LIMIT).unwrap();
     let dt = 0.125 / workspace.assemble(&state, || false).unwrap();
     let report = workspace.apply(&mut state, dt, || false).unwrap();
@@ -345,8 +438,48 @@ fn advance(solid: Solid, shift: f64) -> (VoxelMaterialState, f64, ViscosityRepor
 #[test]
 fn manufactured_geometry_face_work_after_update() {
     for solid in [Solid::Prism, Solid::Bracket] {
-        advance(solid, SHIFTS[1]);
+        advance(solid, SHIFTS[1], false);
     }
+}
+
+#[test]
+fn planar_geometry_face_work_after_update() {
+    for solid in [Solid::Prism, Solid::Bracket] {
+        for shift in SHIFTS {
+            advance(solid, shift, true);
+        }
+    }
+    advance(Solid::Bracket, ALIGNED_BRACKET, true);
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+fn compare_cuda(solid: Solid, shift: f64, planar: bool) {
+    let (cpu, dt, a) = advance(solid, shift, planar);
+    let mut gpu = solid.field(32, shift, planar);
+    let mut device = MaterialViscosityWorkspace::new(gpu.geometry(), LIMIT).unwrap();
+    let bytes =
+        crate::voxel_material::VoxelMaterialSimulation::cuda_viscosity_device_bytes(gpu.geometry())
+            .unwrap();
+    assert!(bytes <= LIMIT);
+    device.enable_cuda(bytes).unwrap();
+    let b = device.apply(&mut gpu, dt, || false).unwrap();
+    audit_update(solid, &gpu, dt, b);
+    assert_eq!(a.cut_wall_shear, b.cut_wall_shear);
+    assert_eq!(a.wall_reaction, b.wall_reaction);
+    let loss = (a.dissipation / b.dissipation - 1.).abs();
+    let bound = (a.spectral_bound / b.spectral_bound - 1.).abs();
+    let mut speed = 0_f64;
+    for axis in Axis::ALL {
+        for (u, v) in cpu.velocity(axis).iter().zip(gpu.velocity(axis)) {
+            let difference = (u - v).abs();
+            assert!(difference.is_finite());
+            speed = speed.max(difference);
+        }
+    }
+    eprintln!(
+        "PARITY {solid:?} shift={shift} dt={dt:.8e} loss={loss:.8e} max_speed_diff={speed:.8e} planar={planar} bound_diff={bound:.8e}"
+    );
+    assert!(loss < 1e-11 && speed < 1e-12 && bound < 1e-11);
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
@@ -355,33 +488,19 @@ fn manufactured_geometry_face_work_after_update() {
 fn manufactured_geometry_cuda_parity() {
     for solid in [Solid::Prism, Solid::Bracket] {
         for shift in SHIFTS {
-            let (cpu, dt, a) = advance(solid, shift);
-            let mut gpu = solid.field(32, shift);
-            let mut device = MaterialViscosityWorkspace::new(gpu.geometry(), LIMIT).unwrap();
-            let bytes =
-                crate::voxel_material::VoxelMaterialSimulation::cuda_viscosity_device_bytes(
-                    gpu.geometry(),
-                )
-                .unwrap();
-            assert!(bytes <= LIMIT);
-            device.enable_cuda(bytes).unwrap();
-            let b = device.apply(&mut gpu, dt, || false).unwrap();
-            audit_update(solid, &gpu, dt, b);
-            assert_eq!(a.cut_wall_shear, b.cut_wall_shear);
-            assert_eq!(a.wall_reaction, b.wall_reaction);
-            let loss = (a.dissipation / b.dissipation - 1.).abs();
-            let mut speed = 0_f64;
-            for axis in Axis::ALL {
-                for (u, v) in cpu.velocity(axis).iter().zip(gpu.velocity(axis)) {
-                    let difference = (u - v).abs();
-                    assert!(difference.is_finite());
-                    speed = speed.max(difference);
-                }
-            }
-            eprintln!(
-                "PARITY {solid:?} shift={shift} dt={dt:.8e} loss={loss:.8e} max_speed_diff={speed:.8e}"
-            );
-            assert!(loss < 1e-11 && speed < 1e-12);
+            compare_cuda(solid, shift, false);
         }
     }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires NVIDIA CUDA hardware"]
+fn planar_geometry_cuda_parity() {
+    for solid in [Solid::Prism, Solid::Bracket] {
+        for shift in SHIFTS {
+            compare_cuda(solid, shift, true);
+        }
+    }
+    compare_cuda(Solid::Bracket, ALIGNED_BRACKET, true);
 }

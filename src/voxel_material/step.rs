@@ -826,6 +826,22 @@ impl VoxelMaterialSimulation {
             allocated_bytes: used,
         })
     }
+    /// Opt into experimental planar viscous traction before the first step.
+    /// The operator also changes the explicit stability bound and wall units.
+    /// Unsupported patches retain the full-cell stencil. Check the stencil
+    /// used on each patch with [`VoxelMaterialState::cut_wall_units`].
+    pub fn enable_planar_wall_traction(&mut self) -> Result<(), VoxelMaterialError> {
+        if self.state.generation() != 0
+            || self.state.cut_cell_geometry().is_none()
+            || self.state.solid_frame().is_some()
+        {
+            return Err(VoxelMaterialError::UnsupportedPlanarTraction);
+        }
+        self.state.planar_wall_traction = true;
+        self.candidate.planar_wall_traction = true;
+        Ok(())
+    }
+
     /// Additional device arrays for bulk cut-cell viscosity. Excludes
     /// driver and runtime allocations. Available even without CUDA.
     pub fn cuda_viscosity_device_bytes(grid: &GridGeometry) -> Result<usize, VoxelMaterialError> {

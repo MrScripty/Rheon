@@ -39,7 +39,7 @@ pub use viscosity::{
     CubicWallShear, CutWallCubicEstimate, CutWallEstimate, CutWallShear, CutWallYPlus,
     InterfaceViscosity, ViscosityReport,
 };
-pub use wall_units::{CutWallUnits, WallDistances};
+pub use wall_units::{CutWallStencil, CutWallUnits, WallDistances};
 
 use crate::{Axis, GridGeometry};
 

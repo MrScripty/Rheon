@@ -8,6 +8,9 @@ use rheon::{
     },
 };
 
+#[path = "voxel_wall_units_contract/planar.rs"]
+mod planar;
+
 const LIMIT: usize = 64 << 20;
 type Point = [f64; 3];
 

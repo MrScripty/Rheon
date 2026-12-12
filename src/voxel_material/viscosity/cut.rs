@@ -1,10 +1,11 @@
 mod cubic;
+mod planar;
 mod reconstruction;
 use super::{
     Dof, EMPTY, MaterialViscosityWorkspace, VoxelMaterialError, VoxelMaterialState, checked,
     divide, multiply,
 };
-use crate::voxel_material::coordinate;
+use crate::voxel_material::{CutWallStencil, coordinate};
 use crate::{Axis, CutCellGeometry, CutCellWall};
 pub use cubic::{CubicWallShear, CutWallCubicEstimate};
 pub use reconstruction::CutWallEstimate;
@@ -79,6 +80,23 @@ fn sample(
 
 type Sample = ([usize; 3], f64);
 
+#[derive(Clone, Copy)]
+pub(in crate::voxel_material) struct WallSample {
+    pub anchor: Sample,
+    pub distance: f64,
+    pub stencil: CutWallStencil,
+}
+
+impl WallSample {
+    fn full(anchor: Sample) -> Self {
+        Self {
+            anchor,
+            distance: anchor.1,
+            stencil: CutWallStencil::FullCell,
+        }
+    }
+}
+
 // Each cross-product component contributes one strain and two signed
 // force components. Keep identical interpolation, signs and summation order
 // for the explicit operator and an instantaneous diagnostic.
@@ -87,14 +105,19 @@ fn visit_terms(
     cut: &CutCellGeometry,
     wall: &CutCellWall,
     area: f64,
-    mut visit: impl FnMut(&[Dof; 4], f64, [(Axis, f64); 2]) -> Result<(), VoxelMaterialError>,
-) -> Result<Option<Sample>, VoxelMaterialError> {
+    mut visit: impl FnMut(&[Dof; 4], f64, &[(Axis, f64)]) -> Result<(), VoxelMaterialError>,
+) -> Result<Option<WallSample>, VoxelMaterialError> {
     let mu = state.materials.viscosity(state.liquid_fraction[wall.cell]);
     if mu == 0.0 {
         return Ok(None);
     }
     let normal = wall.area_vector_m2.map(|a| a / area);
     let (cell, distance) = sample(cut, wall, normal)?;
+    if state.uses_planar_wall_traction()
+        && let Some(stencil) = planar::Stencil::new(state, cut, wall, (cell, distance))
+    {
+        return stencil.apply(state, multiply(mu, area)?, visit).map(Some);
+    }
     let mut interpolation = [[EMPTY; 2]; 3];
     for (d, pair) in interpolation.iter_mut().enumerate() {
         let mut high = cell;
@@ -125,13 +148,13 @@ fn visit_terms(
         visit(
             &dofs,
             stiffness,
-            [
+            &[
                 (Axis::ALL[b], multiply(normal[a], reaction)?),
                 (Axis::ALL[a], multiply(-normal[b], reaction)?),
             ],
         )?;
     }
-    Ok(Some((cell, distance)))
+    Ok(Some(WallSample::full((cell, distance))))
 }
 
 fn patch_area(wall: &CutCellWall) -> Result<f64, VoxelMaterialError> {
@@ -145,11 +168,11 @@ fn endpoint_shear(
     state: &VoxelMaterialState,
     cut: &CutCellGeometry,
     wall: &CutCellWall,
-) -> Result<([f64; 3], Option<Sample>), VoxelMaterialError> {
+) -> Result<([f64; 3], Option<WallSample>), VoxelMaterialError> {
     let area = patch_area(wall)?;
     let mut force = [0.; 3];
     let point = visit_terms(state, cut, wall, area, |_, _, terms| {
-        for (axis, value) in terms {
+        for &(axis, value) in terms {
             let f = &mut force[axis.index()];
             *f = checked(*f + value)?;
         }
@@ -165,7 +188,8 @@ fn endpoint_shear(
 impl VoxelMaterialState {
     pub(in crate::voxel_material) fn cut_wall_samples(
         &self,
-    ) -> impl Iterator<Item = Result<(&CutCellWall, [f64; 3], Sample), VoxelMaterialError>> {
+    ) -> impl Iterator<Item = Result<(&CutCellWall, [f64; 3], WallSample), VoxelMaterialError>>
+    {
         self.cut_cell_geometry().into_iter().flat_map(move |cut| {
             cut.walls().iter().map(move |wall| {
                 let (shear, point) = endpoint_shear(self, cut, wall)?;
@@ -173,7 +197,7 @@ impl VoxelMaterialState {
                     Some(point) => point,
                     None => {
                         let area = patch_area(wall)?;
-                        sample(cut, wall, wall.area_vector_m2.map(|v| v / area))?
+                        WallSample::full(sample(cut, wall, wall.area_vector_m2.map(|v| v / area))?)
                     }
                 };
                 Ok((wall, shear, point))
@@ -296,7 +320,7 @@ impl ShearTotals {
         wall: &CutCellWall,
         area: f64,
         [x, y, z]: [f64; 3],
-        sample: Option<Sample>,
+        sample: Option<WallSample>,
     ) {
         let magnitude = x.hypot(y).hypot(z);
         let stress = magnitude / area;
@@ -306,12 +330,12 @@ impl ShearTotals {
         }
         self.area += area;
         self.sum_magnitudes += magnitude;
-        if let Some((_, distance)) = sample
+        if let Some(point) = sample
             && !self.spacing.invalid
         {
             self.spacing.invalid = self
                 .spacing
-                .add(state, wall, area, magnitude, distance)
+                .add(state, wall, area, magnitude, point.distance)
                 .is_err();
         }
     }
@@ -350,7 +374,7 @@ impl MaterialViscosityWorkspace {
         let mut force = [0.; 3];
         let sample = visit_terms(state, cut, wall, area, |dofs, stiffness, terms| {
             self.strain(state, dofs, stiffness)?;
-            for (axis, value) in terms {
+            for &(axis, value) in terms {
                 self.wall_reaction.apply(axis, value, arm)?;
                 force[axis.index()] += value;
             }

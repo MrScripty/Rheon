@@ -5,6 +5,17 @@ use super::{
 };
 use crate::{CutCellWall, GridGeometry};
 
+/// Velocity stencil used for the patch's viscous load and wall units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CutWallStencil {
+    /// Original full-cell sample, also used on unsupported patches.
+    FullCell,
+    /// Weighted cut and full cell velocities on a plane inside a cell.
+    PlanarBlend { cut_weight: f64 },
+    /// Two full wet layers at a grid-aligned plane.
+    PlanarExtrapolation,
+}
+
 /// Endpoint properties of a stationary cut-wall patch. Friction velocity
 /// and dimensionless spacing use density and viscosity mixed by the fluid
 /// fractions in the wall cell. These are effective properties in mixed cells.
@@ -13,9 +24,12 @@ pub struct CutWallUnits<'a> {
     pub wall: &'a CutCellWall,
     /// Tangential fluid traction on the wall in world coordinates.
     pub shear_pa: [f64; 3],
-    /// Full wet cell used for the viscous velocity sample.
+    /// Full wet cell anchoring the velocity sample.
     pub sample_cell: [usize; 3],
-    /// Sample centre to patch plane along the outward wall normal.
+    /// Anchor centre to patch plane along the outward wall normal.
+    pub sample_distance_m: f64,
+    pub stencil: CutWallStencil,
+    /// Effective normal distance used for wall units, accounting for blending.
     pub normal_distance_m: f64,
     /// Square root of the shear magnitude divided by wall-cell density.
     pub friction_velocity_m_s: f64,
@@ -78,7 +92,9 @@ impl State {
     /// or the arithmetic is unrepresentable.
     pub fn cut_wall_units(&self) -> impl Iterator<Item = Result<CutWallUnits<'_>, Error>> {
         self.cut_wall_samples().map(move |term| {
-            let (wall, shear_pa, (sample_cell, normal_distance_m)) = term?;
+            let (wall, shear_pa, sample) = term?;
+            let (sample_cell, sample_distance_m) = sample.anchor;
+            let normal_distance_m = sample.distance;
             let [x, y, z] = shear_pa;
             let magnitude = checked(x.hypot(y).hypot(z))?;
             let (friction_velocity_m_s, y_plus) =
@@ -87,6 +103,8 @@ impl State {
                 wall,
                 shear_pa,
                 sample_cell,
+                sample_distance_m,
+                stencil: sample.stencil,
                 normal_distance_m,
                 friction_velocity_m_s,
                 y_plus,

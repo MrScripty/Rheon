@@ -89,6 +89,7 @@ pub enum VoxelMaterialError {
     InvalidSolidBounds,
     IncompatibleSolidGeometry,
     UnsupportedCutCellPhysics,
+    UnsupportedPlanarTraction,
     UnsupportedLocalTransport,
     UnsupportedIncrementalPressure,
     DisconnectedFluid,
@@ -206,6 +207,9 @@ impl fmt::Display for VoxelMaterialError {
                 f,
                 "the embedded geometry must match the simulation grid and is exclusive with a solid box"
             ),
+            Self::UnsupportedPlanarTraction => {
+                f.write_str("planar wall traction requires a fresh stationary cut-cell simulation")
+            }
             Self::UnsupportedCutCellPhysics => {
                 write!(f, "cut cells require a fixed body and zero surface tension")
             }
@@ -355,6 +359,7 @@ pub struct VoxelMaterialState {
     // Artificial coarse/fine interfaces are internal, prescribed-flux
     // boundaries. Each marked axis has two such planes and a pure phase.
     pub(super) interface_phase: [Option<f64>; 3],
+    pub(super) planar_wall_traction: bool,
     pub(crate) no_slip_walls: super::NoSlipWalls,
     pub(crate) materials: MaterialPair,
     pub(crate) liquid_fraction: Vec<f64>,
@@ -442,6 +447,7 @@ impl VoxelMaterialState {
             frame: None,
             open: OpenBoundaries::default(),
             interface_phase: [None; 3],
+            planar_wall_traction: false,
             no_slip_walls: super::NoSlipWalls::default(),
             materials,
             liquid_fraction: fractions,
@@ -478,6 +484,10 @@ impl VoxelMaterialState {
             Some(crate::solid_mask::SolidView::Cut(geometry)) => Some(geometry),
             _ => None,
         }
+    }
+    /// Whether the solver attempts planar reconstruction on supported cut patches.
+    pub fn uses_planar_wall_traction(&self) -> bool {
+        self.planar_wall_traction
     }
     /// Caller has already excluded dry cells.
     pub(crate) fn wet_volume(&self, cell: usize) -> f64 {

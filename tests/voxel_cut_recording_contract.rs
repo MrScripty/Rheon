@@ -605,3 +605,21 @@ fn incremental_cut_pressure_records_absolute_pressure_and_binds_both_tags() {
         assert!(voxel_material_metadata(&forged).is_err());
     }
 }
+
+#[test]
+fn legacy_profiles_cannot_silently_drop_planar_traction() {
+    let mut sim = simulation(PressureBackend::Multigrid, false, Default::default());
+    sim.enable_planar_wall_traction().unwrap();
+    let identity = SessionIdentity {
+        run_id: 7,
+        source_revision: "planar".into(),
+    };
+    assert!(matches!(
+        voxel_material_run(identity, &sim, [0; 32], "cut"),
+        Err(RecordingError::Unsupported("planar wall traction"))
+    ));
+    assert!(matches!(
+        voxel_material_publication(&sim, 0, RECORD),
+        Err(RecordingError::Unsupported("planar wall traction"))
+    ));
+}

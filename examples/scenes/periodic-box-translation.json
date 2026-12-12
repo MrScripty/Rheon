@@ -1,0 +1,186 @@
+{
+  "schema_version": 2,
+  "kind": "voxel_initial_contents",
+  "document": {
+    "document_id": 1,
+    "revision": 2,
+    "counts_xyz": [
+      4,
+      4,
+      4
+    ],
+    "spacing_m": [
+      0.25,
+      0.25,
+      0.25
+    ],
+    "origin_m": [
+      -0.0,
+      -0.0,
+      -0.0
+    ],
+    "palette_version": 1,
+    "palette": [
+      {
+        "id": 1,
+        "role": "water",
+        "color_srgb": [
+          45,
+          125,
+          215
+        ],
+        "density_kg_m3": 998.2,
+        "dynamic_viscosity_pa_s": 0.001002
+      },
+      {
+        "id": 2,
+        "role": "air",
+        "color_srgb": [
+          135,
+          103,
+          49
+        ],
+        "density_kg_m3": 1.2041288413018594,
+        "dynamic_viscosity_pa_s": 1.82e-05
+      }
+    ],
+    "cell_ids_base64": "AgICAgICAgICAgICAgICAgICAgICAQICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=="
+  },
+  "settings": {
+    "periodic_axes": [
+      true,
+      false,
+      false
+    ],
+    "surface_tension_n_m": 0.0,
+    "wall_contact_angles_deg": [
+      [
+        null,
+        null
+      ],
+      [
+        null,
+        null
+      ],
+      [
+        null,
+        null
+      ]
+    ],
+    "thermal": {
+      "initial_kelvin": [
+        303.15,
+        293.15
+      ],
+      "specific_heat_j_kg_k": [
+        4180.0,
+        1005.0
+      ],
+      "conductivity_w_m_k": [
+        0.6,
+        0.026
+      ],
+      "wall_temperature_kelvin": [
+        [
+          null,
+          null
+        ],
+        [
+          null,
+          null
+        ],
+        [
+          null,
+          null
+        ]
+      ]
+    },
+    "solid_box_planes": [
+      [
+        2,
+        1,
+        1
+      ],
+      [
+        3,
+        3,
+        3
+      ]
+    ],
+    "solid_motion": {
+      "free_translation": {
+        "axes": [
+          true,
+          false,
+          false
+        ],
+        "mass_kg": 4.0,
+        "initial_velocity_m_s": [
+          0.4,
+          0.0,
+          0.0
+        ],
+        "applied_force_n": [
+          8.0,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    "open_boundaries": [
+      [
+        null,
+        null
+      ],
+      [
+        null,
+        null
+      ],
+      [
+        null,
+        null
+      ]
+    ],
+    "gravity_m_s2": [
+      0.0,
+      -1.0,
+      0.0
+    ],
+    "requested_dt_s": 0.025,
+    "requested_steps": 32
+  },
+  "sha256": [
+    183,
+    217,
+    119,
+    99,
+    169,
+    157,
+    10,
+    117,
+    34,
+    207,
+    75,
+    73,
+    253,
+    39,
+    178,
+    26,
+    213,
+    236,
+    63,
+    28,
+    30,
+    153,
+    245,
+    91,
+    110,
+    41,
+    182,
+    105,
+    50,
+    196,
+    197,
+    9
+  ]
+}

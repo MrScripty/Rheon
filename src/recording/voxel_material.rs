@@ -903,6 +903,10 @@ pub fn voxel_material_metadata(
 }
 
 fn require_recordable_geometry(sim: &VoxelMaterialSimulation) -> Result<(), RecordingError> {
+    // Existing profiles replay the full-cell wall operator.
+    if sim.state().uses_planar_wall_traction() {
+        return Err(RecordingError::Unsupported("planar wall traction"));
+    }
     if sim
         .state()
         .cut_cell_geometry()

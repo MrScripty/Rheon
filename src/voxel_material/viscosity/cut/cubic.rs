@@ -45,7 +45,7 @@ impl State {
                     wall,
                     matched_pa,
                     cubic: match sample {
-                        Some(point) => estimate(self, cut, wall, point)?,
+                        Some(point) => estimate(self, cut, wall, point.anchor)?,
                         None => None,
                     },
                 })
