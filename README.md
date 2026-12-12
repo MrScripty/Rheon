@@ -1,8 +1,24 @@
 # Rheon
 
-A general 3D fluid-physics solver in development. Rheon is intended to generate simulation datasets for training faster AI solvers, with a native laboratory for inspecting simulation states and comparing outcomes.
+Rheon is a 3D fluid simulator in development, written in Rust. Use the
+desktop app to inspect the flow and replay a simulation frame by frame.
+Use the library or headless examples to run controlled experiments and
+generate training data for faster fluid solvers.
 
-The current Rust implementation provides reusable numerical components, a desktop viewer and headless experiments. Solver development and the separate [surrogate-model lab](https://github.com/MrScripty/rheon-surrogate-lab) inform that larger goal.
+## How the projects work together
+
+**Rheon** simulates a scene → [Surrogate Lab](https://github.com/MrScripty/rheon-surrogate-lab) tests faster ways to simulate it → [Tuldok](https://github.com/MrScripty/Tuldok) compares the results.
+
+In a sealed tank of water, Rheon calculates the pressure needed to keep
+the flow incompressible. The lab trains a model to predict
+that pressure, then checks how much the flow changes when the model
+makes repeated predictions. Tuldok plots the time each prediction takes
+against its error.
+
+You can [compare a trained model with Rheon's solver](docs/ai-pressure-comparison.md)
+in the desktop app. Both runs start from the same state and experience
+the same forces. Watching them side by side reveals how a small error
+in pressure can change the motion of the water over time.
 
 ![Rheon's native fluid laboratory with material controls, 3D view and timeline](docs/native-app-review/material-preview-a552d0a/material-accepted-orbit.jpg)
 
