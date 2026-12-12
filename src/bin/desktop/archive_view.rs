@@ -39,7 +39,7 @@ impl ArchiveView {
     pub fn show(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("archive-navigation").show(ctx,|ui| {
             ui.horizontal(|ui| {ui.heading("Recorded numerical run");if ui.button("Back to simulation").clicked() {self.active=false;}});
-            ui.small("Archive-only inspection. Collision mesh, emitter and scene reconstruction are not supplied by this file.");
+            ui.small("Read-only inspection. Cut-cell archives include the fixed surface. Particle collision meshes and emitters stay in the simulation view.");
             let count=self.inspector.recorded_count().unwrap_or(0);
             if count>0 {
                 let mut changed=false;

@@ -6,6 +6,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// Volume occupied by the first material in the entire cell. Recorded
+/// fractions describe the fluid volume alone, including in a cut cell.
+pub fn voxel_density(state: &rheon::voxel_material::VoxelMaterialState, i: usize) -> u8 {
+    let wet = state.cut_cell_geometry().map_or(1.0, |cut| {
+        cut.fluid_volumes()[i] / state.geometry().cell_volume()
+    });
+    (state.liquid_fraction()[i] * wet * 255.).round() as u8
+}
 pub const HISTORY_BUDGET: usize = 96 * 1024 * 1024;
 pub const MAX_PREVIEW_EDGE: usize = 10_000;
 /// View configuration is independent of saved numerical geometry.
@@ -81,6 +89,26 @@ pub struct PreviewPlan {
 }
 pub struct VoxelPreview {
     pub report: Option<rheon::voxel_material::VoxelMaterialStepReport>,
+    pub solid_bounds: Option<[[f32; 3]; 2]>,
+    pub solid_offset: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LoadMetric {
+    Force(usize),
+    PeakShear,
+    PeakYPlus,
+}
+
+fn body_window(pixel: usize, edge: usize, count: usize, shift: f64) -> std::ops::Range<usize> {
+    if shift == 0.0 {
+        return pixel * count / edge..((pixel + 1) * count).div_ceil(edge).min(count);
+    }
+    let start = (pixel * count) as f64 / edge as f64 - shift;
+    let end = ((pixel + 1) * count) as f64 / edge as f64 - shift;
+    let span = end.ceil() as isize - start.floor() as isize;
+    let low = (start.floor() as isize).rem_euclid(count as isize) as usize;
+    low..low + span as usize
 }
 pub struct PreviewFrame {
     pub method: PressureImplementation,
@@ -191,22 +219,30 @@ impl PreviewFrame {
         density.resize(count, 0);
         let state = sim.state();
         let counts = state.geometry().counts();
+        let spacing = state.geometry().spacing();
+        let offset = state.solid_frame().map_or([0.0; 3], |frame| {
+            std::array::from_fn(|d| {
+                let length = counts[d] as f64 * spacing[d];
+                frame.translation_m[d].rem_euclid(length) / length
+            })
+        });
+        let shift_cell = std::array::from_fn::<_, 3, _>(|d| offset[d] * counts[d] as f64);
         let f = state.liquid_fraction();
         for z in 0..edge {
+            let zz = body_window(z, edge, counts[2], shift_cell[2]);
             for y in 0..edge {
+                let yy = body_window(y, edge, counts[1], shift_cell[1]);
                 for x in 0..edge {
-                    let p = [x, y, z];
-                    let lo = std::array::from_fn::<_, 3, _>(|d| p[d] * counts[d] / edge);
-                    let hi = std::array::from_fn::<_, 3, _>(|d| {
-                        ((p[d] + 1) * counts[d]).div_ceil(edge).min(counts[d])
-                    });
+                    let xx = body_window(x, edge, counts[0], shift_cell[0]);
                     let mut value = 0_u8;
-                    for k in lo[2]..hi[2] {
-                        for j in lo[1]..hi[1] {
-                            for i in lo[0]..hi[0] {
+                    for k in zz.clone() {
+                        let k = if k >= counts[2] { k - counts[2] } else { k };
+                        for j in yy.clone() {
+                            let j = if j >= counts[1] { j - counts[1] } else { j };
+                            for i in xx.clone() {
+                                let i = if i >= counts[0] { i - counts[0] } else { i };
                                 value = value
-                                    .max((f[i + counts[0] * (j + counts[1] * k)] * 255.0).round()
-                                        as u8);
+                                    .max(voxel_density(state, i + counts[0] * (j + counts[1] * k)));
                             }
                         }
                     }
@@ -226,6 +262,12 @@ impl PreviewFrame {
             particle_report: None,
             voxel: Some(VoxelPreview {
                 report: sim.last_report(),
+                solid_offset: offset.map(|fraction| fraction as f32),
+                solid_bounds: state.solid_box().map(|solid| {
+                    let (lo, hi) = solid.bounds();
+                    [lo, hi]
+                        .map(|planes| std::array::from_fn(|d| planes[d] as f32 / counts[d] as f32))
+                }),
             }),
             material_color: Some([45, 125, 215]),
         }))
@@ -304,6 +346,8 @@ pub struct LiveHistory {
     pub planned_bytes: usize,
     max_frames: usize,
     voxel_payload_limit: Option<usize>,
+    pub voxel_pause: Option<super::voxel_material_execution::VoxelPause>,
+    pub voxel_solid: Option<rheon::SolidMask>,
     timing: Mutex<Option<(usize, usize, Instant)>>,
 }
 impl LiveHistory {
@@ -398,6 +442,8 @@ impl LiveHistory {
             planned_bytes: plan.bytes,
             max_frames: steps + 1,
             voxel_payload_limit: None,
+            voxel_pause: None,
+            voxel_solid: None,
             timing: Mutex::new(None),
         }))
     }
@@ -406,11 +452,13 @@ impl LiveHistory {
         steps: usize,
         budget: usize,
         exact: bool,
+        solid: Option<rheon::SolidMask>,
     ) -> Result<Arc<Self>, String> {
         // Additional owner/default-Inspector metadata reserve, beyond the old
         // nominal frame plan. Dynamic selected fields have separate budgets.
+        let geometry_bytes = solid.as_ref().map_or(0, rheon::SolidMask::allocated_bytes);
         let frame_budget = budget
-            .checked_sub(8192)
+            .checked_sub(8192 + geometry_bytes)
             .ok_or("Voxel history metadata budget")?;
         let mut owner = Self::with_resolution(edge, steps, 1, frame_budget, exact)?;
         let h = Arc::get_mut(&mut owner).ok_or("Voxel history owner shared before admission")?;
@@ -422,13 +470,15 @@ impl LiveHistory {
                     + std::mem::size_of::<PreviewFrame>()
                     + 2 * std::mem::size_of::<usize>(),
             )
-            .and_then(|n| n.checked_add(base))
+            .and_then(|n| n.checked_add(base + geometry_bytes))
             .ok_or("Voxel history capacity overflow")?;
         if future > budget {
             return Err("Voxel history actual slots exceed budget".into());
         }
         h.planned_bytes = future;
         h.voxel_payload_limit = Some(budget);
+        h.voxel_pause = Some(Default::default());
+        h.voxel_solid = solid;
         Ok(owner)
     }
     fn storage_capacity(
@@ -469,6 +519,13 @@ impl LiveHistory {
         let tracks = self.tracks.lock().map_err(|_| "Timeline owner failed")?;
         let mut bytes = Self::storage_capacity(&tracks, self.carrier_inspectors.capacity())?;
         bytes = bytes
+            .checked_add(
+                self.voxel_solid
+                    .as_ref()
+                    .map_or(0, rheon::SolidMask::allocated_bytes),
+            )
+            .ok_or("History solid occupancy capacity overflow")?;
+        bytes = bytes
             .checked_add(self.inspector.retained_payload_bytes()?)
             .ok_or("History payload overflow")?;
         for inspector in &self.carrier_inspectors {
@@ -484,6 +541,13 @@ impl LiveHistory {
             let expected = voxel_count(self.preview_edge)?;
             let bytes = Self::storage_capacity(&tracks, self.carrier_inspectors.capacity())?
                 .checked_add(frame.density.capacity())
+                .and_then(|n| {
+                    n.checked_add(
+                        self.voxel_solid
+                            .as_ref()
+                            .map_or(0, rheon::SolidMask::allocated_bytes),
+                    )
+                })
                 .and_then(|n| {
                     n.checked_add(
                         std::mem::size_of::<PreviewFrame>() + 2 * std::mem::size_of::<usize>(),
@@ -519,6 +583,31 @@ impl LiveHistory {
             t.map(|(track, step, start)| (track, step, start.elapsed().as_secs_f64()))
         })
     }
+    /// Copy only accepted endpoint times and one load per interval. The
+    /// caller draws after the lock is released. Entry i belongs to step i+1.
+    pub(super) fn load_history(&self, track: usize, metric: LoadMetric) -> Option<Vec<(f64, f64)>> {
+        let tracks = self.tracks.lock().ok()?;
+        let frames = tracks.get(track)?.get(1..)?;
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(frames.len()).ok()?;
+        for frame in frames {
+            let report = frame.voxel.as_ref()?.report.as_ref()?;
+            let value = match metric {
+                LoadMetric::Force(axis) => {
+                    let load = report.solid_load?;
+                    load.pressure.force_n.get(axis)? + load.viscosity.force_n.get(axis)?
+                }
+                LoadMetric::PeakShear => report.viscosity.cut_wall_shear?.peak_magnitude_pa,
+                LoadMetric::PeakYPlus => report.viscosity.cut_wall_shear?.y_plus?.peak,
+            };
+            if !value.is_finite() {
+                return None;
+            }
+            samples.push((report.time, value));
+        }
+        Some(samples)
+    }
+
     pub fn view(
         &self,
         track: usize,
@@ -539,6 +628,19 @@ impl LiveHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voxel_material_preview_samples_periodic_motion_across_the_seam() {
+        let indices = |x, shift| {
+            body_window(x, 4, 4, shift)
+                .map(|i| i % 4)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices(0, 0.0), [0]);
+        assert_eq!(indices(0, 1.0), [3]);
+        assert_eq!(indices(0, 0.5), [3, 0]);
+        assert_eq!(indices(3, 3.5), [3, 0]);
+    }
     #[test]
     fn explicit_preview_counts_density_and_serialization_are_independent() {
         let a = PreviewResolution::CellsPerMetre(1000);

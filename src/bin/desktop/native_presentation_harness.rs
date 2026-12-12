@@ -168,6 +168,7 @@ impl Presentation {
                             inspector: None,
                             scene: Some(&mut self.app.scene),
                             editable_scene: false,
+                            cut: None,
                         },
                     )
                 });

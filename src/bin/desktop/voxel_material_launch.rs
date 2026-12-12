@@ -60,7 +60,7 @@ fn request_payload(request: &Request) -> Result<usize, String> {
     if let Some(voxel) = &request.voxel {
         add(
             &mut bytes,
-            voxel.revision.owned_capacity().map_err(|e| e.to_string())?,
+            voxel.owned_capacity().map_err(|e| e.to_string())?,
         )?;
         add(&mut bytes, 2 * std::mem::size_of::<usize>())?;
     }
@@ -82,6 +82,9 @@ impl App {
     /// inactive independent pages and UI-only text buffers are outside this policy.
     pub(super) fn retained_payload_for_voxel(&self) -> Result<usize, String> {
         let mut bytes = self.scene.retained_payload_bytes()?;
+        if let Some(cut) = &self.voxel_solid.cut {
+            add(&mut bytes, cut.geometry().allocated_bytes())?;
+        }
         add(
             &mut bytes,
             self.viewport.retained_payload_bytes_for_voxel()?,
@@ -191,9 +194,7 @@ impl App {
             .voxel
             .as_ref()
             .ok_or("Pending voxel recipe missing")?
-            .revision
-            .members[0]
-            .spec
+            .spec()
             .digest();
         if !worker.history.carrier_inspectors[0].voxel_constructor_matches(digest)? {
             return Ok(false);

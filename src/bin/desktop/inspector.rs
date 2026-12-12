@@ -221,6 +221,7 @@ impl Inspector {
         self.select_timestep(0)?;
         Ok(recorder)
     }
+    #[cfg(test)]
     pub fn begin_carrier(
         &self,
         sim: &Simulation,
@@ -245,15 +246,6 @@ impl Inspector {
             bind_force_fields(run, fields)?,
             fields,
         )
-    }
-    pub fn begin_bound_carrier(
-        &self,
-        sim: &Simulation,
-        path: &Path,
-        limits: RecordingLimits,
-        run: rheon::recording::RecordingRun,
-    ) -> Result<StepRecorder, String> {
-        self.begin_bound_carrier_with_force_fields(sim, path, limits, run, None)
     }
     pub fn begin_bound_carrier_with_force_fields(
         &self,
@@ -283,6 +275,7 @@ impl Inspector {
         self.select_timestep(0)?;
         Ok(recorder)
     }
+    #[cfg(test)]
     pub fn record_carrier(
         &self,
         recorder: &mut StepRecorder,
@@ -525,7 +518,7 @@ impl Inspector {
                 } else {
                     None
                 };
-                let voxel = if run.solver == rheon::recording::VOXEL_MATERIAL_SOLVER {
+                let voxel = if rheon::recording::is_voxel_material_solver(&run.solver) {
                     Some(Arc::new(
                         RecordedVoxelMaterial::decode(run, &record).map_err(|e| e.to_string())?,
                     ))
@@ -654,9 +647,9 @@ impl Inspector {
             ui.label(&s.feedback);
         }
         if let Some(voxel) = s.voxel.clone()
-            && let Some(cell) = voxel_material_view::show(ui, &voxel, &mut s.voxel_view)
+            && let Some((field, cell)) = voxel_material_view::show(ui, &voxel, &mut s.voxel_view)
         {
-            s.field_name = "liquid_fraction".into();
+            s.field_name = field.into();
             s.scalar_index = cell;
         }
         raw_fields_ui(&mut s, ui);

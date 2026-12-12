@@ -1,25 +1,116 @@
 //! Versioned binary draft and immutable constructor-zero input for the new
 //! voxel method. No native execution/dispatch or old-format fallback lives here.
+#[path = "voxel_material/cut.rs"]
+mod cut;
 #[path = "voxel_material/run_set.rs"]
 pub mod run_set;
+pub use cut::{CutModel, CutRecipe};
 
 use super::{
     ArchiveBudget, RunSetError, configured::ExecutorDeclaration, digest, publish_new,
-    read_versioned,
+    read_one_of_versions,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rheon::{
-    GridGeometry, PressureSettings, SceneObjectId,
-    initial_contents::{ContentsEditor, InitialContents},
+    GridGeometry, PressureSettings, SceneObjectId, SolidBox, SolidMask,
+    initial_contents::{ContentsEditor, InitialContents, MAX_CONTENTS_EDGE},
     voxel_material::{
-        MaterialPair, MaterialProperties, VoxelMaterialConfig, VoxelMaterialSimulation,
+        MaterialPair, MaterialProperties, MomentumTransport, NoSlipWalls, OpenBoundaries, OpenFace,
+        PressureBackend, SolidMotion, ThermalConfig, ThermalInput, VoxelConstituents,
+        VoxelMaterialConfig, VoxelMaterialError, VoxelMaterialPhysics, VoxelMaterialSimulation,
+        WallContactAngles,
     },
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
-const MAX_BYTES: u64 = 1024 * 1024;
+// A 128³ ID field and the largest base64 mesh occupy about 7.25 MiB.
+pub(crate) const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const DRAFT_VERSION: u32 = 1;
+const SCENE_DRAFT_VERSION: u32 = 2;
+const LIQUID_PAIR_DRAFT_VERSION: u32 = 3;
+const SOLID_MASK_DRAFT_VERSION: u32 = 4;
+const NO_SLIP_DRAFT_VERSION: u32 = 5;
+const LIMITED_MOMENTUM_DRAFT_VERSION: u32 = 6;
+const CUT_DRAFT_VERSION: u32 = 7;
+const CENTERED_DRAFT_VERSION: u32 = 8;
+const INCREMENTAL_DRAFT_VERSION: u32 = 9;
+const INCREMENTAL_CUT_DRAFT_VERSION: u32 = 10;
 const INPUT_VERSION: u32 = 3;
+const PERIODIC_INPUT_VERSION: u32 = 4;
+const CAPILLARY_INPUT_VERSION: u32 = 5;
+const WETTING_INPUT_VERSION: u32 = 6;
+const THERMAL_INPUT_VERSION: u32 = 7;
+const SOLID_INPUT_VERSION: u32 = 8;
+const OPEN_INPUT_VERSION: u32 = 9;
+const MOVING_INPUT_VERSION: u32 = 10;
+const LIQUID_PAIR_INPUT_VERSION: u32 = 11;
+const CUDA_PRESSURE_INPUT_VERSION: u32 = 12;
+const SOLID_MASK_INPUT_VERSION: u32 = 13;
+const NO_SLIP_INPUT_VERSION: u32 = 14;
+const LIMITED_MOMENTUM_INPUT_VERSION: u32 = 15;
+const SPANNING_BOX_INPUT_VERSION: u32 = 16;
+const MULTIGRID_INPUT_VERSION: u32 = 17;
+const CUDA_MULTIGRID_INPUT_VERSION: u32 = 18;
+const CUT_INPUT_VERSION: u32 = 19;
+const CENTERED_INPUT_VERSION: u32 = 20;
+const INCREMENTAL_INPUT_VERSION: u32 = 21;
+const CUDA_CENTERED_INPUT_VERSION: u32 = 22;
+const INCREMENTAL_CUT_INPUT_VERSION: u32 = 23;
+
+pub(crate) const WATER_AIR_METHOD_LABEL: &str = "Voxel Water/Air · matched donor / strain";
+
+pub(crate) fn method_label(
+    constituents: VoxelConstituents,
+    momentum: MomentumTransport,
+) -> &'static str {
+    if momentum == MomentumTransport::Incremental {
+        return match constituents {
+            VoxelConstituents::LiquidGas => "Voxel Water/Air · incremental pressure",
+            VoxelConstituents::ImmiscibleLiquids => {
+                "Voxel immiscible liquids · incremental pressure"
+            }
+            VoxelConstituents::MiscibleLiquids { .. } => {
+                "Voxel miscible liquids · incremental pressure"
+            }
+        };
+    }
+    if momentum == MomentumTransport::Centered {
+        return match constituents {
+            VoxelConstituents::LiquidGas => "Voxel Water/Air · centered SSPRK3",
+            VoxelConstituents::ImmiscibleLiquids => "Voxel immiscible liquids · centered SSPRK3",
+            VoxelConstituents::MiscibleLiquids { .. } => "Voxel miscible liquids · centered SSPRK3",
+        };
+    }
+    if momentum == MomentumTransport::LimitedLinear {
+        return match constituents {
+            VoxelConstituents::LiquidGas => "Voxel Water/Air · limited linear momentum",
+            VoxelConstituents::ImmiscibleLiquids => {
+                "Voxel immiscible liquids · limited linear momentum"
+            }
+            VoxelConstituents::MiscibleLiquids { .. } => {
+                "Voxel miscible liquids · limited linear momentum"
+            }
+        };
+    }
+    match constituents {
+        VoxelConstituents::LiquidGas => WATER_AIR_METHOD_LABEL,
+        VoxelConstituents::ImmiscibleLiquids => "Voxel immiscible liquids · matched donor / strain",
+        VoxelConstituents::MiscibleLiquids { .. } => {
+            "Voxel miscible liquids · matched donor / diffusion / strain"
+        }
+    }
+}
+
+pub(crate) fn pressure_backend_label(backend: PressureBackend) -> &'static str {
+    match backend {
+        PressureBackend::Cpu => "CPU pressure",
+        PressureBackend::Multigrid => "CPU multigrid PCG",
+        PressureBackend::Cuda => "CUDA pressure",
+        PressureBackend::CudaMultigrid => "CUDA multigrid PCG",
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum MaterialRole {
@@ -90,7 +181,11 @@ impl InitialDocument {
         Ok(result)
     }
     fn grid(&self) -> Result<GridGeometry, RunSetError> {
-        if self.counts_xyz.iter().any(|&n| !(4..=64).contains(&n)) {
+        if self
+            .counts_xyz
+            .iter()
+            .any(|&n| !(4..=MAX_CONTENTS_EDGE as u64).contains(&n))
+        {
             return Err(RunSetError::Unsupported("initial voxel counts"));
         }
         GridGeometry::new(self.counts_xyz, self.spacing_m, self.origin_m)
@@ -152,12 +247,11 @@ impl InitialDocument {
 /// document restoration. This does not predict timestep arithmetic or guarantee
 /// that numerical/recording allocations will succeed. Both endpoint phases are
 /// supported, including their half-cell contributions and binary interface rho.
-fn numerical_geometry(document: &InitialContents) -> Result<(), RunSetError> {
+fn numerical_geometry(document: &InitialContents, pair: MaterialPair) -> Result<(), RunSetError> {
     let fail = || RunSetError::Invalid("voxel numerical geometry representability");
     let positive = |x: f64| x.is_normal() && x > 0.0;
     let grid = document.geometry();
     let v = grid.cell_volume();
-    let pair = document.materials();
     let densities = [pair.liquid().density(), pair.gas().density()];
     let domain_volume = v * grid.cell_len() as f64;
     if !positive(v) || !positive(0.5 * v) || !positive(domain_volume) {
@@ -223,32 +317,218 @@ struct DraftEnvelope {
     schema_version: u32,
     kind: DraftKind,
     document: InitialDocument,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    settings: Option<DraftSettings>,
     sha256: [u8; 32],
 }
+
+/// Editable solver settings, including intermediate combinations not yet ready to run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftSettings {
+    pub periodic_axes: [bool; 3],
+    pub surface_tension_n_m: f64,
+    pub wall_contact_angles_deg: [[Option<f64>; 2]; 3],
+    pub thermal: Option<ThermalSetup>,
+    pub solid_box_planes: Option<[[usize; 3]; 2]>,
+    pub solid_motion: SolidMotion,
+    pub open_boundaries: OpenBoundaries,
+    pub gravity_m_s2: [f64; 3],
+    pub requested_dt_s: f64,
+    pub requested_steps: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    pub liquid_pair: Option<LiquidPairSetup>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    pub solid_mask_base64: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    pub no_slip_walls: Option<NoSlipWalls>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    pub momentum_transport: Option<MomentumTransport>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    pub cut: Option<CutRecipe>,
+}
+
+impl DraftSettings {
+    pub fn solid_mask(&self, grid: &GridGeometry) -> Result<Option<SolidMask>, RunSetError> {
+        decode_solid_mask(
+            grid,
+            self.solid_box_planes,
+            self.solid_mask_base64.as_deref(),
+        )
+    }
+
+    fn validate(&self) -> Result<(), RunSetError> {
+        if self.cut.is_some()
+            && (self.solid_box_planes.is_some()
+                || self.solid_mask_base64.is_some()
+                || self.solid_motion != SolidMotion::Fixed)
+        {
+            return Err(RunSetError::Invalid(
+                "cut cells require a single fixed solid",
+            ));
+        }
+        if self.no_slip_walls.is_some_and(NoSlipWalls::is_empty) {
+            return Err(RunSetError::Invalid("voxel no-slip wall encoding"));
+        }
+        if self.momentum_transport == Some(MomentumTransport::DonorCell) {
+            return Err(RunSetError::Invalid("voxel momentum transport encoding"));
+        }
+        if self.momentum_transport == Some(MomentumTransport::Incremental)
+            && (!self.open_boundaries.is_empty() || self.solid_motion != SolidMotion::Fixed)
+        {
+            return Err(RunSetError::Invalid(
+                "incremental pressure requires closed or periodic boundaries and fixed solids",
+            ));
+        }
+        let driving = match self.solid_motion {
+            SolidMotion::Fixed => [0.0; 4],
+            SolidMotion::Prescribed {
+                acceleration_m_s2: [x, y, z],
+                ..
+            } => [x, y, z, 0.0],
+            SolidMotion::FreeTranslation {
+                applied_force_n: [x, y, z],
+                mass_kg,
+                ..
+            } => [x, y, z, mass_kg],
+        };
+        let scalars = [self.requested_dt_s, self.surface_tension_n_m]
+            .into_iter()
+            .chain(self.gravity_m_s2)
+            .chain(self.solid_motion.initial_velocity())
+            .chain(driving)
+            .chain(self.wall_contact_angles_deg.into_iter().flatten().flatten());
+        let open = self
+            .open_boundaries
+            .0
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|face| {
+                let inflow = face.inflow();
+                let boundary = match face {
+                    OpenFace::Pressure { pressure_pa, .. } => pressure_pa,
+                    OpenFace::VelocityInlet { speed_m_s, .. } => speed_m_s,
+                };
+                [boundary, inflow.liquid_fraction, inflow.temperature_kelvin]
+            });
+        let thermal = self.thermal.into_iter().flat_map(|values| {
+            values
+                .initial_kelvin
+                .into_iter()
+                .chain(values.specific_heat_j_kg_k)
+                .chain(values.conductivity_w_m_k)
+                .chain(
+                    values
+                        .wall_temperature_kelvin
+                        .into_iter()
+                        .flatten()
+                        .flatten(),
+                )
+        });
+        let liquid = self.liquid_pair.into_iter().flat_map(|values| {
+            values
+                .density_kg_m3
+                .into_iter()
+                .chain(values.viscosity_pa_s)
+                .chain(values.diffusivity_m2_s)
+        });
+        if !scalars
+            .chain(open)
+            .chain(thermal)
+            .chain(liquid)
+            .all(f64::is_finite)
+        {
+            return Err(RunSetError::Invalid("nonfinite voxel draft setting"));
+        }
+        Ok(())
+    }
+}
+
 /// An immutable saved draft revision; Vacuum is legal and session history is not saved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DraftRevision {
     document: InitialDocument,
+    settings: Option<DraftSettings>,
+    cut: Option<CutModel>,
     sha256: [u8; 32],
 }
 impl DraftRevision {
+    #[cfg(test)]
     pub fn capture(editor: &ContentsEditor) -> Result<Self, RunSetError> {
+        Self::capture_with_settings(editor, None, None)
+    }
+    pub fn capture_with_settings(
+        editor: &ContentsEditor,
+        mut settings: Option<DraftSettings>,
+        cut: Option<CutModel>,
+    ) -> Result<Self, RunSetError> {
         let document = InitialDocument::capture(editor)?;
-        let sha256 = digest(&document)?;
-        Ok(Self { document, sha256 })
+        if let Some(cut) = &cut {
+            let settings = settings
+                .as_mut()
+                .ok_or(RunSetError::Invalid("missing cut-cell settings"))?;
+            settings.cut = Some(cut.recipe(editor.document().geometry())?);
+        } else if settings.as_ref().is_some_and(|s| s.cut.is_some()) {
+            return Err(RunSetError::Invalid("missing cut-cell geometry"));
+        }
+        if let Some(settings) = &settings {
+            settings.solid_mask(editor.document().geometry())?;
+        }
+        let sha256 = draft_digest(&document, settings.as_ref())?;
+        Ok(Self {
+            cut,
+            document,
+            settings,
+            sha256,
+        })
     }
     pub fn restore(&self) -> Result<ContentsEditor, RunSetError> {
         self.validate()?;
         Ok(ContentsEditor::new(self.document.restore()?))
     }
+    #[cfg(test)]
     pub fn digest(&self) -> [u8; 32] {
         self.sha256
     }
+    pub fn cut(&self) -> Option<&CutModel> {
+        self.cut.as_ref()
+    }
+    pub fn settings(&self) -> Option<&DraftSettings> {
+        self.settings.as_ref()
+    }
     pub fn validate(&self) -> Result<(), RunSetError> {
-        if digest(&self.document)? != self.sha256 {
+        if draft_digest(&self.document, self.settings.as_ref())? != self.sha256 {
             return Err(RunSetError::Integrity("initial draft digest"));
         }
-        self.document.restore()?;
+        let document = self.document.restore()?;
+        if let Some(settings) = &self.settings {
+            settings.solid_mask(document.geometry())?;
+        }
         Ok(())
     }
     pub fn publish(&self, path: &Path) -> Result<(), RunSetError> {
@@ -256,23 +536,154 @@ impl DraftRevision {
         publish_new(
             path,
             &serde_json::to_vec(&DraftEnvelope {
-                schema_version: DRAFT_VERSION,
+                schema_version: self.version(),
                 kind: DraftKind::VoxelInitialContents,
                 document: self.document.clone(),
+                settings: self.settings.clone(),
                 sha256: self.sha256,
             })?,
             MAX_BYTES,
         )
     }
     pub fn open(path: &Path) -> Result<Self, RunSetError> {
-        let e: DraftEnvelope = read_versioned(path, DRAFT_VERSION, MAX_BYTES)?;
+        Self::decode(&super::read_document(path, MAX_BYTES)?)
+    }
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, RunSetError> {
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(RunSetError::Invalid("manifest byte limit"));
+        }
+        let e: DraftEnvelope = super::decode_one_of_versions(
+            bytes,
+            &[
+                DRAFT_VERSION,
+                SCENE_DRAFT_VERSION,
+                LIQUID_PAIR_DRAFT_VERSION,
+                SOLID_MASK_DRAFT_VERSION,
+                NO_SLIP_DRAFT_VERSION,
+                LIMITED_MOMENTUM_DRAFT_VERSION,
+                CUT_DRAFT_VERSION,
+                CENTERED_DRAFT_VERSION,
+                INCREMENTAL_DRAFT_VERSION,
+                INCREMENTAL_CUT_DRAFT_VERSION,
+            ],
+        )?;
+        if e.schema_version != CENTERED_DRAFT_VERSION
+            && matches!(
+                e.schema_version,
+                CUT_DRAFT_VERSION | INCREMENTAL_CUT_DRAFT_VERSION
+            ) != e.settings.as_ref().is_some_and(|s| s.cut.is_some())
+        {
+            return Err(RunSetError::Unsupported("voxel draft version and settings"));
+        }
+        if draft_digest(&e.document, e.settings.as_ref())? != e.sha256 {
+            return Err(RunSetError::Integrity("initial draft digest"));
+        }
+        let cut = e
+            .settings
+            .as_ref()
+            .and_then(|s| s.cut.as_ref())
+            .map(|c| c.restore(&e.document.grid()?))
+            .transpose()?;
         let result = Self {
+            cut,
             document: e.document,
+            settings: e.settings,
             sha256: e.sha256,
         };
+        if e.schema_version != result.version() {
+            return Err(RunSetError::Unsupported("voxel draft version and settings"));
+        }
         result.validate()?;
         Ok(result)
     }
+    fn version(&self) -> u32 {
+        if self.settings.as_ref().and_then(|s| s.momentum_transport)
+            == Some(MomentumTransport::Incremental)
+        {
+            return if self.cut.is_some() {
+                INCREMENTAL_CUT_DRAFT_VERSION
+            } else {
+                INCREMENTAL_DRAFT_VERSION
+            };
+        }
+        if self.settings.as_ref().and_then(|s| s.momentum_transport)
+            == Some(MomentumTransport::Centered)
+        {
+            return CENTERED_DRAFT_VERSION;
+        }
+        if self.settings.as_ref().is_some_and(|s| s.cut.is_some()) {
+            return CUT_DRAFT_VERSION;
+        }
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.momentum_transport.is_some())
+        {
+            return LIMITED_MOMENTUM_DRAFT_VERSION;
+        }
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.no_slip_walls.is_some())
+        {
+            return NO_SLIP_DRAFT_VERSION;
+        }
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.solid_mask_base64.is_some())
+        {
+            return SOLID_MASK_DRAFT_VERSION;
+        }
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.liquid_pair.is_some())
+        {
+            LIQUID_PAIR_DRAFT_VERSION
+        } else if self.settings.is_some() {
+            SCENE_DRAFT_VERSION
+        } else {
+            DRAFT_VERSION
+        }
+    }
+}
+
+fn draft_digest(
+    document: &InitialDocument,
+    settings: Option<&DraftSettings>,
+) -> Result<[u8; 32], RunSetError> {
+    if let Some(settings) = settings {
+        settings.validate()?;
+        digest(&(document, settings))
+    } else {
+        digest(document)
+    }
+}
+
+pub(crate) fn encode_solid_mask(mask: &SolidMask) -> Result<String, RunSetError> {
+    mask.packed_bytes()
+        .map(|bytes| STANDARD.encode(bytes))
+        .map_err(|_| RunSetError::Invalid("voxel solid mask capacity"))
+}
+
+fn decode_solid_mask(
+    grid: &GridGeometry,
+    planes: Option<[[usize; 3]; 2]>,
+    encoded: Option<&str>,
+) -> Result<Option<SolidMask>, RunSetError> {
+    let Some(encoded) = encoded else {
+        return Ok(None);
+    };
+    if planes.is_some() || encoded.len() != grid.cell_len().div_ceil(8).div_ceil(3) * 4 {
+        return Err(RunSetError::Invalid("voxel solid mask geometry"));
+    }
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|_| RunSetError::Invalid("voxel solid mask encoding"))?;
+    Ok(Some(SolidMask::from_packed_bytes(grid, &bytes).map_err(
+        |_| RunSetError::Invalid("voxel solid mask geometry"),
+    )?))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -283,16 +694,56 @@ enum InputKind {
 #[serde(rename_all = "snake_case")]
 enum Method {
     MatchedDonorStrainJacobiV1,
+    MatchedDonorStrainMultigridV1,
+    LimitedLinearMomentumStrainV1,
+    CenteredSsprk3V1,
+    IncrementalPressureSsprk3V1,
+    CudaCenteredSsprk3V1,
+}
+impl Method {
+    // Older centered cut inputs used host transport even with CUDA pressure.
+    fn for_capture(momentum: MomentumTransport, backend: PressureBackend, cut: bool) -> Self {
+        if momentum == MomentumTransport::Centered && backend.is_cuda() && cut {
+            Self::CudaCenteredSsprk3V1
+        } else {
+            Self::for_solver(momentum, backend)
+        }
+    }
+    fn for_solver(momentum: MomentumTransport, backend: PressureBackend) -> Self {
+        match (momentum, backend) {
+            (MomentumTransport::Incremental, _) => Self::IncrementalPressureSsprk3V1,
+            (MomentumTransport::Centered, _) => Self::CenteredSsprk3V1,
+            (MomentumTransport::LimitedLinear, _) => Self::LimitedLinearMomentumStrainV1,
+            (_, PressureBackend::Multigrid | PressureBackend::CudaMultigrid) => {
+                Self::MatchedDonorStrainMultigridV1
+            }
+            (_, PressureBackend::Cpu | PressureBackend::Cuda) => Self::MatchedDonorStrainJacobiV1,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Walls {
     ClosedFreeSlip,
+    PeriodicPairs([bool; 3]),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum InitialVelocity {
     Zero,
+    ProjectedInlets,
+    ProjectedBodyFrame,
+}
+impl InitialVelocity {
+    fn for_physics(open: OpenBoundaries, motion: SolidMotion) -> Self {
+        if open.has_velocity_inlet() {
+            Self::ProjectedInlets
+        } else if motion.initial_velocity().into_iter().any(|v| v != 0.0) {
+            Self::ProjectedBodyFrame
+        } else {
+            Self::Zero
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -326,7 +777,7 @@ pub struct ExecutionPolicy {
     pub executor: ExecutorDeclaration,
 }
 impl ExecutionPolicy {
-    fn validate(&self, grid: &GridGeometry) -> Result<(), RunSetError> {
+    fn validate(&self, minimum: usize) -> Result<(), RunSetError> {
         if !self.requested_dt_s.is_normal()
             || self.requested_dt_s <= 0.0
             || !(1..=10_000).contains(&self.requested_steps)
@@ -352,28 +803,220 @@ impl ExecutionPolicy {
             ));
         }
         self.executor.validate()?;
-        let faces = [rheon::Axis::X, rheon::Axis::Y, rheon::Axis::Z]
-            .iter()
-            .map(|&a| grid.face_len(a))
-            .sum::<usize>();
-        let minimum = 8 * (14 * grid.cell_len() + 9 * faces);
         if self.numerical_memory_limit_bytes < minimum
-            || self.numerical_memory_limit_bytes > 192 * 1024 * 1024
+            || self.numerical_memory_limit_bytes
+                > rheon::recording::VoxelMaterialMetadata::MAX_NUMERICAL_BYTES
         {
             return Err(RunSetError::Invalid("voxel numerical payload budget"));
         }
         Ok(())
     }
 }
+
+pub(crate) fn numerical_payload(
+    grid: &GridGeometry,
+    mask: Option<&SolidMask>,
+    tension: f64,
+    thermal: bool,
+    motion: SolidMotion,
+    momentum: MomentumTransport,
+    backend: PressureBackend,
+) -> Result<usize, RunSetError> {
+    match mask {
+        Some(mask) => VoxelMaterialSimulation::minimum_payload_with_solid_mask(
+            mask, tension, thermal, motion, backend,
+        ),
+        None => VoxelMaterialSimulation::minimum_payload_with_backend(
+            grid, tension, thermal, motion, backend,
+        ),
+    }
+    .and_then(|minimum| {
+        minimum
+            .checked_add(momentum.additional_payload(grid)?)
+            .ok_or(VoxelMaterialError::CapacityOverflow)
+    })
+    .map_err(|_| RunSetError::Invalid("voxel physical settings"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThermalSetup {
+    /// One initial temperature per authored material in Water/Air order.
+    pub initial_kelvin: [f64; 2],
+    pub specific_heat_j_kg_k: [f64; 2],
+    pub conductivity_w_m_k: [f64; 2],
+    pub wall_temperature_kelvin: [[Option<f64>; 2]; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiquidPairSetup {
+    pub density_kg_m3: [f64; 2],
+    pub viscosity_pa_s: [f64; 2],
+    pub diffusivity_m2_s: Option<f64>,
+}
+
+impl Default for LiquidPairSetup {
+    fn default() -> Self {
+        Self {
+            density_kg_m3: [1000.0, 1100.0],
+            viscosity_pa_s: [0.001, 0.003],
+            diffusivity_m2_s: None,
+        }
+    }
+}
+
+impl LiquidPairSetup {
+    pub fn constituents(self) -> VoxelConstituents {
+        self.diffusivity_m2_s
+            .map_or(VoxelConstituents::ImmiscibleLiquids, |diffusivity_m2_s| {
+                VoxelConstituents::MiscibleLiquids { diffusivity_m2_s }
+            })
+    }
+
+    fn materials(self) -> Result<MaterialPair, RunSetError> {
+        let endpoint = |d: usize| {
+            MaterialProperties::new(self.density_kg_m3[d], self.viscosity_pa_s[d])
+                .map_err(|_| RunSetError::Invalid("voxel liquid properties"))
+        };
+        Ok(MaterialPair::new(endpoint(0)?, endpoint(1)?))
+    }
+
+    pub fn validate(self, surface_tension: f64) -> Result<(), RunSetError> {
+        self.materials()?;
+        if self
+            .diffusivity_m2_s
+            .is_some_and(|v| !v.is_normal() || v <= 0.0 || surface_tension != 0.0)
+        {
+            return Err(RunSetError::Invalid(
+                "miscible liquids require positive diffusivity and zero interfacial tension",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for ThermalSetup {
+    fn default() -> Self {
+        Self {
+            initial_kelvin: [293.15; 2],
+            specific_heat_j_kg_k: [4180.0, 1005.0],
+            conductivity_w_m_k: [0.60, 0.026],
+            wall_temperature_kelvin: [[None; 2]; 3],
+        }
+    }
+}
+
+impl ThermalSetup {
+    pub(crate) fn config(self) -> ThermalConfig {
+        ThermalConfig {
+            specific_heat_j_kg_k: self.specific_heat_j_kg_k,
+            conductivity_w_m_k: self.conductivity_w_m_k,
+            wall_temperature_kelvin: self.wall_temperature_kelvin,
+        }
+    }
+
+    pub(crate) fn validate(self, periodic: [bool; 3]) -> Result<(), String> {
+        self.config()
+            .validate(periodic)
+            .map_err(|e| e.to_string())?;
+        if self
+            .initial_kelvin
+            .into_iter()
+            .any(|v| !v.is_normal() || v <= 0.0)
+        {
+            return Err(
+                "Initial Water/Air temperatures must be positive normal values in kelvin".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn initial_temperature(self, water: bool) -> f64 {
+        self.initial_kelvin[usize::from(!water)]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InputPayload {
     kind: InputKind,
     method: Method,
     walls: Walls,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    surface_tension_n_m: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    wall_contact_angles_deg: Option<[[Option<f64>; 2]; 3]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    thermal: Option<ThermalSetup>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    solid_box_planes: Option<[[usize; 3]; 2]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    open_boundaries: Option<OpenBoundaries>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    solid_motion: Option<SolidMotion>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    liquid_pair: Option<LiquidPairSetup>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    pressure_backend: Option<PressureBackend>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    solid_mask_base64: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    no_slip_walls: Option<NoSlipWalls>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    cut: Option<CutRecipe>,
     initial_velocity: InitialVelocity,
     initial: InitialDocument,
     execution: ExecutionPolicy,
+}
+fn read_present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -387,24 +1030,94 @@ struct InputEnvelope {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrozenInput {
     input: InputPayload,
+    cut: Option<CutModel>,
     sha256: [u8; 32],
 }
+
+#[derive(Default)]
+pub struct CapturePhysics {
+    pub periodic_axes: [bool; 3],
+    pub surface_tension_n_m: f64,
+    pub wall_contact_angles: WallContactAngles,
+    pub no_slip_walls: NoSlipWalls,
+    pub momentum_transport: MomentumTransport,
+    pub thermal: Option<ThermalSetup>,
+    pub solid_box: Option<SolidBox>,
+    pub solid_mask: Option<SolidMask>,
+    pub cut: Option<CutModel>,
+    pub open_boundaries: OpenBoundaries,
+    pub solid_motion: SolidMotion,
+    pub liquid_pair: Option<LiquidPairSetup>,
+    pub pressure_backend: PressureBackend,
+}
 impl FrozenInput {
+    #[cfg(test)]
     pub fn capture(
         editor: &ContentsEditor,
         execution: ExecutionPolicy,
     ) -> Result<Self, RunSetError> {
+        Self::capture_with_physics(editor, execution, CapturePhysics::default())
+    }
+    pub fn capture_with_physics(
+        editor: &ContentsEditor,
+        execution: ExecutionPolicy,
+        physics: CapturePhysics,
+    ) -> Result<Self, RunSetError> {
+        let CapturePhysics {
+            periodic_axes,
+            surface_tension_n_m,
+            wall_contact_angles,
+            no_slip_walls,
+            momentum_transport,
+            thermal,
+            solid_box,
+            solid_mask,
+            cut,
+            open_boundaries,
+            solid_motion,
+            liquid_pair,
+            pressure_backend,
+        } = physics;
         let initial = InitialDocument::capture(editor)?;
+        if solid_mask
+            .as_ref()
+            .is_some_and(|mask| mask.geometry() != editor.document().geometry())
+        {
+            return Err(RunSetError::Invalid("voxel solid mask grid"));
+        }
         let input = InputPayload {
             kind: InputKind::VoxelMaterialConstructorZero,
-            method: Method::MatchedDonorStrainJacobiV1,
-            walls: Walls::ClosedFreeSlip,
-            initial_velocity: InitialVelocity::Zero,
+            method: Method::for_capture(momentum_transport, pressure_backend, cut.is_some()),
+            walls: if periodic_axes.contains(&true) {
+                Walls::PeriodicPairs(periodic_axes)
+            } else {
+                Walls::ClosedFreeSlip
+            },
+            surface_tension_n_m: (surface_tension_n_m != 0.0).then_some(surface_tension_n_m),
+            wall_contact_angles_deg: (!wall_contact_angles.is_empty())
+                .then_some(wall_contact_angles.0),
+            thermal,
+            solid_box_planes: solid_box.map(|solid| {
+                let (lo, hi) = solid.bounds();
+                [lo, hi]
+            }),
+            open_boundaries: (!open_boundaries.is_empty()).then_some(open_boundaries),
+            solid_motion: (solid_motion != SolidMotion::Fixed).then_some(solid_motion),
+            liquid_pair,
+            pressure_backend: (pressure_backend != PressureBackend::Cpu)
+                .then_some(pressure_backend),
+            solid_mask_base64: solid_mask.as_ref().map(encode_solid_mask).transpose()?,
+            cut: cut
+                .as_ref()
+                .map(|c| c.recipe(editor.document().geometry()))
+                .transpose()?,
+            no_slip_walls: (!no_slip_walls.is_empty()).then_some(no_slip_walls),
+            initial_velocity: InitialVelocity::for_physics(open_boundaries, solid_motion),
             initial,
             execution,
         };
         let sha256 = digest(&input)?;
-        let result = Self { input, sha256 };
+        let result = Self { input, cut, sha256 };
         result.validate()?;
         Ok(result)
     }
@@ -412,20 +1125,147 @@ impl FrozenInput {
         if digest(&self.input)? != self.sha256 {
             return Err(RunSetError::Integrity("voxel frozen input digest"));
         }
+        let open = self.open_boundaries();
+        let motion = self.solid_motion();
+        if self.input.no_slip_walls.is_some_and(NoSlipWalls::is_empty) {
+            return Err(RunSetError::Invalid("voxel no-slip wall encoding"));
+        }
+        self.no_slip_walls()
+            .validate(self.periodic_axes(), open)
+            .map_err(|_| RunSetError::Invalid("voxel no-slip wall faces"))?;
+        if self.momentum_transport() == MomentumTransport::Incremental
+            && (!open.is_empty() || motion != SolidMotion::Fixed)
+        {
+            return Err(RunSetError::Invalid(
+                "incremental pressure requires closed or periodic boundaries and fixed solids",
+            ));
+        }
+        if self.input.pressure_backend == Some(PressureBackend::Cpu)
+            || (self.input.method
+                != Method::for_solver(self.momentum_transport(), self.pressure_backend())
+                && self.input.method
+                    != Method::for_capture(
+                        self.momentum_transport(),
+                        self.pressure_backend(),
+                        self.cut.is_some(),
+                    ))
+        {
+            return Err(RunSetError::Invalid("voxel pressure backend encoding"));
+        }
+        if (self.input.open_boundaries.is_some() && open.is_empty())
+            || self.input.solid_motion == Some(SolidMotion::Fixed)
+            || self.input.initial_velocity != InitialVelocity::for_physics(open, motion)
+        {
+            return Err(RunSetError::Invalid("voxel startup mode"));
+        }
+        motion
+            .validate(
+                self.solid_planes().is_some() || self.has_solid_mask(),
+                self.periodic_axes(),
+                !open.is_empty(),
+            )
+            .map_err(|_| RunSetError::Invalid("voxel solid motion"))?;
+        open.validate(self.periodic_axes())
+            .and_then(|()| {
+                open.validate_wall_settings(
+                    self.wall_contact_angles(),
+                    self.thermal().map(ThermalSetup::config),
+                )
+            })
+            .map_err(|_| RunSetError::Invalid("voxel open boundaries"))?;
+        if self.input.walls == Walls::PeriodicPairs([false; 3]) {
+            return Err(RunSetError::Invalid(
+                "voxel periodic pairs require a periodic axis",
+            ));
+        }
+        if self
+            .input
+            .surface_tension_n_m
+            .is_some_and(|sigma| !sigma.is_finite() || sigma <= 0.0)
+        {
+            return Err(RunSetError::Invalid("voxel surface tension"));
+        }
+        if self.input.wall_contact_angles_deg.is_some() && self.wall_contact_angles().is_empty() {
+            return Err(RunSetError::Invalid(
+                "voxel wetting profile requires a contact angle",
+            ));
+        }
+        self.wall_contact_angles()
+            .validate(self.periodic_axes(), self.surface_tension())
+            .map_err(|_| RunSetError::Invalid("voxel wall contact angles"))?;
+        if let Some(thermal) = self.input.thermal {
+            thermal
+                .validate(self.periodic_axes())
+                .map_err(|_| RunSetError::Invalid("voxel thermal input"))?;
+        }
         let document = self.input.initial.restore()?;
         // Occupancy inspection does not allocate a frozen fraction/ID pair or
         // misclassify a resource error as a request to fill a Vacuum hole.
         document.validate().map_err(|_| {
             RunSetError::Unsupported("Vacuum initial cells; fill with Air or Water")
         })?;
-        numerical_geometry(&document)?;
-        self.input.execution.validate(document.geometry())
+        if let Some(setup) = self.input.liquid_pair {
+            setup.validate(self.surface_tension())?;
+        }
+        numerical_geometry(&document, self.materials()?)?;
+        self.solid_box(document.geometry())?;
+        let grid = document.geometry();
+        let mask = self.solid_mask(grid)?;
+        let minimum = if let Some(cut) = self.cut() {
+            if self.has_solid_mask()
+                || self.solid_planes().is_some()
+                || self.input.cut.as_ref() != Some(&cut.recipe(grid)?)
+            {
+                return Err(RunSetError::Invalid("cut mesh constructor identity"));
+            }
+            cut.validate_physics(
+                motion,
+                self.surface_tension(),
+                self.input.thermal.is_some(),
+                self.constituents().miscible_diffusivity().is_some(),
+                self.momentum_transport(),
+            )
+            .map_err(RunSetError::Unsupported)?;
+            cut.numerical_bytes(
+                grid,
+                self.input.thermal.is_some(),
+                self.momentum_transport(),
+                self.pressure_backend(),
+            )?
+        } else {
+            if self.input.cut.is_some() {
+                return Err(RunSetError::Integrity("missing cut mesh geometry"));
+            }
+            numerical_payload(
+                grid,
+                mask.as_ref(),
+                self.surface_tension(),
+                self.input.thermal.is_some(),
+                motion,
+                self.momentum_transport(),
+                self.pressure_backend(),
+            )?
+        };
+        self.input.execution.validate(minimum)
     }
-    /// Owned immutable recipe payload; Arc clones share this allocation.
+    pub fn cut(&self) -> Option<&CutModel> {
+        self.cut.as_ref()
+    }
+    pub fn cut_bytes(&self) -> usize {
+        self.cut().map_or(0, |c| c.geometry().allocated_bytes())
+    }
+
+    /// Owned immutable recipe payload and shared cut geometry.
     pub fn owned_capacity(&self) -> Result<usize, RunSetError> {
         let e = &self.input.execution.executor;
         [
             self.input.initial.cell_ids_base64.capacity(),
+            self.cut_bytes(),
+            self.input.cut.as_ref().map_or(0, CutRecipe::capacity),
+            self.input
+                .solid_mask_base64
+                .as_ref()
+                .map_or(0, String::capacity),
             e.id.capacity(),
             e.source_revision.capacity(),
             e.build_provenance.as_ref().map_or(0, String::capacity),
@@ -442,6 +1282,131 @@ impl FrozenInput {
     pub fn execution(&self) -> &ExecutionPolicy {
         &self.input.execution
     }
+    pub fn periodic_axes(&self) -> [bool; 3] {
+        match self.input.walls {
+            Walls::ClosedFreeSlip => [false; 3],
+            Walls::PeriodicPairs(axes) => axes,
+        }
+    }
+    pub fn surface_tension(&self) -> f64 {
+        self.input.surface_tension_n_m.unwrap_or(0.0)
+    }
+    pub fn wall_contact_angles(&self) -> WallContactAngles {
+        WallContactAngles(self.input.wall_contact_angles_deg.unwrap_or_default())
+    }
+    pub fn no_slip_walls(&self) -> NoSlipWalls {
+        self.input.no_slip_walls.unwrap_or_default()
+    }
+    pub fn momentum_transport(&self) -> MomentumTransport {
+        match self.input.method {
+            Method::MatchedDonorStrainJacobiV1 | Method::MatchedDonorStrainMultigridV1 => {
+                MomentumTransport::DonorCell
+            }
+            Method::LimitedLinearMomentumStrainV1 => MomentumTransport::LimitedLinear,
+            Method::CenteredSsprk3V1 | Method::CudaCenteredSsprk3V1 => MomentumTransport::Centered,
+            Method::IncrementalPressureSsprk3V1 => MomentumTransport::Incremental,
+        }
+    }
+    pub fn thermal(&self) -> Option<ThermalSetup> {
+        self.input.thermal
+    }
+    pub fn solid_planes(&self) -> Option<[[usize; 3]; 2]> {
+        self.input.solid_box_planes
+    }
+    pub fn has_solid_mask(&self) -> bool {
+        self.input.solid_mask_base64.is_some()
+    }
+    pub fn restore_solid_mask(&self) -> Result<Option<SolidMask>, RunSetError> {
+        if !self.has_solid_mask() {
+            return Ok(None);
+        }
+        let initial = &self.input.initial;
+        let grid = GridGeometry::new(initial.counts_xyz, initial.spacing_m, initial.origin_m)
+            .map_err(|_| RunSetError::Invalid("voxel solid mask grid"))?;
+        self.solid_mask(&grid)
+    }
+    fn solid_mask(&self, grid: &GridGeometry) -> Result<Option<SolidMask>, RunSetError> {
+        decode_solid_mask(
+            grid,
+            self.solid_planes(),
+            self.input.solid_mask_base64.as_deref(),
+        )
+    }
+    fn solid_mask_sha256(&self) -> Result<Option<[u8; 32]>, RunSetError> {
+        self.input
+            .solid_mask_base64
+            .as_ref()
+            .map(|encoded| {
+                let bytes = STANDARD
+                    .decode(encoded)
+                    .map_err(|_| RunSetError::Invalid("voxel solid mask encoding"))?;
+                Ok(Sha256::digest(bytes).into())
+            })
+            .transpose()
+    }
+    pub fn open_boundaries(&self) -> OpenBoundaries {
+        self.input.open_boundaries.unwrap_or_default()
+    }
+    pub fn solid_motion(&self) -> SolidMotion {
+        self.input.solid_motion.unwrap_or_default()
+    }
+
+    pub fn cuda_bulk(&self) -> bool {
+        self.input.method == Method::CudaCenteredSsprk3V1
+            || (self.momentum_transport() == MomentumTransport::Incremental
+                && self.cut.is_some()
+                && self.pressure_backend().is_cuda())
+            || self
+                .cut()
+                .is_some_and(|c| c.local_transport && self.pressure_backend().is_cuda())
+    }
+
+    pub fn pressure_backend(&self) -> PressureBackend {
+        self.input.pressure_backend.unwrap_or_default()
+    }
+
+    pub fn with_pressure_backend(
+        &self,
+        backend: PressureBackend,
+        executor: ExecutorDeclaration,
+    ) -> Result<Self, RunSetError> {
+        self.validate()?;
+        let mut result = self.clone();
+        result.input.pressure_backend = (backend != PressureBackend::Cpu).then_some(backend);
+        if self.pressure_backend() != backend {
+            result.input.method =
+                Method::for_capture(self.momentum_transport(), backend, self.cut.is_some());
+        }
+        result.input.execution.executor = executor;
+        result.sha256 = digest(&result.input)?;
+        result.validate()?;
+        Ok(result)
+    }
+
+    pub fn constituents(&self) -> VoxelConstituents {
+        self.input
+            .liquid_pair
+            .map_or(VoxelConstituents::LiquidGas, LiquidPairSetup::constituents)
+    }
+
+    fn materials(&self) -> Result<MaterialPair, RunSetError> {
+        self.input.liquid_pair.map_or_else(
+            || self.input.initial.materials(),
+            LiquidPairSetup::materials,
+        )
+    }
+    pub fn starts_at_rest(&self) -> bool {
+        self.input.initial_velocity == InitialVelocity::Zero
+    }
+
+    fn solid_box(&self, grid: &GridGeometry) -> Result<Option<SolidBox>, RunSetError> {
+        self.solid_planes()
+            .map(|[lo, hi]| {
+                SolidBox::new_with_periodic_axes(grid, lo, hi, self.periodic_axes())
+                    .map_err(|_| RunSetError::Invalid("voxel solid box planes"))
+            })
+            .transpose()
+    }
     pub fn initial_editor(&self) -> Result<ContentsEditor, RunSetError> {
         self.validate()?;
         Ok(ContentsEditor::new(self.input.initial.restore()?))
@@ -452,36 +1417,229 @@ impl FrozenInput {
         let initial = editor
             .freeze()
             .map_err(|_| RunSetError::Invalid("filled initial input"))?;
-        VoxelMaterialSimulation::new(
-            initial.geometry().clone(),
-            initial.materials(),
-            initial.liquid_fraction(),
-            VoxelMaterialConfig {
-                pressure: self.input.execution.pressure.settings(),
-                gravity: self.input.execution.gravity_m_s2,
-                memory_limit: self.input.execution.numerical_memory_limit_bytes,
-            },
-        )
-        .map_err(|_| RunSetError::Invalid("voxel numerical constructor admission"))
+        let mut temperatures = Vec::new();
+        let thermal = if let Some(setup) = self.thermal() {
+            temperatures
+                .try_reserve_exact(initial.geometry().cell_len())
+                .map_err(|_| RunSetError::Invalid("voxel initial temperature capacity"))?;
+            temperatures.extend(
+                initial
+                    .liquid_fraction()
+                    .iter()
+                    .map(|&f| setup.initial_temperature(f == 1.0)),
+            );
+            Some(ThermalInput {
+                config: setup.config(),
+                temperature_kelvin: &temperatures,
+            })
+        } else {
+            None
+        };
+        let grid = initial.geometry().clone();
+        let materials = self.materials()?;
+        let config = VoxelMaterialConfig {
+            pressure: self.input.execution.pressure.settings(),
+            gravity: self.input.execution.gravity_m_s2,
+            memory_limit: self.input.execution.numerical_memory_limit_bytes,
+        };
+        let physics = VoxelMaterialPhysics {
+            periodic_axes: self.periodic_axes(),
+            surface_tension_n_m: self.surface_tension(),
+            constituents: self.constituents(),
+            wall_contact_angles: self.wall_contact_angles(),
+            no_slip_walls: self.no_slip_walls(),
+            momentum_transport: self.momentum_transport(),
+            thermal,
+            solid_box: self.solid_box(initial.geometry())?,
+            open_boundaries: self.open_boundaries(),
+            solid_motion: self.solid_motion(),
+        };
+        let backend = self.pressure_backend();
+        if let Some(cut) = self.cut() {
+            let make = if cut.local_transport {
+                VoxelMaterialSimulation::new_with_subcycled_cut_cells
+            } else {
+                VoxelMaterialSimulation::new_with_cut_cells
+            };
+            let mut simulation = make(
+                grid,
+                materials,
+                initial.liquid_fraction(),
+                config,
+                physics,
+                backend,
+                cut.geometry(),
+            )
+            .map_err(RunSetError::VoxelPressure)?;
+            if self.cuda_bulk() {
+                simulation
+                    .enable_cuda_bulk(cut.device_bytes(backend, true)?)
+                    .map_err(RunSetError::VoxelPressure)?;
+            }
+            return Ok(simulation);
+        }
+        match self.solid_mask(&grid)? {
+            Some(mask) => VoxelMaterialSimulation::new_with_solid_mask(
+                grid,
+                materials,
+                initial.liquid_fraction(),
+                config,
+                physics,
+                backend,
+                &mask,
+            ),
+            None => VoxelMaterialSimulation::new_with_pressure_backend(
+                grid,
+                materials,
+                initial.liquid_fraction(),
+                config,
+                physics,
+                backend,
+            ),
+        }
+        .map_err(|error| match error {
+            VoxelMaterialError::CudaPressureUnavailable(_)
+            | VoxelMaterialError::CudaPressureFailure(_) => RunSetError::VoxelPressure(error),
+            VoxelMaterialError::DisconnectedFluid => {
+                RunSetError::Invalid("the solid mask must leave one connected fluid region")
+            }
+            _ => RunSetError::Invalid("voxel numerical constructor admission"),
+        })
     }
     pub fn publish(&self, path: &Path) -> Result<(), RunSetError> {
         self.validate()?;
-        publish_new(
-            path,
-            &serde_json::to_vec(&InputEnvelope {
-                schema_version: INPUT_VERSION,
-                input: self.input.clone(),
-                sha256: self.sha256,
-            })?,
-            MAX_BYTES,
-        )
+        publish_new(path, &serde_json::to_vec(&self.envelope())?, MAX_BYTES)
     }
     pub fn open(path: &Path) -> Result<Self, RunSetError> {
-        let e: InputEnvelope = read_versioned(path, INPUT_VERSION, MAX_BYTES)?;
+        let e = read_one_of_versions(
+            path,
+            &[
+                INPUT_VERSION,
+                PERIODIC_INPUT_VERSION,
+                CAPILLARY_INPUT_VERSION,
+                WETTING_INPUT_VERSION,
+                THERMAL_INPUT_VERSION,
+                SOLID_INPUT_VERSION,
+                OPEN_INPUT_VERSION,
+                MOVING_INPUT_VERSION,
+                LIQUID_PAIR_INPUT_VERSION,
+                CUDA_PRESSURE_INPUT_VERSION,
+                SOLID_MASK_INPUT_VERSION,
+                NO_SLIP_INPUT_VERSION,
+                LIMITED_MOMENTUM_INPUT_VERSION,
+                SPANNING_BOX_INPUT_VERSION,
+                MULTIGRID_INPUT_VERSION,
+                CUDA_MULTIGRID_INPUT_VERSION,
+                CUT_INPUT_VERSION,
+                CENTERED_INPUT_VERSION,
+                INCREMENTAL_INPUT_VERSION,
+                CUDA_CENTERED_INPUT_VERSION,
+                INCREMENTAL_CUT_INPUT_VERSION,
+            ],
+            MAX_BYTES,
+        )?;
+        Self::from_envelope(e)
+    }
+    fn version(&self) -> u32 {
+        if self.input.method == Method::CudaCenteredSsprk3V1 {
+            return CUDA_CENTERED_INPUT_VERSION;
+        }
+        if self.momentum_transport() == MomentumTransport::Incremental {
+            return if self.input.cut.is_some() {
+                INCREMENTAL_CUT_INPUT_VERSION
+            } else {
+                INCREMENTAL_INPUT_VERSION
+            };
+        }
+        if self.momentum_transport() == MomentumTransport::Centered {
+            return CENTERED_INPUT_VERSION;
+        }
+        if self.input.cut.is_some() {
+            return CUT_INPUT_VERSION;
+        }
+        match self.pressure_backend() {
+            PressureBackend::CudaMultigrid => return CUDA_MULTIGRID_INPUT_VERSION,
+            PressureBackend::Multigrid => return MULTIGRID_INPUT_VERSION,
+            PressureBackend::Cpu | PressureBackend::Cuda => {}
+        }
+        if self
+            .input
+            .solid_box_planes
+            .is_some_and(|[lo, _]| lo.contains(&0))
+        {
+            return SPANNING_BOX_INPUT_VERSION;
+        }
+        if self.momentum_transport() == MomentumTransport::LimitedLinear {
+            return LIMITED_MOMENTUM_INPUT_VERSION;
+        }
+        if self.input.no_slip_walls.is_some() {
+            return NO_SLIP_INPUT_VERSION;
+        }
+        if self.has_solid_mask() {
+            return SOLID_MASK_INPUT_VERSION;
+        }
+        if self.input.pressure_backend.is_some() {
+            return CUDA_PRESSURE_INPUT_VERSION;
+        }
+        if self.input.liquid_pair.is_some() {
+            return LIQUID_PAIR_INPUT_VERSION;
+        }
+        if self.input.solid_motion.is_some() {
+            return MOVING_INPUT_VERSION;
+        }
+        if self.input.open_boundaries.is_some() {
+            return OPEN_INPUT_VERSION;
+        }
+        if self.input.solid_box_planes.is_some() {
+            return SOLID_INPUT_VERSION;
+        }
+        if self.input.thermal.is_some() {
+            return THERMAL_INPUT_VERSION;
+        }
+        if self.input.wall_contact_angles_deg.is_some() {
+            return WETTING_INPUT_VERSION;
+        }
+        if self.input.surface_tension_n_m.is_some() {
+            return CAPILLARY_INPUT_VERSION;
+        }
+        match self.input.walls {
+            Walls::ClosedFreeSlip => INPUT_VERSION,
+            Walls::PeriodicPairs(_) => PERIODIC_INPUT_VERSION,
+        }
+    }
+    fn envelope(&self) -> InputEnvelope {
+        InputEnvelope {
+            schema_version: self.version(),
+            input: self.input.clone(),
+            sha256: self.sha256,
+        }
+    }
+    fn from_envelope(e: InputEnvelope) -> Result<Self, RunSetError> {
+        if e.schema_version != CENTERED_INPUT_VERSION
+            && matches!(
+                e.schema_version,
+                CUT_INPUT_VERSION | CUDA_CENTERED_INPUT_VERSION | INCREMENTAL_CUT_INPUT_VERSION
+            ) != e.input.cut.is_some()
+        {
+            return Err(RunSetError::Unsupported("voxel input version and physics"));
+        }
+        if digest(&e.input)? != e.sha256 {
+            return Err(RunSetError::Integrity("voxel frozen input digest"));
+        }
+        let cut = e
+            .input
+            .cut
+            .as_ref()
+            .map(|c| c.restore(&e.input.initial.grid()?))
+            .transpose()?;
         let result = Self {
+            cut,
             input: e.input,
             sha256: e.sha256,
         };
+        if e.schema_version != result.version() {
+            return Err(RunSetError::Unsupported("voxel input version and physics"));
+        }
         result.validate()?;
         Ok(result)
     }

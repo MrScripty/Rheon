@@ -4,9 +4,10 @@ use super::super::{
     FinalizedArchive, MemberState, RunAttempt, RunSetError, TerminalOutcome, archive_path,
     configured::ExecutorDeclaration, digest, file_digest, publish_new, read_versioned, text,
 };
-use super::{FrozenInput, INPUT_VERSION, InputEnvelope};
+use super::{FrozenInput, InputEnvelope, MAX_BYTES};
 use rheon::{
     SessionIdentity, SnapshotStage,
+    initial_contents::InitialContents,
     recording::{
         RecordedVoxelMaterial, RecordingReader, RecordingRun, voxel_material_metadata,
         voxel_material_run,
@@ -16,7 +17,6 @@ use rheon::{
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 const VERSION: u32 = 3;
-const MAX_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoxelSetKind {
@@ -33,24 +33,11 @@ pub struct VoxelRunSetMember {
 mod recipe {
     use super::*;
     pub fn serialize<S: serde::Serializer>(value: &FrozenInput, s: S) -> Result<S::Ok, S::Error> {
-        InputEnvelope {
-            schema_version: INPUT_VERSION,
-            input: value.input.clone(),
-            sha256: value.sha256,
-        }
-        .serialize(s)
+        value.envelope().serialize(s)
     }
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<FrozenInput, D::Error> {
         let value = InputEnvelope::deserialize(d)?;
-        if value.schema_version != INPUT_VERSION {
-            return Err(serde::de::Error::custom("unsupported voxel input version"));
-        }
-        let frozen = FrozenInput {
-            input: value.input,
-            sha256: value.sha256,
-        };
-        frozen.validate().map_err(serde::de::Error::custom)?;
-        Ok(frozen)
+        FrozenInput::from_envelope(value).map_err(serde::de::Error::custom)
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,6 +48,7 @@ pub struct VoxelRunSetRevision {
     pub set_id: String,
     pub parent_sha256: Option<[u8; 32]>,
     pub baseline_member: String,
+    #[serde(deserialize_with = "read_single_member")]
     pub members: Vec<VoxelRunSetMember>,
 }
 #[derive(Serialize, Deserialize)]
@@ -69,6 +57,13 @@ struct Envelope {
     schema_version: u32,
     revision: VoxelRunSetRevision,
     sha256: [u8; 32],
+}
+// Each decoded recipe may now own a rebuilt geometry. Enforce the
+// one-member manifest contract during decoding, before a second allocation.
+fn read_single_member<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<VoxelRunSetMember>, D::Error> {
+    Ok(Vec::from(<[VoxelRunSetMember; 1]>::deserialize(d)?))
 }
 impl VoxelRunSetRevision {
     pub fn validate(&self) -> Result<(), RunSetError> {
@@ -179,20 +174,23 @@ pub fn bound_run(
     if state.generation() != 0
         || state.time() != 0.0
         || state.geometry() != doc.geometry()
-        || [rheon::Axis::X, rheon::Axis::Y, rheon::Axis::Z]
-            .iter()
-            .any(|&a| state.velocity(a).iter().any(|&v| v.to_bits() != 0))
-        || state
-            .liquid_fraction()
-            .iter()
-            .zip(doc.cells())
-            .any(|(&f, &id)| f.to_bits() != if id == 1 { 1.0_f64.to_bits() } else { 0 })
+        || (spec.starts_at_rest()
+            && [rheon::Axis::X, rheon::Axis::Y, rheon::Axis::Z]
+                .iter()
+                .any(|&a| state.velocity(a).iter().any(|&v| v.to_bits() != 0)))
         || identity.source_revision != spec.execution().executor.source_revision
     {
         return Err(RunSetError::Integrity(
             "voxel constructor differs from input",
         ));
     }
+    require_constructor_materials(
+        spec,
+        &doc,
+        state.liquid_fraction(),
+        sim.temperature_kelvin(),
+    )
+    .map_err(|_| RunSetError::Integrity("voxel constructor differs from input"))?;
     let run = voxel_material_run(
         identity,
         sim,
@@ -202,10 +200,67 @@ pub fn bound_run(
     require_metadata(&run, spec)?;
     Ok(run)
 }
+
+fn require_constructor_materials(
+    spec: &FrozenInput,
+    doc: &InitialContents,
+    fraction: &[f64],
+    temperature: Option<&[f64]>,
+) -> Result<(), RunSetError> {
+    let solid = spec.solid_box(doc.geometry())?;
+    let mask = spec.solid_mask(doc.geometry())?;
+    let [nx, ny, _] = doc.geometry().counts();
+    let inside = |cell: usize| {
+        let p = [cell % nx, cell / nx % ny, cell / (nx * ny)];
+        solid.is_some_and(|s| s.contains_cell(p))
+            || mask.as_ref().is_some_and(|s| s.contains_cell(p))
+            || spec
+                .cut()
+                .is_some_and(|c| c.geometry().fluid_volumes()[cell] == 0.)
+    };
+    if fraction.len() != doc.cells().len()
+        || fraction
+            .iter()
+            .zip(doc.cells())
+            .enumerate()
+            .any(|(cell, (&f, &id))| {
+                f.to_bits()
+                    != if id == 1 && !inside(cell) {
+                        1.0_f64.to_bits()
+                    } else {
+                        0
+                    }
+            })
+    {
+        return Err(RunSetError::Integrity("voxel original constructor fields"));
+    }
+    match (spec.thermal(), temperature) {
+        (None, None) => Ok(()),
+        (Some(thermal), Some(t))
+            if t.len() == doc.cells().len()
+                && t.iter()
+                    .zip(doc.cells())
+                    .enumerate()
+                    .all(|(cell, (&t, &id))| {
+                        t.to_bits()
+                            == if inside(cell) {
+                                0
+                            } else {
+                                thermal.initial_temperature(id == 1).to_bits()
+                            }
+                    }) =>
+        {
+            Ok(())
+        }
+        _ => Err(RunSetError::Integrity(
+            "voxel original constructor temperature",
+        )),
+    }
+}
 fn require_metadata(run: &RecordingRun, spec: &FrozenInput) -> Result<(), RunSetError> {
     let metadata = voxel_material_metadata(run)?;
     let initial = &spec.input.initial;
-    let pair = initial.materials()?;
+    let pair = spec.materials()?;
     let p = spec.execution();
     let c = metadata.config;
     let actual = metadata.materials;
@@ -222,6 +277,29 @@ fn require_metadata(run: &RecordingRun, spec: &FrozenInput) -> Result<(), RunSet
         || run.spacing.map(f64::to_bits) != initial.spacing_m.map(f64::to_bits)
         || run.origin.map(f64::to_bits) != initial.origin_m.map(f64::to_bits)
         || metadata.initial_input_sha256 != spec.digest()
+        || metadata.periodic_axes != spec.periodic_axes()
+        || metadata.surface_tension_n_m.to_bits() != spec.surface_tension().to_bits()
+        || metadata.wall_contact_angles != spec.wall_contact_angles()
+        || metadata.no_slip_walls != spec.no_slip_walls()
+        || metadata.momentum_transport != spec.momentum_transport()
+        || metadata.thermal.map(thermal_bits)
+            != spec.thermal().map(|setup| thermal_bits(setup.config()))
+        || metadata.solid_box.map(|solid| {
+            let (lo, hi) = solid.bounds();
+            [lo, hi]
+        }) != spec.solid_planes()
+        || metadata.solid_mask_sha256 != spec.solid_mask_sha256()?
+        || metadata.cut_mesh_sha256
+            != spec
+                .cut()
+                .map(|c| rheon::recording::voxel_cut_mesh_sha256(c.geometry().source_mesh()))
+        || metadata.local_transport != spec.cut().is_some_and(|c| c.local_transport)
+        || metadata.cuda_viscosity != spec.cuda_bulk()
+        || metadata.cuda_momentum != metadata.cuda_viscosity
+        || open_bits(metadata.open_boundaries) != open_bits(spec.open_boundaries())
+        || metadata.solid_motion != spec.solid_motion()
+        || metadata.constituents != spec.constituents()
+        || metadata.pressure_backend != spec.pressure_backend()
         || material_bits(actual) != material_bits(pair)
         || c.gravity.map(f64::to_bits) != p.gravity_m_s2.map(f64::to_bits)
         || [
@@ -248,6 +326,39 @@ fn require_metadata(run: &RecordingRun, spec: &FrozenInput) -> Result<(), RunSet
         return Err(RunSetError::Integrity("voxel archive intent declaration"));
     }
     Ok(())
+}
+
+fn open_bits(open: rheon::voxel_material::OpenBoundaries) -> [[Option<[u64; 4]>; 2]; 3] {
+    use rheon::voxel_material::OpenFace;
+    open.0.map(|pair| {
+        pair.map(|face| {
+            face.map(|face| {
+                let inflow = face.inflow();
+                let (kind, parameter) = match face {
+                    OpenFace::VelocityInlet { speed_m_s, .. } => (1, speed_m_s),
+                    OpenFace::Pressure { pressure_pa, .. } => (2, pressure_pa),
+                };
+                [
+                    kind,
+                    parameter.to_bits(),
+                    inflow.liquid_fraction.to_bits(),
+                    inflow.temperature_kelvin.to_bits(),
+                ]
+            })
+        })
+    })
+}
+
+fn thermal_bits(
+    config: rheon::voxel_material::ThermalConfig,
+) -> ([u64; 2], [u64; 2], [[Option<u64>; 2]; 3]) {
+    (
+        config.specific_heat_j_kg_k.map(f64::to_bits),
+        config.conductivity_w_m_k.map(f64::to_bits),
+        config
+            .wall_temperature_kelvin
+            .map(|pair| pair.map(|value| value.map(f64::to_bits))),
+    )
 }
 fn validate_attempt(a: &RunAttempt, spec: &FrozenInput) -> Result<(), RunSetError> {
     spec.validate()?;
@@ -289,24 +400,25 @@ fn publications(
             return Err(RunSetError::Integrity("voxel publication generation"));
         }
         if ordinal == 0 {
-            if decoded
-                .velocity
-                .iter()
-                .any(|v| v.iter().any(|x| x.to_bits() != 0))
+            if spec.starts_at_rest()
+                && decoded
+                    .velocity
+                    .iter()
+                    .any(|v| v.iter().any(|x| x.to_bits() != 0))
             {
                 return Err(RunSetError::Integrity(
                     "voxel original constructor velocity",
                 ));
             }
-            if step.stage != SnapshotStage::Constructor
-                || decoded
-                    .liquid_fraction
-                    .iter()
-                    .zip(initial.cells())
-                    .any(|(&f, &id)| f.to_bits() != if id == 1 { 1.0_f64.to_bits() } else { 0 })
-            {
+            if step.stage != SnapshotStage::Constructor {
                 return Err(RunSetError::Integrity("voxel original constructor fields"));
             }
+            require_constructor_materials(
+                spec,
+                &initial,
+                &decoded.liquid_fraction,
+                decoded.temperature_kelvin.as_deref(),
+            )?;
         } else {
             if step.stage != SnapshotStage::Accepted {
                 return Err(RunSetError::Integrity("voxel accepted stage"));

@@ -89,7 +89,7 @@ fn panel(ctx: &egui::Context, inspector: &Inspector, events: Vec<egui::Event>) -
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(500.0, 1400.0),
+                egui::vec2(280.0, 1400.0),
             )),
             events,
             ..Default::default()
@@ -113,14 +113,14 @@ fn named(output: &egui::FullOutput, label: &str) -> egui::accesskit::NodeId {
     let label = tree
         .nodes
         .iter()
-        .find(|(_, n)| n.value() == Some(label))
+        .find(|(_, n)| n.role() == egui::accesskit::Role::Label && n.value() == Some(label))
         .unwrap()
         .0;
     let (id, node) = tree
         .nodes
         .iter()
         .find(|(_, n)| n.labelled_by().contains(&label))
-        .unwrap();
+        .expect("named probe has a labelled control");
     assert!(matches!(
         node.role(),
         egui::accesskit::Role::SpinButton | egui::accesskit::Role::TextInput
@@ -263,10 +263,15 @@ fn actual_named_keyboard_probe_and_rendered_mixed_phase_totals_use_captured_fiel
         text.contains("Cell [0, 1, 1] · center [0.125, 0.375, 0.375] m"),
         "{text}"
     );
-    assert!(
-        text.contains("Liquid F=5.00000000000000000e-1 · Occupied gas F=5.00000000000000000e-1"),
-        "{text}"
-    );
+    for line in [
+        "Slice field",
+        "Liquid F=5.00000000000000000e-1",
+        "Occupied gas F=5.00000000000000000e-1",
+        "Cell velocity (m/s)",
+        "Cell vorticity (1/s)",
+    ] {
+        assert!(text.contains(line), "missing {line:?}\n{text}");
+    }
     assert!(!text.contains("Water") && !text.contains("Air"));
     let s = inspector.0.lock().unwrap();
     assert_eq!(s.field_name, "liquid_fraction");

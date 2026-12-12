@@ -75,6 +75,7 @@ pub enum RunSetError {
     Unsupported(&'static str),
     Integrity(&'static str),
     Recording(RecordingError),
+    VoxelPressure(rheon::voxel_material::VoxelMaterialError),
     /// Publication may already be visible. Preserve it; reopen to reconcile.
     PublicationUncertain(std::io::Error),
 }
@@ -87,6 +88,7 @@ impl fmt::Display for RunSetError {
             Self::Unsupported(reason) => write!(f, "unsupported saved run set: {reason}"),
             Self::Integrity(reason) => write!(f, "saved run set integrity: {reason}"),
             Self::Recording(error) => write!(f, "saved run set archive: {error}"),
+            Self::VoxelPressure(error) => write!(f, "{error}"),
             Self::PublicationUncertain(error) => {
                 write!(f, "saved run set publication uncertain: {error}")
             }
@@ -99,6 +101,7 @@ impl std::error::Error for RunSetError {
             Self::Io(error) | Self::PublicationUncertain(error) => Some(error),
             Self::Codec(error) => Some(error),
             Self::Recording(error) => Some(error),
+            Self::VoxelPressure(error) => Some(error),
             _ => None,
         }
     }
@@ -930,18 +933,52 @@ pub(crate) fn read_versioned<T: DeserializeOwned>(
     expected_version: u32,
     max_bytes: u64,
 ) -> Result<T, RunSetError> {
-    let bytes = read_document(path, max_bytes)?;
+    read_one_of_versions(path, &[expected_version], max_bytes)
+}
+
+#[cfg(test)]
+pub(super) fn voxel_fixture_directory(group: impl AsRef<Path>) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let parent = Path::new(".generated/voxel-material").join(group);
+    fs::create_dir_all(&parent).unwrap();
+    loop {
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("{}-{sequence}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return path,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create fixture directory {}: {error}", path.display()),
+        }
+    }
+}
+
+fn read_one_of_versions<T: DeserializeOwned>(
+    path: &Path,
+    versions: &[u32],
+    max_bytes: u64,
+) -> Result<T, RunSetError> {
+    decode_one_of_versions(&read_document(path, max_bytes)?, versions)
+}
+
+fn decode_one_of_versions<T: DeserializeOwned>(
+    bytes: &[u8],
+    versions: &[u32],
+) -> Result<T, RunSetError> {
     #[derive(Deserialize)]
     struct Header {
         schema_version: u64,
     }
-    let header: Header = serde_json::from_slice(&bytes)?;
-    if header.schema_version != u64::from(expected_version) {
+    let header: Header = serde_json::from_slice(bytes)?;
+    if !versions
+        .iter()
+        .any(|&version| header.schema_version == u64::from(version))
+    {
         return Err(RunSetError::Unsupported("manifest version"));
     }
     // Decode the original bytes so duplicate required keys are not erased by a
     // generic JSON object representation before strict typed validation.
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(serde_json::from_slice(bytes)?)
 }
 fn read_document(path: &Path, max_bytes: u64) -> Result<Vec<u8>, RunSetError> {
     if max_bytes == 0 || max_bytes == u64::MAX {
