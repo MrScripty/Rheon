@@ -3,8 +3,12 @@
 use crate::{GridGeometry, SceneObjectId, voxel_material::MaterialPair};
 use std::{collections::VecDeque, fmt, mem::size_of};
 
+/// Maximum count on each axis of a binary authoring document.
+pub const MAX_CONTENTS_EDGE: usize = 128;
 pub const HISTORY_LIMIT: usize = 32 * 1024 * 1024;
-pub const CANDIDATE_LIMIT: usize = 8 * 1024 * 1024;
+/// A dense stroke at 128³ holds 12 MiB of candidate and before/after IDs
+/// plus temporary command metadata.
+pub const CANDIDATE_LIMIT: usize = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
 pub enum ContentsMaterial {
@@ -105,7 +109,11 @@ impl InitialContents {
         if id.0 == 0 {
             return Err(ContentsError::InvalidIdentity);
         }
-        if grid.counts().iter().any(|n| !(4..=64).contains(n)) {
+        if grid
+            .counts()
+            .iter()
+            .any(|n| !(4..=MAX_CONTENTS_EDGE).contains(n))
+        {
             return Err(ContentsError::UnsupportedGeometry);
         }
         let mut cells = reserve(grid.cell_len())?;
@@ -125,7 +133,11 @@ impl InitialContents {
         if id.0 == 0 {
             return Err(ContentsError::InvalidIdentity);
         }
-        if grid.counts().iter().any(|n| !(4..=64).contains(n)) {
+        if grid
+            .counts()
+            .iter()
+            .any(|n| !(4..=MAX_CONTENTS_EDGE).contains(n))
+        {
             return Err(ContentsError::UnsupportedGeometry);
         }
         if cells.len() != grid.cell_len() {
@@ -154,7 +166,7 @@ impl InitialContents {
             ContentsMaterial::from_id(id)?;
         }
         let cells = copied(cells)?;
-        limit(bytes(&cells), 2 * 64usize.pow(3))?;
+        limit(bytes(&cells), size_of::<u16>() * MAX_CONTENTS_EDGE.pow(3))?;
         Ok(Self {
             id,
             revision,
