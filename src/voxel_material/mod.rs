@@ -31,6 +31,9 @@ pub use step::{
     WallBlock,
 };
 pub use thermal::{OpenHeat, ThermalConfig, ThermalInput, ThermalReport};
+pub(crate) use transport::BinaryDiffusion;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use transport::cut_phase_volumes;
 pub use transport::{MomentumTransport, OpenExchange, TransportReport};
 pub use viscosity::{
     CubicWallShear, CutWallCubicEstimate, CutWallEstimate, CutWallShear, CutWallYPlus,

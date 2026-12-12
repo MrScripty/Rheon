@@ -13,8 +13,22 @@ mod material;
 pub mod projection;
 mod voxel_material;
 pub use voxel_material::{
-    RecordedVoxelMaterial, VOXEL_MATERIAL_SOLVER, VoxelMaterialMetadata, voxel_material_metadata,
-    voxel_material_publication, voxel_material_publication_bytes, voxel_material_run,
+    RecordedOpenTransport, RecordedVoxelMaterial, VOXEL_MATERIAL_CAPILLARY_SOLVER,
+    VOXEL_MATERIAL_CENTERED_CUT_SOLVER, VOXEL_MATERIAL_CENTERED_SOLVER,
+    VOXEL_MATERIAL_CUDA_MULTIGRID_SOLVER, VOXEL_MATERIAL_CUDA_PRESSURE_SOLVER,
+    VOXEL_MATERIAL_CUT_CELL_SOLVER, VOXEL_MATERIAL_INCREMENTAL_CUT_SOLVER,
+    VOXEL_MATERIAL_INCREMENTAL_SOLVER, VOXEL_MATERIAL_LIMITED_MOMENTUM_SOLVER,
+    VOXEL_MATERIAL_MOVING_SOLVER, VOXEL_MATERIAL_MULTIGRID_SOLVER, VOXEL_MATERIAL_NO_SLIP_SOLVER,
+    VOXEL_MATERIAL_OPEN_SOLVER, VOXEL_MATERIAL_PERIODIC_SOLVER, VOXEL_MATERIAL_SOLID_MASK_SOLVER,
+    VOXEL_MATERIAL_SOLID_SOLVER, VOXEL_MATERIAL_SOLVER, VOXEL_MATERIAL_SPANNING_BOX_SOLVER,
+    VOXEL_MATERIAL_THERMAL_SOLVER, VOXEL_MATERIAL_TWO_LIQUID_SOLVER, VOXEL_MATERIAL_WETTING_SOLVER,
+    VoxelMaterialMetadata, decode_voxel_cut_mesh, is_voxel_material_solver, voxel_cut_mesh_bytes,
+    voxel_cut_mesh_len, voxel_cut_mesh_sha256, voxel_material_metadata, voxel_material_publication,
+    voxel_material_publication_bytes, voxel_material_publication_bytes_for,
+    voxel_material_publication_bytes_with_boundaries,
+    voxel_material_publication_bytes_with_cut_cells, voxel_material_publication_bytes_with_mask,
+    voxel_material_publication_bytes_with_motion, voxel_material_publication_bytes_with_thermal,
+    voxel_material_run,
 };
 pub mod provider;
 pub mod workflow;
@@ -76,12 +90,16 @@ impl Default for RecordingLimits {
     }
 }
 impl RecordingLimits {
+    /// Hard per-publication ceiling. A 128³ thermal voxel step requires
+    /// a little over 96 MiB for its full-precision fields.
+    pub const MAX_RECORD_BYTES: usize = 128 * 1024 * 1024;
+
     /// Validate supported native archive limits before admitting resource use.
     pub fn validate(self) -> Result<(), RecordingError> {
         if self.max_database_bytes < 16 * PAGE_BYTES
             || self.max_database_bytes > i64::MAX as u64
             || self.max_record_bytes == 0
-            || self.max_record_bytes > 64 * 1024 * 1024
+            || self.max_record_bytes > Self::MAX_RECORD_BYTES
             || self.max_records == 0
             || i64::try_from(self.max_records).is_err()
         {
@@ -468,6 +486,7 @@ impl StepRecorder {
         }
         let bytes = step.payload_bytes()?;
         validate_run_force_fields(&self.run, step)?;
+        voxel_material::cut::validate_binding(&self.run, step)?;
         if bytes > self.limits.max_record_bytes {
             return Err(RecordingError::Limit("record payload"));
         }
@@ -804,6 +823,7 @@ impl RecordingReader {
             return Err(RecordingError::Integrity("publication digest"));
         }
         validate_run_force_fields(&self.run, &step)?;
+        voxel_material::cut::validate_binding(&self.run, &step)?;
         Ok(step)
     }
     /// Structural integrity plus every publication hash and adjacent generation.
