@@ -99,6 +99,8 @@ name = "accepted_pressure_lab"
 required-features = ["accepted-pressure-warm-start"]
 
 [dev-dependencies]
+# The live voxel example emits one JSON record per accepted frame.
+serde_json = "=1.0.154"
 # Private Q2 reference: exact represented-source predicates/constructions only.
 num-rational = "=0.4.2"
 num-traits = "=0.2.19"
