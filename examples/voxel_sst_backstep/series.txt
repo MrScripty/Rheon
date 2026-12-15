@@ -1,0 +1,22 @@
+base2 2 2 0.1 14 .125 30 limited
+base4 4 4 0.1 14 .0625 30 limited
+base6 6 6 0.1 14 .04 30 limited
+base8 8 8 0.1 14 .03125 30 limited
+center4 4 4 0.1 14 .0625 30 centered
+donor4 4 4 0.1 14 .0625 30 donor
+fine2 2 2 0.1 14 .0625 30 limited
+fine4 4 4 0.1 14 .03125 30 limited
+gpu2 2 2 0.1 14 .125 30 limited cuda
+large4 4 4 0.2 14 .0625 30 limited
+later2 2 2 0.1 14 .125 80 limited
+later4 4 4 0.1 14 .0625 80 limited
+long2 2 2 0.1 40 .125 30 limited
+long4 4 4 0.1 40 .0625 30 limited
+short4 4 4 0.05 14 .0625 30 limited
+tall8 4 8 0.1 14 .03125 30 limited
+time2 2 2 0.1 14 .02 30 limited
+time4 4 4 0.1 14 .02 30 limited
+time6 6 6 0.1 14 .02 30 limited
+time8 4 8 0.1 14 .02 30 limited
+wall12 4 12 0.1 14 .02 30 limited
+wide8 8 4 0.1 14 .03125 30 limited
