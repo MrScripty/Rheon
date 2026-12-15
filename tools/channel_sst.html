@@ -1,0 +1,568 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>SST channel resolution · Rheon</title>
+<style>
+:root {
+  --ink:#132a3d; --sub:#4c6474; --hair:#d7e1e7; --cloud:#f1f5f7;
+  --a:#006d76; --b:#af490e; --ref:#af3560; --alt:#6356a1;
+  color:var(--ink); background:var(--cloud);
+  font:15px/1.5 system-ui,-apple-system,sans-serif;
+  font-variant-numeric:tabular-nums;
+}
+* {box-sizing:border-box}
+body, p, h1, h2, h3, dl, dd {margin:0}
+main, nav {max-width:1190px; margin:auto; padding:0 28px}
+header {background:#112b40; color:white}
+nav, .links, .brand, .heading, .legend, .presets, .readout {display:flex; align-items:center; flex-wrap:wrap; gap:8px 16px}
+nav {min-height:60px; justify-content:space-between; padding-block:12px}
+.brand {font-size:18px; font-weight:750; gap:10px}
+.brand span {font-size:12px; font-weight:550; letter-spacing:.09em; text-transform:uppercase; color:#b7d3e2; border-left:1px solid #587184; padding-left:12px}
+a {font-size:14px; color:#ebf7fe; text-underline-offset:4px; text-decoration-color:#8ba8b9}
+a:hover {text-decoration-color:currentColor}
+.intro {padding:28px 0 18px}
+h1 {font-size:clamp(25px,3vw,34px); letter-spacing:-.035em; line-height:1.18}
+h2 {font-size:19px; letter-spacing:-.02em; line-height:1.3}
+h3 {font-size:16px; margin-bottom:2px}
+.heading {justify-content:space-between}
+.heading label {display:flex; align-items:center; gap:9px; min-width:0; font-size:14px; font-weight:600}
+.tag {color:#305566; font-size:14px; font-weight:640; background:#dfeaf0; border-radius:6px; padding:5px 10px}
+p, dt, footer {color:var(--sub)}
+.intro p {margin-top:9px; max-width:98ch}
+.controls {margin-bottom:14px}
+.presets {gap:8px; font-size:14px}
+.presets:empty {display:none}
+button {font:inherit; color:var(--ink); background:white; border:1px solid #b6c8d2; border-radius:6px; padding:7px 10px; cursor:pointer}
+button:hover,button[aria-pressed="true"] {background:#12354d; border-color:#12354d; color:white}
+select {min-width:0; font:500 14px/1.4 system-ui,sans-serif; padding:8px 9px; border:1px solid #b9ccd5; border-radius:7px; color:var(--ink); background:#fafcfd; cursor:pointer}
+select:hover {border-color:#67808d}
+select:disabled {cursor:default}
+:is(a,select,button,.plot):focus-visible {outline:3px solid #448cdb; outline-offset:3px}
+.pair, .native, .explain {display:grid; gap:16px; grid-template-columns:repeat(2,minmax(0,1fr))}
+.pair, .native {margin-bottom:16px}
+.native {grid-template-columns:minmax(0,1.7fr) minmax(355px,1fr)}
+.card {border-radius:13px; border:1px solid var(--hair); background:white; padding:18px; min-width:0}
+.a {--series:var(--a)}
+.b {--series:var(--b)}
+.pair article {border-top:3px solid var(--series)}
+.pair label {display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:14px; color:var(--series); font-weight:700}
+.subtitle {font-size:14px; margin-top:7px}
+.metrics {display:grid; margin-top:12px; grid-template-columns:repeat(4,minmax(0,1fr)); border-top:1px solid var(--hair); padding-top:12px; text-align:center}
+.metrics > div+div {border-left:1px solid var(--hair)}
+dt, .small, footer {font-size:13px; line-height:1.55}
+dd {font-size:clamp(16px,1.85vw,21px); font-weight:670; letter-spacing:-.025em; overflow-wrap:anywhere}
+.legend {gap:6px 14px; font-size:13px; font-weight:650; margin:10px 0 4px}
+.legend span, .readout b, th.a, th.b, .bar b {color:var(--series)}
+.legend .ref {--series:var(--ref)}
+.legend .alt {--series:var(--alt)}
+.legend :is(.ref,.alt)::before {content:""; display:inline-block; width:23px; margin-right:5px; vertical-align:middle; border-top:3px dashed currentColor}
+.legend .alt::before {border-top-style:dotted}
+.plot {position:relative; cursor:crosshair; width:100%; border-radius:4px; touch-action:pan-y}
+.plot svg {display:block; width:100%; overflow:visible}
+.plot text {font:12px system-ui,sans-serif; fill:var(--sub)}
+.readout {margin-top:6px; padding:7px 10px; border-radius:7px; background:var(--cloud); font-size:13px; gap:4px 14px}
+.readout span {color:var(--sub)}
+.tip {margin-top:10px}
+table {width:100%; border-collapse:collapse; font-size:14px; line-height:1.4}
+td, th {padding:7px 4px; text-align:right; border-bottom:1px solid #e3eaee; overflow-wrap:anywhere}
+thead th {font-size:13px; font-weight:650; color:var(--sub)}
+th:first-child {text-align:left}
+tbody th {font-weight:500}
+tbody tr:last-child > * {border:0}
+.samples {margin-top:8px}
+.samples th:first-child {font-weight:690}
+#near h3 {font-size:14px; margin:15px 0 6px}
+.bar {display:grid; grid-template-columns:15px 1fr 58px; align-items:center; text-align:right; gap:10px; margin:4px 0; font-size:14px}
+.bar i {background:#eaf0f3; height:10px; border-radius:2px; overflow:hidden}
+.bar i::before {content:""; display:block; background:var(--series); height:100%; width:var(--amount)}
+#settings {margin-top:16px; font-size:13px}
+#settings td {width:30%}
+.explain {font-size:13px; margin-top:12px; padding-top:12px; border-top:1px solid var(--hair)}
+footer {margin:20px auto 35px; max-width:100ch; text-align:center}
+[hidden] {display:none}
+@media(max-width:960px) {
+  .native {grid-template-columns:minmax(0,1fr)}
+  .card {padding:14px}
+  .metrics dt {font-size:12px}
+}
+@media(max-width:780px) {
+  .pair, .explain {grid-template-columns:minmax(0,1fr)}
+  main, nav {padding-inline:12px}
+  .brand span {font-size:11px}
+  .intro {padding:20px 2px 16px}
+  .pair label {gap:9px}
+  th, td {font-size:13px; padding:7px 3px}
+}
+@media(max-width:440px) {
+  .card {padding:11px}
+  th, td, thead th, #settings, select {font-size:12px}
+  .metrics dt {font-size:11px}
+  .metrics dd {font-size:15px}
+  .presets button {font-size:13px}
+  .samples {table-layout:fixed}
+  .samples th:first-child {width:13%}
+  .samples :is(td,th) {padding:6px 1px}
+  .samples td {font-size:11px}
+  .links {gap:12px}
+  .links a {font-size:13px}
+}
+@media(max-width:365px) {
+  .metrics {grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px 0}
+  .metrics > div:nth-child(3) {border:0}
+  .metrics dt {font-size:12px}
+  .metrics dd {font-size:16px}
+}
+@media print {
+  body {background:white}
+  nav, main {padding:0}
+  .card {break-inside:avoid}
+  .links, .presets {display:none}
+}
+
+#outlier {border-left:3px solid #dc982d; background:#fff6e6; color:#6a4110; padding:9px 13px; margin:0 0 16px; border-radius:4px; font-size:14px}
+#zoom {font-size:13px}
+#tip {margin:12px 0 0}
+#sweepWrap {overflow-x:auto; margin-top:14px}
+#sweep {white-space:nowrap; min-width:775px}
+#sweep td, #sweep th {padding:5px 8px}
+#sweep th:last-child, #sweep td:last-child {text-align:center}
+#sweep tr {background:white}
+#sweep th:first-child {position:sticky; left:0; z-index:1; background:inherit; border-right:1px solid var(--hair)}
+#scrollHint {display:none}
+#sweep tbody tr:hover {background:#f7fafb}
+#sweep tr.selected {background:#eef6f6}
+#sweep tr.outlier {background:#fff6e6}
+#sweep button {padding:2px 10px; font-size:13px; font-weight:700; color:var(--series)}
+#sweep button+button {margin-left:4px}
+#sweep button:hover,#sweep button[aria-pressed="true"] {background:var(--series);border-color:var(--series);color:white}
+.delta {position:relative; width:20%; padding-inline:4px}
+.delta::before {content:""; position:absolute; top:4px; bottom:4px; left:50%; background:#94a9b7; width:1px}
+.delta i {display:block; height:9px; position:relative; background:var(--a); border-radius:2px}
+.delta .positive {background:var(--b)}
+#warning {margin:12px 0 4px; color:#864008}
+#near h3 {font-weight:600}
+#details tr > td {text-align:right}
+#details tr > th {text-align:left}
+#sweepWrap:focus-visible {outline:2px solid #448cdb}
+@media(max-width:850px) {
+  #scrollHint {display:block; margin-top:6px}
+}
+@media(max-width:490px) {
+  #zoom {padding:5px 8px}
+  .heading {gap:6px}
+  .samples th:first-child {width:11%}
+  #settings td {width:27%}
+  .samples th:last-child {width:19%}
+  .samples :is(th,td) {font-size:11px}
+  .samples :is(td,th):nth-child(2) {width:14%}
+  .samples :is(td,th):nth-child(3) {width:17%}
+  .samples :is(td,th):nth-child(4) {width:20%}
+  .samples :is(td,th):nth-child(5) {width:17%}
+  .samples thead th:last-child {font-size:0}
+  .samples thead th:last-child::after {content:"Δ"; font-size:12px}
+}
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="Supporting files">
+    <div class="brand">
+      <svg aria-hidden="true" width="34" height="24" viewBox="0 0 34 24" fill="none" stroke="#79d9cd" stroke-width="2.5" stroke-linecap="round">
+        <path d="M2 6C16 6 18 2 32 2M2 14C16 14 18 10 32 10M2 22C16 22 18 18 32 18"/>
+      </svg>
+      Rheon <span>Flow validation</span>
+    </div>
+
+    <div class="links"><a href="summary.csv">Summary CSV</a><a href="profiles.csv">Profiles CSV</a></div>
+  </nav>
+</header>
+<main>
+  <div class="intro">
+    <div class="heading"><h1>SST channel resolution</h1><span class="tag">SST-2003m · Reτ 182.088</span></div>
+    <p>How does wall-normal resolution affect the shear stress transport (SST) model at fixed flow rate? Compare predictions from one wall to the centre against the Lee and Moser direct numerical simulation (DNS).</p>
+  </div>
+  <noscript><p class="card">Enable JavaScript to explore the plots or use the CSV links above.</p></noscript>
+  <p id="error" class="card" role="alert" hidden></p>
+  <div id="study" hidden>
+    <div class="heading controls">
+      <div id="presets" class="presets" role="group" aria-label="Suggested comparisons"></div>
+      <span class="small" id="counts"></span>
+    </div>
+    <section class="pair" aria-label="Selected cases">
+      <article class="card a">
+        <label>● Case A<select id="caseA"></select></label>
+        <p class="subtitle" id="configA"></p>
+        <dl class="metrics" id="metricsA"></dl>
+      </article>
+      <article class="card b">
+        <label>◆ Case B<select id="caseB"></select></label>
+        <p class="subtitle" id="configB"></p>
+        <dl class="metrics" id="metricsB"></dl>
+      </article>
+    </section>
+    <p id="outlier" role="status" hidden></p>
+    <div class="native">
+      <section class="card" aria-labelledby="profileTitle">
+        <div class="heading">
+          <h2 id="profileTitle">Profiles against DNS</h2>
+          <label>Quantity<select id="quantity">
+            <option value="u">Mean velocity · U</option>
+            <option value="k" selected>Turbulent energy · k</option>
+            <option value="modeled_pa">Modeled shear · τ</option>
+          </select></label>
+          <button id="zoom" aria-pressed="false">Wall · y⁺ ≤ 30</button>
+        </div>
+        <div class="legend">
+          <span class="a">● Case A</span><span class="b">◆ Case B</span>
+          <span class="ref" id="dnsA"></span><span class="alt" id="dnsB"></span>
+        </div>
+        <div id="chart" class="plot" role="slider" tabindex="0" aria-describedby="tip"></div>
+        <table class="samples" aria-label="Closest samples to the selected height">
+          <thead><tr><th>Case</th><th id="layer">Layer</th><th>y⁺</th><th>SST</th><th>DNS</th><th aria-label="SST minus DNS">SST − DNS</th></tr></thead>
+          <tbody id="samples"></tbody>
+        </table>
+        <p class="small" id="tip">Move over the plot or use the arrow keys to inspect nearby samples. Home and End select the first and last visible heights. Layers start at 1. The difference Δ is SST minus DNS.</p>
+        <p class="small tip" id="basis"></p>
+      </section>
+      <section class="card" aria-labelledby="nearTitle">
+        <h2 id="nearTitle">Near-wall share of error</h2>
+        <p class="subtitle">Bars give the fraction of total squared error from samples at y⁺ ≤ 30, shaded on the plot.</p>
+        <div id="near"></div>
+        <table id="settings" aria-label="Numerical checks versus physical measurements">
+          <thead><tr><th>Solver checks</th><th class="a">● A</th><th class="b">◆ B</th></tr></thead>
+          <tbody id="details"></tbody>
+        </table>
+      </section>
+    </div>
+    <section class="card" aria-labelledby="resolutionTitle">
+      <div class="heading">
+        <h2 id="resolutionTitle">Error by half-gap cell count</h2>
+        <label>Initial k factor<select id="seed"></select></label>
+      </div>
+      <p class="subtitle">A small residual measures how closely the discrete equations balance. Compare it with the physical errors in the same row. Select A or B to load a mesh above.</p>
+      <p id="warning" class="small" hidden></p>
+      <p id="scrollHint" class="small">Scroll sideways to see all errors and choose a pair.</p>
+      <div id="sweepWrap" tabindex="0" aria-label="Scroll to see the full mesh comparison">
+        <table id="sweep" aria-label="SST results at the selected initial turbulent energy factor">
+          <thead><tr><th>Cells</th><th>First y⁺</th><th>Residual</th><th>Wall bias</th><th style="text-align:center">Low ← 0 → High</th>
+            <th>U error</th><th>k error</th><th>Shear error</th><th>Compare</th></tr></thead>
+          <tbody id="sweepRows"></tbody>
+        </table>
+      </div>
+      <div class="explain">
+        <p><strong>Reference scale.</strong> Unit half-height, density and nominal friction velocity set the wall units. The wall bias is signed relative to 1 Pa. Profile errors are RMS differences divided by the DNS RMS on each mesh. All plots use nominal y⁺.</p>
+        <p><strong>Scope.</strong> This steady Reynolds-averaged model predicts fully developed flow along a smooth wall. Initial k scales the starting guess. Modeled k represents total turbulent energy. The resolved part in a large-eddy simulation depends on its filter. Separated flows, transient loads and CAD geometries require separate validation.</p>
+      </div>
+    </section>
+  </div>
+  <footer>Reference · M. Lee and R. D. Moser, Journal of Fluid Mechanics 774 (2015), 395–415, DOI 10.1017/jfm.2015.268.</footer>
+</main>
+<script type="application/json" id="data">{{DATA}}</script>
+<script>
+'use strict';
+const id = name => document.getElementById(name);
+const quantities = {u:'Mean velocity',k:'Turbulent kinetic energy',modeled_pa:'Modeled shear'};
+const side = i => i ? 'B' : 'A';
+const number = n => String(+n.toPrecision(6)).replace(/^-/, '−');
+function fmt(n,digits=3,signed=false) {
+  if (n==null) return '—';
+  const value = n.toFixed(digits);
+  if (!Number(value)) return (0).toFixed(digits);
+  return (signed && n>0?'+':'')+value.replace(/^-/, '−');
+}
+function element(tag, text, style='') {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  el.className = style;
+  return el;
+}
+function row(body, title, values, style='') {
+  const tr = body.insertRow();
+  const th = element('th',title,style);
+  th.scope = 'row';
+  tr.append(th);
+  for (const value of values) tr.insertCell().textContent = value;
+}
+function nearest(rows,height) {
+  return rows.reduce((p,q)=>Math.abs(q.y_plus-height)<Math.abs(p.y_plus-height)?q:p);
+}
+function line(rows,key,style) {
+  return {rows,key,style};
+}
+
+// Only numeric coordinates and fixed chart labels enter the SVG markup.
+// The two native meshes can have different centres and different DNS averages.
+function plot(chart, series, xmax, quantity, label, seek, shaded=false) {
+  const W = Math.max(chart.clientWidth,200), H = W<400?234:273;
+  const L = 45, R = W-16, T = 28, B = H-44;
+  const heights = [...new Set(series.flatMap(s=>s.rows.map(r=>r.y_plus)))].sort((a,b)=>a-b);
+  const values = series.flatMap(s=>s.rows.map(r=>r[s.key]));
+  const low = Math.min(...values,0), high = Math.max(...values,0);
+  const raw = Math.max(high-low,0.001)/5;
+  const base = 10**Math.floor(Math.log10(raw));
+  const step = [1,2,2.5,5,10].find(n=>n*base>=raw)*base;
+  const lo = Math.floor(low/step), hi = Math.max(lo+1,Math.ceil(high/step));
+  const x = v=>L+(R-L)*v/xmax;
+  const y = v=>B-(B-T)*(v/step-lo)/(hi-lo);
+  const unit = {u:'m/s',k:'m²/s²',modeled_pa:'Pa'}[quantity];
+  let svg = '<svg aria-hidden="true" viewBox="0 0 '+W+' '+H+'"><text x="6" y="15">'+unit+'</text>';
+  if (shaded) svg += '<rect x="'+L+'" y="'+T+'" width="'+((R-L)*30/xmax)+'" height="'+(B-T)+'" fill="#e7f2f5"/>';
+  for (let i=lo;i<=hi;i++) {
+    const py = y(i*step);
+    svg += '<path d="M'+L+' '+py+'H'+R+'" stroke="'+(i===0?'#93a9b6':'#dbe5eb')+'"/>'+
+      '<text x="'+(L-7)+'" y="'+(py+4)+'" text-anchor="end">'+number(i*step)+'</text>';
+  }
+  const spacing = xmax===30 ? 5 : 30;
+  for (let v=0;v<=xmax;v+=spacing) {
+    svg += '<text x="'+x(v)+'" y="'+(B+17)+'" text-anchor="middle">'+number(v)+'</text>';
+  }
+  svg += '<text x="'+((L+R)/2)+'" y="'+(H-3)+'" text-anchor="middle">Distance from wall · y⁺</text>';
+  for (const {rows,key,style} of series) {
+    const points = rows.map(p=>[x(p.y_plus),y(p[key])]);
+    const dash = {ref:'6 4',alt:'2 4',a:'none',b:'none'}[style];
+    const color = 'var(--'+style+')';
+    svg += '<polyline points="'+points.join(' ')+'" stroke="'+color+'" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="'+dash+'" fill="none"/>';
+    const stride = Math.max(1,Math.ceil(points.length*9/(R-L)));
+    if (dash==='none' || points.length===1) points.forEach(([px,py],i)=>{
+      if (i%stride) return;
+      svg += style==='b' ? '<path d="M'+px+' '+(py-4)+'l4 4-4 4-4-4Z" fill="'+color+'" stroke="white"/>' :
+        '<circle cx="'+px+'" cy="'+py+'" r="3" fill="'+color+'" stroke="white"/>';
+    });
+  }
+  chart.innerHTML = svg+'<path d="M0 '+(T-4)+'V'+B+'" stroke="#1d3547" stroke-width="1.3" stroke-dasharray="3 3"/></svg>';
+  const cursor = chart.firstElementChild.lastElementChild;
+  chart.setAttribute('aria-label',label+' · '+quantities[quantity]+' by wall distance');
+  chart.setAttribute('aria-valuemin','1');
+  chart.setAttribute('aria-valuemax',heights.length);
+  let index = 0;
+  chart.onpointermove = chart.onpointerdown = e=>{
+    const rect = chart.getBoundingClientRect();
+    const px = (e.clientX-rect.left)*W/rect.width;
+    seek((px-L)*xmax/(R-L));
+  };
+  chart.onkeydown = e=>{
+    const choices = {Home:0,End:heights.length-1,ArrowLeft:index-1,ArrowRight:index+1,ArrowDown:index-1,ArrowUp:index+1};
+    if (!Object.hasOwn(choices,e.key)) return;
+    e.preventDefault();
+    seek(heights[Math.max(0,Math.min(heights.length-1,choices[e.key]))]);
+  };
+  return (height,text)=>{
+    index = heights.reduce((j,v,i)=>Math.abs(v-height)<Math.abs(heights[j]-height)?i:j,0);
+    cursor.setAttribute('transform','translate('+x(heights[index])+' 0)');
+    chart.setAttribute('aria-valuenow',index+1);
+    chart.setAttribute('aria-valuetext',text+' '+unit);
+  };
+}
+
+
+const seriesInfo = {
+  u:['slab_u','Mean velocity · U'],
+  k:['slab_k','Turbulent kinetic energy · k'],
+  modeled_pa:['ref_modeled_pa','Modeled shear · τ']
+};
+const percent = (n, signed=false) => n==null ? '—' : fmt(n,2,signed)+'%';
+const sci = n => n.toExponential(2).replace('e-', 'e−');
+const isOutlier = s => s.k_relative_pct>100;
+const state = {zoom:false, height:10, cases:[], presets:[]};
+const pair = () => ['caseA','caseB'].map(key=>state.cases[+id(key).value]);
+
+function describe(cases) {
+  cases.forEach(({summary:s},i)=>{
+    id('config'+side(i)).textContent = 'First layer y⁺ '+fmt(s.first_y_plus,3)+
+      ' · '+s.iterations+' iterations · Residual '+sci(s.residual);
+    const metrics = id('metrics'+side(i));
+    metrics.replaceChildren();
+    for (const [label,v] of [['Wall bias',s.wall_bias_pct],['U error',s.u_relative_pct],
+      ['k error',s.k_relative_pct],['Shear error',s.shear_relative_pct]]) {
+      const block = document.createElement('div');
+      block.append(element('dt',label),element('dd',percent(v,label==='Wall bias')));
+      metrics.append(block);
+    }
+  });
+  for (const {button,a,b} of state.presets)
+    button.setAttribute('aria-pressed',cases[0]===a && cases[1]===b);
+  const outliers = cases.filter(c=>isOutlier(c.summary));
+  id('outlier').hidden = !outliers.length;
+  id('outlier').textContent = outliers.length ?
+    'Coarse-grid outlier. '+outliers.map(c=>c.summary.n+' cells give peak k = '+
+    fmt(Math.max(...c.samples.map(p=>p.k)),2)+' m²/s²').join('. ')+
+    '. The discrete equations balance while the k error exceeds 100%.' : '';
+
+  const near = id('near');
+  near.replaceChildren();
+  for (const [key,[ref,label]] of Object.entries(seriesInfo)) {
+    near.append(element('h3',label));
+    cases.forEach(({samples},i)=>{
+      let total = 0, wall = 0;
+      for (const p of samples) {
+        const square = (p[key]-p[ref])**2;
+        total += square;
+        if ((key==='modeled_pa'?p.face_y_plus:p.y_plus)<=30) wall += square;
+      }
+      const share = total ? 100*wall/total : null;
+      const bar = element('div','','bar '+side(i).toLowerCase());
+      const fill = document.createElement('i');
+      fill.style.setProperty('--amount',(share??0)+'%');
+      bar.append(element('b',side(i)),fill,element('span',share==null?'—':fmt(share,1)+'%'));
+      near.append(bar);
+    });
+  }
+  const details = id('details');
+  details.replaceChildren();
+  for (const [title,read] of [
+    ['Wall stress, Pa',s=>fmt(s.wall_pa,4)],
+    ['Actual first y⁺',s=>fmt(s.first_y_plus_actual,3)],
+    ['Momentum residual',s=>sci(s.momentum_residual)],
+    ['k residual',s=>sci(s.k_residual)],
+    ['ω residual',s=>sci(s.omega_residual)],
+    ['Relative k imbalance',s=>sci(s.k_budget_relative)]
+  ]) row(details,title,cases.map(c=>read(c.summary)));
+}
+
+function draw(cases) {
+  const key = id('quantity').value;
+  const ref = seriesInfo[key][0];
+  const shear = key==='modeled_pa';
+  const same = cases[0].summary.n===cases[1].summary.n;
+  const max = state.zoom ? 30 : cases[0].summary.re_tau;
+  // DNS comes from the matching slabs or interfaces on each mesh.
+  const rows = cases.map(c=>c.samples.map(p=>shear ? {...p,y_plus:p.face_y_plus}:p)
+    .filter(p=>p.y_plus<=max));
+  const unit = shear?'faces':'layers';
+  id('dnsA').textContent = 'DNS · '+(same?'':'A ')+unit;
+  id('dnsB').hidden = same;
+  id('dnsB').textContent = 'DNS · B '+unit;
+  id('layer').textContent = shear?'Face':'Layer';
+  id('basis').textContent = shear ?
+    'The lower face of layer 1 is the wall. Eddy viscosity times the velocity gradient is compared to −u′v′ at each face. Both vanish at the centre.' :
+    key==='k' ? 'Each DNS value averages half the sum of the three velocity variances across the layer. The variation of mean speed within the layer is excluded.' :
+    'Each DNS value averages streamwise speed across the layer. The two profiles use the same nominal friction speed and imposed bulk flow.';
+  const lines = [line(rows[0],ref,'ref')];
+  if (!same) lines.push(line(rows[1],ref,'alt'));
+  lines.push(line(rows[1],key,'b'),line(rows[0],key,'a'));
+  function seek(height) {
+    state.height = Math.max(0, Math.min(max,height));
+    const target = id('samples');
+    target.replaceChildren();
+    const text = rows.map((r,i)=>{
+      const p = nearest(r,state.height);
+      const values = [p.j+1,fmt(p.y_plus,2),fmt(p[key]),fmt(p[ref]),fmt(p[key]-p[ref],3,true)];
+      row(target,side(i),values,side(i).toLowerCase());
+      return side(i)+' at y⁺ '+values[1]+', SST '+values[2]+', DNS '+values[3];
+    });
+    inspect(state.height,text.join('. '));
+  }
+  const inspect = plot(id('chart'),lines,max,key,'SST and DNS',seek,true);
+  seek(state.height);
+}
+
+function sweep(cases) {
+  const rows = state.cases.filter(c=>c.summary.amplitude===+id('seed').value);
+  const bound = Math.max(...rows.map(c=>Math.abs(c.summary.wall_bias_pct)),0.001);
+  const body = id('sweepRows');
+  body.replaceChildren();
+  const coarse = rows.filter(c=>isOutlier(c.summary));
+  id('warning').hidden = !coarse.length;
+  id('warning').textContent = 'Highlighted coarse meshes have k errors above 100%. Their residuals still meet the convergence target.';
+  for (const current of rows) {
+    const s = current.summary;
+    const tr = body.insertRow();
+    tr.classList.toggle('outlier',isOutlier(s));
+    tr.classList.toggle('selected',cases.includes(current));
+    const th = element('th',s.n);
+    th.scope = 'row';
+    tr.append(th);
+    for (const value of [fmt(s.first_y_plus,3),sci(s.residual),percent(s.wall_bias_pct,true)])
+      tr.insertCell().textContent = value;
+    const cell = tr.insertCell(), bar = document.createElement('i');
+    cell.className = 'delta';
+    cell.setAttribute('aria-hidden','true');
+    const end = 50*s.wall_bias_pct/bound;
+    bar.style.width = Math.abs(end)+'%';
+    bar.style.left = (50+Math.min(0,end))+'%';
+    bar.classList.toggle('positive',end>0);
+    cell.append(bar);
+    for (const v of [s.u_relative_pct,s.k_relative_pct,s.shear_relative_pct])
+      tr.insertCell().textContent = percent(v);
+    const actions = tr.insertCell();
+    cases.forEach((c,i)=>{
+      const btn = element('button',side(i),side(i).toLowerCase());
+      btn.setAttribute('aria-pressed',current===c);
+      btn.setAttribute('aria-label','Use '+s.n+' cells for case '+side(i));
+      btn.onclick = ()=>{
+        id('case'+side(i)).value = state.cases.indexOf(current);
+        refresh();
+        id('case'+side(i)).focus();
+      };
+      actions.append(btn);
+    });
+  }
+}
+function refresh() {
+  const cases = pair();
+  describe(cases);
+  draw(cases);
+  sweep(cases);
+}
+function init() {
+  const cases = JSON.parse(id('data').textContent);
+  cases.sort((a,b)=>a.summary.n-b.summary.n || a.summary.amplitude-b.summary.amplitude);
+  state.cases = cases;
+  const seeds = [...new Set(cases.map(c=>c.summary.amplitude))].sort((a,b)=>a-b);
+  const meshes = [...new Set(cases.map(c=>c.summary.n))];
+  const seed = seeds.includes(1)?1:seeds[0];
+  const find = (n,v=seed) => cases.find(c=>c.summary.n===n && c.summary.amplitude===v);
+  id('counts').textContent = meshes.length+' half-gap mesh'+(meshes.length===1?'':'es')+
+    ' · '+cases.length+' run'+(cases.length===1?'':'s');
+  for (const v of seeds) id('seed').add(new Option('× '+v,v));
+  id('seed').value = seed;
+  id('seed').onchange = ()=>sweep(pair());
+  for (const key of ['caseA','caseB']) {
+    const select = id(key);
+    cases.forEach(({summary:s},i)=>{
+      const duplicate = cases.filter(c=>c.summary.n===s.n && c.summary.amplitude===s.amplitude).length>1;
+      select.add(new Option(s.n+' cells per half-gap · Initial k × '+s.amplitude+(duplicate?' · '+s.case:''),i));
+    });
+    select.onchange = refresh;
+  }
+  function selectPair(a,b) {
+    id('caseA').value = cases.indexOf(a);
+    id('caseB').value = cases.indexOf(b);
+    id('seed').value = a.summary.amplitude;
+    refresh();
+  }
+  function preset(label,a,b) {
+    if (!a || !b || a===b) return;
+    const button = element('button',label);
+    button.onclick = ()=>selectPair(a,b);
+    id('presets').append(button);
+    state.presets.push({a,b,button});
+  }
+  const finest = meshes.at(-1);
+  preset('64 vs 1024',find(64),find(1024));
+  preset('512 vs 1024',find(512),find(1024));
+  preset('8 vs 16',find(8),find(16));
+  preset('Initial k sensitivity',find(finest,seeds[0]),find(finest,seeds.at(-1)));
+  id('quantity').onchange = ()=>draw(pair());
+  id('zoom').onclick = ()=>{
+    state.zoom = !state.zoom;
+    id('zoom').setAttribute('aria-pressed',state.zoom);
+    draw(pair());
+  };
+  id('study').hidden = false;
+  selectPair(find(64)??find(meshes[0])??cases[0],find(1024)??find(finest)??cases.at(-1));
+  window.addEventListener('resize',()=>draw(pair()));
+}
+try {
+  init();
+} catch (error) {
+  id('error').hidden = false;
+  id('error').textContent = 'Unable to display the study. Open the CSV tables above.';
+  throw error;
+}
+</script>
+</body>
+</html>
