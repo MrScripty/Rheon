@@ -12,6 +12,13 @@ compare two discretizations of the same model. They cannot establish
 physical accuracy of the uniform reference, particularly for
 [wall stress](voxel-wall-transient.md).
 
+The [pressure work experiment](voxel-pressure-work.md#pressure-work-at-a-refinement-boundary)
+offers `--adjoint-subfaces` in place of `--subface-pressure`. It
+tests a fine half-mass pressure update with no reconstructed trace.
+At 128³ it reduced the work residual after eight passes but increased
+the drag difference. The method described below remains available
+with its original flag.
+
 ## Selecting the method
 
 Configure a [wall block](voxel-wall-refinement.md#how-the-nested-step-works)
