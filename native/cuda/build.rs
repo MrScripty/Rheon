@@ -1,6 +1,17 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    for unit in [
+        "channel",
+        "channel_common",
+        "channel_filter",
+        "channel_transport",
+        "channel_measure",
+        "channel_pressure",
+        "channel_viscosity",
+    ] {
+        println!("cargo:rerun-if-changed=src/{unit}.cuh");
+    }
     println!("cargo:rerun-if-changed=src/jacobi_pcg.cu");
     println!("cargo:rerun-if-changed=src/multigrid.cuh");
     println!("cargo:rerun-if-changed=src/cut_strain.cuh");
@@ -43,6 +54,7 @@ fn main() {
     for library in [
         "static=rheon_cuda_pcg",
         "dylib=cublas",
+        "dylib=cufft",
         "dylib=cudart",
         "dylib=stdc++",
     ] {

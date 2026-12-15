@@ -6,6 +6,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{ffi::c_void, fmt, ptr::NonNull};
+mod channel;
+pub use channel::{ChannelDevice, ChannelRows};
 mod cut;
 pub use cut::{CutWorkspace, MomentumInput};
 mod phase;
@@ -60,7 +62,9 @@ impl fmt::Display for Error {
             Self::UnsupportedDevice => f.write_str("CUDA requires compute capability 7.5 or later"),
             Self::NoDevice => f.write_str("the CUDA runtime cannot see an NVIDIA GPU"),
             Self::Runtime { operation, code } => {
-                if *code >= 10_000 {
+                if *code >= 20_000 {
+                    write!(f, "{operation} failed with cuFFT status {}", code - 20_000)
+                } else if *code >= 10_000 {
                     write!(f, "{operation} failed with cuBLAS status {}", code - 10_000)
                 } else {
                     write!(f, "{operation} failed with CUDA status {code}")
