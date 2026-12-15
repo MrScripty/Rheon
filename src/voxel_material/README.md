@@ -31,10 +31,34 @@ Courant and explicit stress stability can shorten a trial further, with at
 most eight attempts from the same accepted state. If the first reduction
 still violates a stability limit, each subsequent retry cuts the timestep
 by at least one part per million to move it below roundoff at the limit.
+In an experimental WALE channel the viscosity depends on the advected
+field. After a second stress rejection the solver targets 95% of the
+latest limit and checks the revised field again.
 Transport uses dense binary64 fields and explicit phase-volume error
 budgets. The default implementation runs on the CPU. The
 convective momentum update offers donor-cell, limited linear and experimental
 centered transport with either absolute or incremental pressure.
+
+The [live 3D tanks](../../docs/implementation/voxel-live.md#water-surface-transport-in-the-dam-and-paddle)
+opt into [GeometricTank](step/forced.rs). This owner wraps a fresh sealed
+simulation with CPU or CUDA pressure and host donor momentum, optionally
+with a stationary floor block. The [geometric phase update](transport/geometric.rs) estimates a
+local interface plane, integrates outgoing slabs and limits their joint export
+of each phase. It borrows the candidate velocity buffers for face traces
+until momentum overwrites them. The same trace drives fraction transport
+and the density-weighted mass flux. `step` supports gravity and timestep
+retries. `step_forced` takes accelerations on MAC faces for a specified
+interval, so the caller must resample them after a stability rejection.
+The default simulation and its recordings retain donor phase transport.
+
+In an empty tank with two free-slip ends, [exactly repeated planes](span.rs)
+with zero normal velocity are invariant in that direction. The geometric
+update closes phase volume within each independent plane. If the predictor,
+face densities and pressure source also repeat exactly, the projection
+can use the plane-averaged pressure after restoring the sealed gauge and
+checking the full residual and divergence. A block, asymmetric forcing or
+a nonzero normal velocity prevents this shortcut along the affected axis.
+The solver retains the full 3D grid.
 
 With the `parallel` feature, large momentum updates divide each output
 component into independent X rows on the active Rayon pool. Both halves
@@ -113,6 +137,405 @@ unsupported. [Desktop drafts](../bin/desktop/README.md#import-a-fixed-solid-with
 and [RVM17, RVM19 and RVM21 recordings](../../docs/api/recording.md#fixed-cut-cell-solids)
 store the placed mesh for independent replay.
 
+For a smooth start from rest, call `simulation.enable_inlet_ramp(seconds)?`
+before the first step or wrapping the simulation. This applies the same
+cubic fraction to all prescribed inlet speeds. Use `target_open_boundaries()`
+for the configured speeds and `state().open_boundaries()` for the current
+values. Transport samples the start of the interval and projection imposes
+the speed at its end. Alternatively, choose
+`simulation.enable_integrated_inlet_ramp(seconds)?` on the fresh simulation.
+It uses the interval mean inlet speed for explicit transport on a
+provisionally projected field. Allow one extra state per grid, given by
+`VoxelMaterialSimulation::integrated_inlet_payload(grid)?` in bytes.
+[Time integration checks](../../docs/implementation/voxel-integrated-inlet.md)
+cover ramp completion, changing density, heat, retries and grid growth.
+The [ramped plate check](../../docs/implementation/voxel-bracket-alignment.md#isolated-wall-layer)
+isolates wall shear and dissipation from the 3D pressure response.
+The [wall-normal strip tests](../../docs/implementation/voxel-wall-strip.md)
+replace selected wall and mixed shear rows on the plate, partition
+the original staggered masses and check pressure work and viscous
+impulse. The [3D solver](../../docs/implementation/voxel-wall-strip-coupling.md)
+extends those tests to both tangents on all six wall orientations.
+Call `simulation.enable_wall_strips(32)?` before stepping a stationary
+cut mesh with one viscous liquid or gas. This experimental method
+requires a single grid without heat or miscible diffusion. It
+supports ordinary retries. Adaptive doubling, recording and nested
+grids cannot retain its sublayer histories. Check the actual
+`CutWallUnits::strip_fraction` for each component. Where coverage is
+partial the spacing diagnostic uses the coarsest contributing sample.
+
+To trace a pressure force to the predictor stages on a fixed cut mesh,
+call `simulation.enable_cut_pressure_response(axis, select, cancelled)?`
+once with a patch selector. The [pressure response guide](../../docs/implementation/voxel-pressure-response.md)
+explains the single-phase opening requirements, extra solve and storage,
+and how to read `report.pressure_response`. It separates contributions
+from direct wall traction, other viscous changes, transport and the
+prescribed openings. Use `cut_pressure_impulse_weights(axis)` to test
+arbitrary velocity increments against this pressure solve.
+
+For the entire solid, `simulation.enable_applied_pressure_response(axis, cancelled)?`
+uses the same probe slot and sets `CutPressureResponse::applied`. Its
+target is the pressure reaction inferred from fluid momentum.
+`state.cut_pressure_balance_for(p)?` independently compares cell, linear,
+quadratic and applied force vectors for a given field on stationary
+single-fluid cut geometry. It reports the area with quadratic coverage and
+the contributions by wall-strip coverage. See the
+[pressure and density study](../../docs/implementation/voxel-pressure-balance.md)
+for equations and controls through 256³.
+The [inlet and near-wall examples](../../docs/implementation/voxel-inlet-inertia.md)
+compare all four pressure estimates with independent force intervals
+on the open bracket. They isolate the pressure response to prescribed
+accelerations.
+
+For a stationary cut mesh with one fluid, `state.cut_pressure_work_for(p, u)?`
+measures the work of the standard pressure update on a test velocity.
+It separates constrained volume, pressure work through the ends and
+the mismatch between flux and inertia. The
+[pressure work comparison](../../docs/implementation/voxel-pressure-work.md)
+uses `MaterialProjectionWorkspace::project_cut_mass_adjoint` with
+`state.cut_mass_adjoint_work_for(p, u)?` for a second candidate.
+The simulation retains its standard projection. For a separate
+two-way refinement experiment, `enable_mass_adjoint_subface_pressure()`
+selects a fine half-mass update for the three zero-mean modes in
+each tile. Both alternatives can disturb hydrostatic equilibrium.
+The [gravity study](../../docs/implementation/voxel-hydrostatic-pressure.md)
+tests `project_cut_hydrostatic` on a predictor that already includes
+gravity. Use `state.cut_hydrostatic_work_for(p, u, gravity_m_s2)?`
+on the returned total pressure and velocity. On a two-way grid,
+`enable_hydrostatic_subface_pressure()?` subtracts the transverse
+head only from the subface variations. The interior projections
+remain standard. Body force and potential flux can still differ.
+
+For the [tangential transfer](../../docs/implementation/voxel-pressure-moments.md),
+call `enable_moment_subface_pressure()?` after enabling two-way
+pressure passes. This experimental mode returns fine flux moments to
+exterior coarse faces. Compare the stored velocity work residual in
+`RefinedStepReport::pressure_work_residual_j` with
+`MomentTransfer::paired_residual_j` in the subface report. The latter
+uses a different kinetic energy. The open momentum budget includes
+`moment_transfer_ns` once in the pressure discretization term.
+
+For [periodic verification](../../docs/implementation/voxel-viscous-decay.md),
+use `initialize_periodic_velocity` on a fresh simulation and
+`RefinedCutCells::new_periodic` to seed a fixed fine block.
+Supply the normal velocity averaged over each staggered face in m/s.
+The closures receive the axis and face centre in metres. The fields
+must be solenoidal, and each group of four boundary faces must match
+the parent flux. For a single slab with two-way pressure passes,
+`enable_zero_mean_subface_pressure()?` removes the tangential impulse
+of the returned moments on full periodic rows. Enable shared viscosity
+and use `step_with_periodic_energy` for stage momentum and both
+kinetic energies. The examples use unforced, constant-density flows
+with centered transport, no solids and no free surface.
+
+The [tangential transport comparison](../../docs/implementation/voxel-tangential-transport.md)
+uses `step_with_periodic_stages` to inspect the trial velocities after
+transport and viscosity. Retain only the last pair on success. Discard
+all observations on cancellation or failure. On a periodic slab with
+shared transport, `enable_skew_interface_advection()?` adds a
+skew-symmetric exchange. The alternative
+`enable_affine_interface_advection()?` can amplify disturbances.
+After enabling shared viscosity, `enable_cubic_interface_shear()?`
+uses four periodic samples at hanging shear edges. Choosing a new
+two-way configuration resets these experimental settings.
+
+The [three-cell exchange](../../docs/implementation/voxel-cycle-transport.md)
+uses `enable_cycle_interface_advection()?` on a periodic slab. For a
+fixed cut mesh use `RefinedCutCells::new_periodic_cut_slab` with the
+parent, normal axis, padding and device limit. The two ends must lie
+in full fluid. For the bracket comparison, select two-way coupling
+with pressure passes, then zero-mean pressure, shared viscosity, cubic
+shear and three-cell advection. Advance the forced case with `step`.
+The solid-free stage and energy observers exclude this forced case.
+
+For the [full-span pressure study](../../docs/implementation/voxel-pressure-span.md)
+select `enable_full_span_subface_pressure()?` in place of zero-mean
+pressure after selecting two-way coupling with positive pressure
+passes. The option changes the normal variation at the two slab ends.
+`RefinedStepReport::normal_pressure` gives the target and applied
+impulses on the mean and its residual work. The additional work on
+the variation appears in `subface_pressure.coarse_deviation_work_j`.
+Reconfiguring coupling clears the option.
+
+The [matched pressure option](../../docs/implementation/voxel-matched-pressure.md)
+uses `enable_matched_subface_pressure()?` in place of full span. It
+requires centered momentum. Each pressure pass exchanges impulse
+between neighbouring exterior faces. Read `RefinedStepReport::matched_pressure`
+for the net impulse, work and largest remaining exchange speed. See
+the [direct calculation](../../docs/implementation/voxel-pressure-modes.md)
+for the coefficient comparison. The separate [cut-wall models](../../docs/implementation/voxel-wet-mass.md)
+remain numerical studies outside the time integrator.
+For a sealed stationary part, the [weighted projection](../../docs/implementation/voxel-wet-projection.md)
+uses `CutPressureWeights::new` and `MaterialProjectionWorkspace::project_cut_weighted`.
+Pass physical aperture speeds and use `weights.pressure_force_n` for
+the corresponding pressure reaction. The example checks the effect
+of acceleration from rest separately from established motion.
+The [transient bracket comparison](../../docs/implementation/voxel-cut-stokes.md)
+also tests reversing flow and viscous momentum transfer.
+`CutStokesSimulation` isolates viscosity and pressure.
+`ForcedCutSimulation` accepts an additional acceleration in the
+ordinary single-fluid cut integrator. Both take three arrays of
+interval-mean face accelerations in m/s² for one exact step.
+Both cut cases require a fixed part and a sealed domain.
+`ForcedCutSimulation::new_channel` accepts a fresh single-fluid
+channel with two periodic axes and two stationary no-slip walls.
+The [turbulent channel example](../../docs/implementation/voxel-turbulent-channel.md)
+uses `initialize_channel_velocity` to install a solenoidal face field.
+Choose `step_channel` with a prescribed acceleration or configure zero
+gravity and call `step_channel_at_bulk_speed` with a periodic axis and
+target speed. The latter returns the driving impulse and work.
+On a fresh channel `enable_channel_modes` replaces CPU pressure with a
+direct separable solve. `enable_channel_wale` adds a local eddy viscosity.
+Read its accepted-step mean and maximum with `channel_eddy_viscosity`.
+For [k–ω SST](../../docs/implementation/voxel-sst-channel.md), start a
+fresh channel with positive molecular viscosity and call
+`enable_channel_sst(&k, &omega)`. Pass one value per cell in X-fastest
+order, with k ≥ 0 in m²/s² and ω > 0 in s⁻¹. Choose either SST or WALE.
+Read the accepted fields with `channel_sst()` and the last accepted
+scalar budgets with `channel_sst_report()`. SST scalar transport runs
+on the CPU even with CUDA multigrid and GPU stress calculations.
+These methods apply only to the uncut channel outside the recording and
+desktop paths. They leave the ordinary CAD solver settings unchanged.
+
+For a [graded channel profile](../../docs/implementation/voxel-sst-layers.md)
+construct `sst_column::SstColumn` with the full set of wall-normal
+face positions, layer averages, fluid, production rule and memory
+budget. Call `equilibrate` or `advance` with `ChannelForcing`.
+Use `OpenSstSimulation::new_with_channel_inlet` to transfer this
+profile into a uniform 3D duct. The inlet preserves integrated
+volume, k and ω fluxes. Before stepping, `enable_developed_end_shear()`
+continues the transverse stresses through both artificial sections
+when the flow is developed. Reservoirs have zero applied tangential
+traction by default. The periodic 3D channel also accepts either
+production rule via `enable_channel_sst_with_production`.
+
+To retain the [graded Y grid throughout a 3D solve](../../docs/implementation/voxel-layered.md)
+use `layered::LayeredSstSimulation::new(duct, profile, memory_limit)`.
+Pass a full set of Y faces, the inlet velocities, k and ω. Call
+`advance(dt, divergence_limit, cancelled)` for each interval. The
+experimental CPU path uses a duct with a prescribed
+X inlet, pressure outlet, stationary lower wall, upper wall or slip
+lid and periodic Z. To let fluid cross the top, use
+[`new_with_pressure_top`](../../docs/implementation/voxel-pressure-top.md)
+with a `TopOpening` and zero gauge pressure at both pressure openings.
+Use `initialize_velocity` before advancing to supply a solenoidal
+initial field. See the [channel example](../../examples/voxel_sst_layers/layered.rs),
+[developing plate](../../examples/voxel_layered_plate.rs) and
+[graded SST comparison](../../docs/implementation/voxel-graded-sst.md).
+
+Use `sst_point([i, j, k])` on a fluid cell to inspect the local
+closure inputs. For the [quadratic stress study](../../docs/implementation/voxel-quadratic-stress.md),
+call `sst::reynolds_stress` with `ReynoldsLaw::Linear` or
+`ReynoldsLaw::Qcr2000`. Call `quadratic_balance(cancelled)` on the
+layered solver to check the corresponding forces and power without
+advancing the flow. These diagnostic calls leave the stress used in
+`advance` unchanged.
+
+To compare [limited momentum transport](../../docs/implementation/voxel-graded-transport.md)
+with donor transport, call `enable_limited_momentum()?` before the first
+accepted step on the layered solver. It uses two extra component
+arrays under the same memory limit. Read `momentum_transport()` to
+check the selection. The pressure and turbulence models are unchanged.
+
+Use [`set_scalar_transport(ScalarTransport::LimitedX)`](../../docs/implementation/voxel-graded-scalars.md)
+before the first accepted step to limit X transport of k and ω
+independently. Read the selection with `scalar_transport()`. The
+default uses donor transport on all three axes.
+
+Use [`inlet_flux(reference_speed_m_s)`](../../docs/implementation/voxel-inlet-gaps.md#check-what-the-solver-receives)
+on a layered solver to check the wet inlet area, mass and volume rates,
+axial momentum, transport of k and ω and the two integral thicknesses.
+The calculation uses the prescribed X− traces even after advancing.
+The thicknesses include the full wet section and can be signed.
+
+For one step with different incoming transverse velocities, call
+[`advance_with_tangents(dt, divergence_limit, InletTangents { v, w }, cancelled)`](../../docs/implementation/voxel-layered.md).
+Both stages borrow the same traces for incoming advection. The next
+`advance` returns to the original profile. The [shear-layer study](../../docs/implementation/voxel-shear-growth.md)
+compares fixed and time-varying crossflow at the same inlet discharge.
+
+Call [`enable_xy_shear`](../../docs/implementation/voxel-graded-shear.md)
+before advancing to select interior X faces. `xy_shear([i, j, k])`
+then reports applied molecular and turbulent shear and the flux of X
+momentum in Y across wet interior panels of the last accepted step.
+Use [`enable_x_balance`](../../docs/implementation/voxel-graded-balance.md)
+before stepping to select full-span regions above the floor.
+`x_balance(region)` then reports the X momentum change, applied
+impulses and upward volume for the last accepted interval. For
+flow invariant in Z, the graded solver accepts `nz = 1` with `dz`
+equal to the full span. It retains all three velocity components.
+
+For a [graded backward-facing step](../../docs/implementation/voxel-layered-step.md)
+use `LayeredSstSimulation::new_with_backward_step(duct, profile, ledge, memory_limit)`.
+Set `developed = false` and specify `Ledge { lip, height }` in cell indices.
+The solid occupies the full span below the upstream floor. Use a closed
+upper wall or slip lid. Provide zero inlet velocity on the blocked
+section, and initial k and ω at every height for the downstream fluid.
+Read `report.step_load` for the two shear forces, the pressure reaction
+and the separate extrapolated pressure estimate. Only the reaction
+enters the momentum balance.
+
+For [open SST flow](../../docs/implementation/voxel-sst-plate.md)
+use `OpenSstSimulation::new(sim, &k, &omega, boundaries, production)`
+on a fresh single-fluid grid with a pressure opening and at least
+one stationary no-slip wall. Full-cell boxes and masks are supported.
+Cut cells, moving geometry and grid interfaces are excluded. Put one `SstInflow` in `SstBoundaries` for
+each opening, including pressure faces where backflow is possible.
+For [spatially varying turbulence](../../docs/implementation/voxel-sst-developing.md),
+call `set_inflow_profile(axis, high, sample)` once per selected plane
+before stepping. The callback receives normal face indices and returns
+an `SstInflow` for each wet panel. Only incoming advection uses those values.
+The interior k and ω fields and velocity data stay independent.
+
+`SstProduction::StrainWork` uses the actual staggered stress rows.
+`SstProduction::CellGradient` is a control that can severely overproduce
+k near coarse walls. Inspect the accepted `fields()`, `report()` and
+`eddy_viscosity()` after stepping. The optional `enable_pressure_modes()`
+selects a direct CPU pressure solve for an empty box before the first step.
+
+The [backward-facing step](../../docs/implementation/voxel-backward-step.md)
+uses `OpenSstSimulation::new_with_backward_step(grid, config, step, &k, &omega)`.
+Define `BackwardStep.lip` and `height` in cells from the low X and Y
+planes. The solid fills the periodic Z span. Dry entries in the initial
+fields are ignored. Query `wall_distance_m([i, j, k])` at a wet cell.
+Use `step_with_wall_loads` for the signed molecular shear, pressure and
+scalar fluxes on every wet no-slip panel. Its normal points into the
+fluid. The two exposed faces alone form an open surface, so the reported
+step load depends on the pressure datum.
+
+For a [developing inlet](../../docs/implementation/voxel-plate-entrance.md),
+`initialize_profiled_inlet` replaces one uniform speed and supplies
+incoming transverse momentum. It requires a compatible initial velocity
+and no inlet ramp. Read `state().profiled_inlet()` to identify the plane.
+Use `step_with_open_momentum` on the wrapper to check the discrete
+balance with the local SST viscosity, including the constrained
+reaction at an inlet touching a wall.
+
+On x86-64 Linux with `cuda`, the experimental
+[ResidentChannel](../../docs/implementation/voxel-channel-transport.md)
+keeps the full step on device for a uniform grid with periodic X and Z,
+stationary no-slip Y walls and one fluid at 1 kg/m³. Pass three
+X-fastest arrays of lower face velocities in X, Y, Z order, packed
+into a slice of length 3N. Both impermeable walls use the zero at
+j = 0. The device limit includes the FFT workspace and excludes the
+CUDA context. Choose `ChannelForcing::Acceleration` or
+`ChannelForcing::BulkSpeed` in X. Use the returned step duration,
+which can be shorter than requested. Read accepted statistics with
+`planes()` and download fields explicitly with `read()`. The direct
+pressure solve depends on the empty rectangular channel.
+The [box filter](../../docs/implementation/voxel-channel-resolution.md)
+measures velocity products after averaging over a rectangular group of
+cells. The turbulent channel example takes output counts with
+`--filter=64x32x36`. The `filtered_moments` API takes cells per box.
+
+When prescribing spatially varying forces, give periodic copies
+identical acceleration in the face arrays. The solver applies
+their impulse once. For a channel or sealed cut case, call
+`enable_quadratic_outer_walls()` before stepping to try the
+[two-sample slope](../../docs/implementation/voxel-outer-wall.md).
+It requires cubic cells and two full layers at every no-slip outer
+wall. It leaves the embedded stress formula unchanged and triples the bound
+used for explicit viscosity. The CUDA option accelerates bulk strain.
+The host still assembles wall terms and checks the joint work.
+For cut geometry, `ForcedCutSimulation::step_with_wall_shear` also
+returns the tangential stress on the solid in Pa for every wall
+patch, in geometry order. These values enter the viscous update
+after transport. Use `cut_wall_units()` on the accepted state for
+an endpoint comparison.
+
+The [edge experiment](../../docs/implementation/voxel-wall-regions.md)
+uses `simulation.enable_edge_wall_strips(32)?` to relax the extra
+lateral margin. With either strip method and pressure response enabled,
+call `simulation.enable_wall_strip_audit()?` on an axis-aligned mesh.
+After a successful step `simulation.wall_strip_audit()` partitions
+the two tangential areas per patch, shear force and direct pressure
+response by source-wall normal and reason for exclusion.
+At reentrant corners `report.viscosity.constrained_solid_shear_n`
+identifies the portion of the solid shear acting on a fixed velocity
+sample. The momentum audit includes its signed impulse on the fluid.
+
+For a [gradual transition](../../docs/implementation/voxel-wall-transition.md)
+to larger layers, use `enable_tapered_edge_wall_strips_to_depth(split, depth_m)`
+on a fresh simulation. The nominal fine spacing and the first sample
+match `enable_edge_wall_strips_to_depth` at that depth. Beyond it,
+layer widths increase geometrically inside the remaining portions
+of the first three parents. This option uses the edge footprint
+and excludes selection or grading by footprint. Check
+`state.uses_tapered_wall_strips()` and `simulation.wall_strip_profile_scalars()`.
+
+For an [experiment with selected wall columns](../../docs/implementation/voxel-wall-footprint.md),
+use `enable_selected_edge_wall_strips_to_depth(split, depth_m, retain)`.
+The callback receives a `WallStripFootprint` for each intact column
+after overlap rejection. `wall_strip_excluded()` counts deliberate
+omissions separately from conflicts. For a pressure response on an
+axis-aligned wall mesh, `enable_wall_source_audit()` includes the region
+audit and adds `wall_source_audit()` in cut-wall order. Sum
+`fallback_n + primary_n + transverse_n` over patches. The direct
+`wall_n` term is already in `primary_n`. The independent
+`CutPressureResponse::strip_transverse_n` measures the accumulated
+normal velocity change grouped by wall normal.
+
+For [two resolutions at a common depth](../../docs/implementation/voxel-graded-wall.md),
+call `enable_graded_edge_wall_strips_to_depth(split, reduced, depth_m, refine)`.
+A false result from the predicate uses fewer layers and preserves
+the whole coupled column. Inspect `wall_strip_reduced_columns()`
+and `wall_strip_profile_scalars()` for the reduced count and storage
+in one profile. The state reports the configured upper subdivision count.
+To vary the [first wet cell](../../docs/implementation/voxel-first-wet.md)
+independently, use
+`enable_graded_edge_wall_strips_to_depth_with_minimum(split, reduced, depth_m, minimum, refine)`.
+Choose `1..=reduced`. The minimum applies to the refined part of a
+partially wet first parent in either grade. It leaves full cells,
+the physical depth and any unsplit remainder unchanged.
+`state().wall_strip_minimum_first_layers()` returns the requested
+minimum, one for other strip setups, and `None` with strips disabled.
+
+For [fixed physical depth](../../docs/implementation/voxel-wall-depth.md)
+call `simulation.enable_edge_wall_strips_to_depth(32, 0.0078125)?`
+or `simulation.enable_wall_strips_to_depth(32, 0.0078125)?` in place of
+the corresponding setup call. Depth is in metres. The selected columns
+remain the same. Setup rejects a request beyond any column's reach
+with `InvalidWallStripDepth { max_m }`. Check the requested value via
+`simulation.state().wall_strip_depth_m()`. This returns `None` for the
+three-parent rule and when refinement is disabled.
+
+For the [acceleration predictor](../../docs/implementation/voxel-wall-forcing.md)
+call `simulation.enable_wall_strip_forcing()?` once after enabling wall
+strips and before stepping. Incremental momentum is unsupported. The
+predictor uses the last pressure or the integrated inlet ramp. It
+retains the viscous impulse and leaves the application of gravity and
+pressure to the bulk update. The signed `strip_source_work_j` and
+`strip_reset_work_j` in `ViscosityReport` are already included in
+`prescribed_work_j`. Both are zero with the predictor disabled.
+
+For a fixed pure fluid on one grid with openings, use
+`simulation.step_with_open_momentum(dt, cancelled)?` to obtain the usual
+step report and a separate `OpenMomentum` audit. Compare `residual_ns`
+using reconstructed loads with `closure_ns` using the applied discrete
+operators. To include the pressure and interval shear on each cut wall,
+call `simulation.step_with_open_wall_loads(dt, cancelled)?` instead.
+The third return value follows geometry order and costs 40 bytes per
+patch. The [face study](../../docs/implementation/voxel-bracket-faces.md)
+explains how to recover the force.
+
+For an explicit cut wall without implicit wall strips, use
+`simulation.step_with_open_wall_work(dt, cancelled)?`. The third
+return value, `CutWallWork`, has the same loads and one additional
+`shear_dissipation_w` value per patch, for 48 bytes per patch in total.
+Multiply each power by the accepted step duration to integrate the
+local shear loss in joules. Bulk strains and exterior walls are excluded.
+Retries replace the trial samples. Both output vectors count toward
+the memory budget during the step.
+The [3D bracket comparison](../../docs/implementation/voxel-bracket-fitted.md)
+uses `voxel_wall_refinement --patch-work-csv` to measure these losses
+and compare force by face and edge with a fitted numerical solution.
+
+For an uncut channel bounded by two
+opposing pressure sections,
+`enable_developed_pressure_ends()?` models a profile independent of the
+axial coordinate. Call it before stepping. The [inlet and channel tests](../../docs/implementation/voxel-inlet-startup.md)
+describe applicability and recording limits.
+
 For a pure fluid around a stationary cut mesh, wrap a fresh simulation
 with `RefinedCutCells::new(parent, padding, device_limit_bytes)`. Start
 from rest or the constructor's projected inlet flow. The
@@ -120,6 +543,14 @@ from rest or the constructor's projected inlet flow. The
 uses a velocity inlet and a pressure outlet with matching reservoir
 composition. Use `composite_open_exchange` for the physical boundary
 volume and convected momentum. It counts each boundary area once.
+For an impulse audit, call `refined.step_with_open_momentum(dt, cancelled)?`.
+It returns the usual report and a separate `RefinedOpenMomentum`.
+Use `balance.residual_ns` to compare reconstructed loads with fluid
+momentum and `balance.closure_ns` to check the discrete operators.
+Both already account for `transfer_ns` during expansion. The
+[composite audit](../../docs/implementation/voxel-composite-momentum.md)
+also separates physical endpoints, intergrid fluxes and pressure feedback.
+It supports globally stepped open flows on one stationary nested block.
 The [near-wall grid](../../docs/implementation/voxel-wall-refinement.md)
 can grow when the two velocity fields disagree near its boundary.
 Both grids accept the same step. Use the fine report for wall loads.
@@ -129,8 +560,9 @@ On a forced partial block the two-way method makes two provisional
 [pressure exchanges](../../docs/implementation/voxel-wall-refinement.md#first-step-pressure-exchange)
 before the first accepted step. `enable_two_way_with_startup(passes)`
 sets the number of extra projection pairs. Use zero for a lagged
-startup. After a step size or block change the default also makes two
-provisional exchanges. `enable_two_way_with_passes(startup, refresh)`
+startup. After a step size or block change and after each interval
+with inlet acceleration the default also makes two provisional
+exchanges. `enable_two_way_with_passes(startup, refresh)`
 controls the counts separately. The report records `startup_passes` and
 `refresh_passes` for the accepted attempt. Both are zero for one-way
 operation and when the child covers the entire domain.
@@ -175,9 +607,18 @@ Before the first step on a stationary cut grid you can call
 uses the same strain for loads, momentum and dissipation. See the
 [planar traction measurements](../../docs/implementation/voxel-planar-traction.md)
 for the stability cost and unresolved sensitivity of the bracket.
-`CutWallUnits::stencil` identifies the actual local choice. The array
+`CutWallUnits::stencil` identifies the local choice outside strips. The array
 indices and `sample_distance_m` locate the fully wet anchor, while
 `normal_distance_m` gives the effective distance used in y+.
+
+For [wet aperture averages](../../docs/implementation/voxel-averaged-traction.md),
+call `simulation.enable_averaged_wall_traction()?` before stepping.
+This alternative planar rule changes the applied stress, dissipation,
+wall distance used in y+ and explicit stability bound. Check
+`state.uses_averaged_wall_traction()` for the selected rule and
+`CutWallUnits::stencil` for fallback on each patch. It supports the
+same eligible planar patches. It cannot be combined with wall strips
+or recorded. Both experimental planar rules remain off by default.
 
 To iterate all four normal speeds, enable shared advection with
 positive pressure passes and call `enable_subface_pressure()`. With
@@ -468,7 +909,8 @@ normal face speed fixed through projection. The constructor projects the
 prescribed inlet speeds with homogeneous pressure corrections to establish
 a divergence-compatible initial velocity. A scene with pressure faces only
 starts at rest. The flow uses one-sided tangential velocity extrapolation at
-pressure faces and zero incoming tangential donor speed at velocity inlets.
+pressure faces. Incoming tangential donor speeds at velocity inlets
+default to zero. The open SST wrapper can prescribe them on one plane.
 Open boundaries exchange sensible heat by advection. Outer wall conduction
 and contact-angle settings apply to solid faces.
 
@@ -828,6 +1270,63 @@ vortex shedding unverified at this resolution.
 cargo run --locked --release --no-default-features --features cuda --example voxel_sphere_wake -- 7 limited cuda 48 300
 ```
 
+## Square-cylinder startup at Reynolds number 6.25
+
+The [startup example](../../examples/voxel_prism_drag.rs) ramps an
+inlet from rest, then holds it steady. The
+[independent comparison](../../docs/implementation/voxel-prism-drag.md)
+separates pressure and viscous forces, surface and momentum estimates,
+and spatial and temporal refinement. At 128 voxels/m the centered
+scheme's hold drag was 1.58% low. Pressure was 3.49% low and shear
+2.14% high. The grid had 256 × 128 × 4 cells.
+
+For a box spanning a periodic axis with a pressure opening, identical
+planes and zero span speed allow flux closure per plane. A pressure
+average across the span must pass the full residual and divergence
+checks. The [eligibility check](span.rs) has no tolerance for
+differences between input planes. [Tests](../../tests/voxel_prism_span_contract.rs)
+cover asymmetric material, a small velocity pulse and the periodic seam.
+
+The [cut prism example](../../examples/voxel_cut_prism.rs) uses
+`CutCellGeometry::from_periodic_prism` with a matching periodic axis
+and the same checks on repeated planes. It supports a 45° rotation
+and fractional X offsets. The [inclined wall study](../../docs/implementation/voxel-cut-prism.md)
+compares local wall stresses, integrated loads and momentum reactions.
+The 128/m hold pressure on the inclined wall was 7.74% high while
+the pressure force applied through the momentum equations was 0.074%
+low. The new geometry is available through the Rust API. Desktop
+import and the existing recording formats cannot represent it.
+
+For a periodic prism, call `enable_prism_aperture_traction()` before
+the first step to sample transverse shear directly on two partially
+open faces in triangular wet sections. In the example use
+`voxel_cut_prism --fields means.csv --aperture cpu-mg 32 128 centered diamond`.
+The option keeps full-cell sampling along the span. A patch with
+`CutWallStencil::PrismAperture` reports its transverse distance.
+It cannot be combined with wall strips. The
+[pressure and velocity study](../../docs/implementation/voxel-prism-pressure.md)
+explains the field comparison using `visit_cut_pressure_for`.
+Pressure and shear can still have opposite errors, especially near
+corners. Keep the default for general use.
+
+To include wet faces beside a turn in the prism wall, use
+`enable_prism_corner_traction()` or `--corner` in the same example.
+This selection includes the triangular rule. The last selection before
+the first step takes effect. Inspect it with `uses_prism_corner_traction()`.
+Patches with two different wall directions in one cell or unequal
+aperture distances keep their previous rule. The [corner comparison](../../docs/implementation/voxel-prism-corners.md)
+shows the tighter time limit and sensitivity to position.
+
+To test two wall directions meeting in the interior of one cell,
+select `enable_prism_wedge_traction()` before stepping, or use
+`--wedge` in the same example. It includes the corner and triangle
+rules. `uses_prism_wedge_traction()` reports this setting. The new
+`CutWallStencil::PrismWedge` case exposes the common transverse offset
+and the high-face weights. Include this variant in exhaustive matches.
+The [two-wall study](../../docs/implementation/voxel-prism-wedge.md)
+compares stage power and pressure on the two fragments. The selection
+is experimental and restricted to fixed periodic prisms.
+
 ## Square-cylinder shedding at Reynolds number 100
 
 `voxel_square_cylinder_wake` uses a 1 m square cylinder spanning a 1 m Z
@@ -934,7 +1433,7 @@ errors describe profile shape. [Optical concentration profiles, Figure 5](https:
 materials, initial fractions and physics for all pressure backends. Existing
 constructors select CPU. The optional `cuda` Cargo feature enables the
 binary64 CUDA Jacobi and multigrid PCG recurrences on x86-64 Linux. It requires `nvcc`,
-cuBLAS, the CUDA runtime libraries, and a CUDA device with compute capability
+cuBLAS, cuFFT, the CUDA runtime libraries, and a CUDA device with compute capability
 7.5 or later. Rheon uses the first CUDA-visible device. The build supports
 `RHEON_NVCC`, `RHEON_CUDA_HOST_CXX`, and `RHEON_CUDA_LIB_DIR` for toolkit
 locations or an `nvcc`-compatible host compiler.

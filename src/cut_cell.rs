@@ -3,6 +3,7 @@
 //! in SI units. A positive-volume cell must represent one fluid region.
 mod clipping;
 mod closed;
+mod prism;
 
 use crate::voxel_material::supports_counts;
 use crate::{Axis, CollisionMesh, GridGeometry, MeshPolicy};
@@ -29,15 +30,15 @@ impl fmt::Display for CutCellError {
         match self {
             Self::UnsupportedGrid => f.write_str("unsupported cut-cell grid resolution"),
             Self::InvalidShell => f.write_str(
-                "expected one closed, consistently wound manifold without unused vertices",
+                "expected one closed, consistently wound manifold without unused vertices and an exact extrusion for a periodic prism",
             ),
             Self::IntersectingTriangles => f.write_str(
                 "nonincident mesh features intersect or cannot be separated at this precision",
             ),
             Self::NonConvexMesh => f.write_str("cut cells require a validated closed convex mesh"),
-            Self::ExteriorClearance => {
-                f.write_str("leave at least one clear cell layer around the mesh")
-            }
+            Self::ExteriorClearance => f.write_str(
+                "leave at least one clear cell around the mesh except at both ends of a periodic prism, which must coincide with the period planes",
+            ),
             Self::RasterizationLimit => f.write_str("cut-cell geometry work limit exceeded"),
             Self::CapacityOverflow => f.write_str("cut-cell buffer size overflow"),
             Self::AllocationFailed => f.write_str("could not allocate cut-cell buffers"),
@@ -59,7 +60,7 @@ impl fmt::Display for CutCellError {
 }
 impl std::error::Error for CutCellError {}
 
-/// One planar fragment of a source triangle, on the fluid side of the wall.
+/// One planar fragment of a source triangle or extruded edge, on the wet side.
 /// A cell can have multiple fragments, including multiple coplanar fragments.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CutCellWall {
@@ -85,11 +86,15 @@ const UPPER: [(usize, usize); 6] = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 
 #[derive(Debug, PartialEq)]
 struct Fields {
     source: CollisionMesh,
+    spanning_axis: Option<Axis>,
     construction_bytes: usize,
     grid: GridGeometry,
     volumes: Vec<f64>,
     areas: [Vec<f64>; 3],
     walls: Vec<CutCellWall>,
+    // Sparse index into walls, in cell order. Preserve the original
+    // patch order used for integration and load reporting.
+    prism_pairs: Vec<[u32; 2]>,
     dry: Vec<u32>,
     solid_volume_m3: f64,
     solid_centroid_m: [f64; 3],
@@ -132,14 +137,50 @@ impl CutCellGeometry {
         mesh: &CollisionMesh,
         limit: usize,
     ) -> Result<Self, CutCellError> {
+        Self::build(grid, mesh, None, limit)
+    }
+
+    /// Clip a closed [convex solid](MeshPolicy::ConvexSolid) extruded through
+    /// one full period. Both caps must lie on the period planes, leaving one
+    /// cell of clearance on each of the other four sides. The solver must be
+    /// periodic along `axis`. Caps remain in the source mesh but never produce
+    /// wall loads. Side patches are rectangles independent of side diagonals.
+    ///
+    /// A tapered or skew shell returns [CutCellError::InvalidShell]. Grid
+    /// incidence, subcell connectivity, precision and memory accounting follow
+    /// [Self::from_convex_mesh], with at most eight million side rectangles.
+    pub fn from_periodic_prism(
+        grid: &GridGeometry,
+        mesh: &CollisionMesh,
+        axis: Axis,
+        limit: usize,
+    ) -> Result<Self, CutCellError> {
+        Self::build(grid, mesh, Some(axis), limit)
+    }
+
+    fn build(
+        grid: &GridGeometry,
+        mesh: &CollisionMesh,
+        spanning_axis: Option<Axis>,
+        limit: usize,
+    ) -> Result<Self, CutCellError> {
         if !supports_counts(grid) {
             return Err(CutCellError::UnsupportedGrid);
+        }
+        if spanning_axis.is_some() && mesh.policy() != MeshPolicy::ConvexSolid {
+            return Err(CutCellError::NonConvexMesh);
         }
         let scale = Scale::new(grid)?;
         let (lo, hi) = mesh.bounds();
         let a = scale.lattice(lo);
         let b = scale.lattice(hi);
-        if (0..3).any(|d| a[d] < 1.0 || b[d] > (grid.counts()[d] - 1) as f64) {
+        if (0..3).any(|d| {
+            if Some(Axis::ALL[d]) == spanning_axis {
+                a[d] != 0.0 || b[d] != grid.counts()[d] as f64
+            } else {
+                a[d] < 1.0 || b[d] > (grid.counts()[d] - 1) as f64
+            }
+        }) {
             return Err(CutCellError::ExteriorClearance);
         }
         let mut budget = Budget { used: 0, limit };
@@ -156,6 +197,7 @@ impl CutCellGeometry {
         budget.charge(source.allocated_bytes())?;
         let mut fields = Fields {
             source,
+            spanning_axis,
             construction_bytes: 0,
             grid: grid.clone(),
             volumes: budget.zeros(grid.cell_len())?,
@@ -165,12 +207,13 @@ impl CutCellGeometry {
                 budget.zeros(grid.face_len(Axis::Z))?,
             ],
             walls: Vec::new(),
+            prism_pairs: Vec::new(),
             dry: Vec::new(),
             solid_volume_m3: 0.0,
             solid_centroid_m: [0.0; 3],
         };
         let mut cells = budget.zeros::<Cell>(grid.cell_len())?;
-        let (volume, centroid) = clipping::integrate(mesh, &scale, |p, patch| {
+        let emit = |p: [usize; 3], patch: clipping::Patch<'_>| {
             let i = grid.cell_unchecked(p);
             let physical = array::from_fn(|d| patch.area[d] * scale.face[d]);
             let covariance = array::from_fn(|k| {
@@ -198,21 +241,35 @@ impl CutCellGeometry {
                 fields.volumes[i] += patch.area[d] * (patch.center[d] - (p[d] as f64 + 0.5));
             }
             Ok(())
-        })?;
+        };
+        let (volume, centroid) = match spanning_axis {
+            Some(axis) => prism::integrate(mesh, grid, &scale, axis, emit),
+            None => clipping::integrate(mesh, &scale, emit),
+        }?;
         fields.solid_centroid_m = scale.world(centroid);
         fields.solid_volume_m3 = volume * grid.cell_volume();
         if !fields.solid_volume_m3.is_normal() {
             return Err(CutCellError::InsufficientPrecision);
         }
         fields.finish(&scale, &cells, volume, &mut budget)?;
+        let pair_peak = if spanning_axis.is_some() {
+            fields.index_prism_pairs(&mut budget)?
+        } else {
+            0
+        };
         fields.check_connectivity(&mut cells, &mut budget)?;
-        fields.construction_bytes = budget.used.max(validation_bytes);
+        fields.construction_bytes = budget.used.max(validation_bytes).max(pair_peak);
         Ok(Self(Arc::new(fields)))
     }
 
     /// Original indexed triangles in metres, including their admission policy.
     pub fn source_mesh(&self) -> &CollisionMesh {
         &self.0.source
+    }
+
+    /// Axis along which the solid continues through both periodic faces.
+    pub fn spanning_axis(&self) -> Option<Axis> {
+        self.0.spanning_axis
     }
 
     /// Peak managed array charge during construction, excluding borrowed inputs.
@@ -233,6 +290,14 @@ impl CutCellGeometry {
     }
     pub fn walls(&self) -> &[CutCellWall] {
         &self.0.walls
+    }
+    pub(crate) fn prism_pair(&self, cell: usize) -> Option<[&CutCellWall; 2]> {
+        let walls = self.walls();
+        let pairs = &self.0.prism_pairs;
+        let i = pairs
+            .binary_search_by_key(&cell, |p| walls[p[0] as usize].cell)
+            .ok()?;
+        Some(pairs[i].map(|k| &walls[k as usize]))
     }
     pub fn solid_volume_m3(&self) -> f64 {
         self.0.solid_volume_m3
@@ -256,6 +321,7 @@ impl CutCellGeometry {
         (self.0.volumes.capacity() + self.0.areas.iter().map(Vec::capacity).sum::<usize>())
             * size_of::<f64>()
             + self.0.walls.capacity() * size_of::<CutCellWall>()
+            + self.0.prism_pairs.capacity() * size_of::<[u32; 2]>()
             + self.0.dry.capacity() * size_of::<u32>()
             + self.0.source.allocated_bytes()
     }
@@ -328,6 +394,23 @@ fn aperture(raw: f64) -> Result<f64, CutCellError> {
 }
 
 impl Fields {
+    fn index_prism_pairs(&mut self, budget: &mut Budget) -> Result<usize, CutCellError> {
+        let count = u32::try_from(self.walls.len()).map_err(|_| CutCellError::CapacityOverflow)?;
+        let mut ids = Vec::new();
+        budget.reserve(&mut ids, self.walls.len())?;
+        ids.extend(0..count);
+        let cell = |&id: &u32| self.walls[id as usize].cell;
+        ids.sort_unstable_by_key(cell);
+        for group in ids.chunk_by(|a, b| cell(a) == cell(b)) {
+            if let &[a, b] = group {
+                budget.push(&mut self.prism_pairs, [a.min(b), a.max(b)])?;
+            }
+        }
+        let peak = budget.used;
+        budget.used -= ids.capacity() * size_of::<u32>();
+        Ok(peak)
+    }
+
     fn finish(
         &mut self,
         scale: &Scale,
@@ -345,6 +428,9 @@ impl Fields {
             let p = coordinate(grid.counts(), i);
             let mut moment = -self.volumes[i];
             for axis in Axis::ALL {
+                if self.spanning_axis == Some(axis) {
+                    continue;
+                }
                 let d = axis.index();
                 let lo = grid.face_unchecked(axis, p);
                 let mut next = p;
@@ -370,9 +456,25 @@ impl Fields {
                 }
                 moment += 0.5 * (areas[lo] + areas[hi]);
             }
-            // Divergence theorem for (x - cell_center) / 3. Wall normals
-            // point out of the solid and hence into the integrated fluid.
-            let fraction = aperture(moment / 3.0)?;
+            // Apply the divergence theorem in the cross-section for an
+            // extrusion. Its wet fraction also gives both span apertures,
+            // including the two copies at the periodic seam.
+            let fraction = if let Some(axis) = self.spanning_axis {
+                let fraction = aperture(moment / 2.0)?;
+                let d = axis.index();
+                let lo = grid.face_unchecked(axis, p);
+                let mut next = p;
+                next[d] += 1;
+                let hi = grid.face_unchecked(axis, next);
+                if p[d] != 0 && self.areas[d][lo] != fraction {
+                    return Err(CutCellError::InsufficientPrecision);
+                }
+                self.areas[d][lo] = fraction;
+                self.areas[d][hi] = fraction;
+                fraction
+            } else {
+                aperture(moment / 3.0)?
+            };
             if cell.interior {
                 // A point strictly on the fluid side of every local facet
                 // can see every fluid point. A ray from it cannot leave

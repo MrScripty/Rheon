@@ -2,16 +2,36 @@
 //! half-cell masses sum to 3 rho A H / 4 at a refinement ratio of two.
 use super::{Axis, Error, Simulation, State, WallBlock, checked, divide, multiply, sum};
 
+pub(super) mod matched;
+pub use matched::MatchedPressure;
 mod moment;
 mod subfaces;
+pub(super) mod transpose;
 pub(super) use moment::moments;
 pub use subfaces::SubfacePressure;
 pub(super) use subfaces::deviations;
+pub use transpose::MomentTransfer;
+
+#[derive(Clone, Copy)]
+pub(super) enum SubfaceMethod {
+    Reconstructed,
+    MassAdjoint,
+    Hydrostatic,
+    Moment { zero_mean: bool },
+    FullSpan,
+    Matched,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Offsets<'a> {
+    pub method: SubfaceMethod,
+    pub speeds: &'a [Vec<f64>; 3],
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Iterations {
     pub count: u8,
-    pub subfaces: bool,
+    pub subfaces: Option<SubfaceMethod>,
     pub balanced: bool,
 }
 
@@ -19,9 +39,35 @@ impl Iterations {
     pub fn mean(count: u8) -> Self {
         Self {
             count,
-            subfaces: false,
+            subfaces: None,
             balanced: false,
         }
+    }
+
+    pub fn matched(self) -> bool {
+        matches!(self.subfaces, Some(SubfaceMethod::Matched))
+    }
+
+    pub fn returns_moments(self) -> bool {
+        matches!(
+            self.subfaces,
+            Some(SubfaceMethod::Moment { .. } | SubfaceMethod::FullSpan | SubfaceMethod::Matched)
+        )
+    }
+
+    pub fn zero_mean(self) -> bool {
+        matches!(
+            self.subfaces,
+            Some(
+                SubfaceMethod::Moment { zero_mean: true }
+                    | SubfaceMethod::FullSpan
+                    | SubfaceMethod::Matched
+            )
+        )
+    }
+
+    pub fn offsets(self, speeds: &[Vec<f64>; 3]) -> Option<Offsets<'_>> {
+        self.subfaces.map(|method| Offsets { method, speeds })
     }
 }
 
@@ -29,18 +75,9 @@ impl Iterations {
 // the parent mean. Use one-sided differences at physical end walls.
 pub(super) fn slopes(parent: &State, pressure: &[f64], p: [usize; 3]) -> Result<[f64; 3], Error> {
     let mut result = [0.; 3];
-    for d in 0..3 {
-        let n = parent.grid.counts()[d];
-        let mut lo = p;
-        let mut hi = p;
-        if p[d] > 0 || parent.periodic.0[d] {
-            lo[d] = parent.periodic.previous(d, p[d], n);
-        }
-        if p[d] + 1 < n || parent.periodic.0[d] {
-            hi[d] = parent.periodic.next(d, p[d], n);
-        }
-        let weight = if lo == p || hi == p { 0.25 } else { 0.125 };
-        result[d] = multiply(
+    for (d, increment) in result.iter_mut().enumerate() {
+        let (lo, hi, weight) = transpose::span(parent, p, d);
+        *increment = multiply(
             weight,
             checked(
                 pressure[parent.grid.cell_unchecked(hi)] - pressure[parent.grid.cell_unchecked(lo)],
@@ -50,11 +87,29 @@ pub(super) fn slopes(parent: &State, pressure: &[f64], p: [usize; 3]) -> Result<
     Ok(result)
 }
 
+/// Pressure impulse on the shared normal velocity averaged over each
+/// coarse tile. All three components are signed in world coordinates.
+/// Only the two half volumes adjacent to the interface contribute.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NormalPressure {
+    /// Time integral of fine mean minus exterior pressure acting
+    /// outward from the fine region, with aligned pressure gauges, N·s.
+    pub target_ns: [f64; 3],
+    /// Parent pressure impulse on the shared dual mass plus the
+    /// represented predictor correction, N·s. Excludes flux closure.
+    pub applied_ns: [f64; 3],
+    /// Missing impulse on each tile times its final mean velocity, J.
+    /// Excludes within-tile variation and tangential transfers.
+    pub residual_work_j: f64,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Residual {
     pub maximum: f64,
     pub rms: f64,
     pub impulse: [f64; 3],
+    pub normal: NormalPressure,
+    pub matched: Option<MatchedPressure>,
     pub work: f64,
     pub subfaces: Option<SubfacePressure>,
 }
@@ -64,6 +119,7 @@ struct Tile {
     face: usize,
     exterior: [usize; 3],
     signed_area: f64,
+    coarse_jump: f64,
     jump: f64,
     children: [[usize; 3]; 4],
     deviation: [f64; 4],
@@ -127,6 +183,7 @@ impl<'a> Pressures<'a> {
                 face: i,
                 exterior: if high { p } else { left },
                 signed_area: if high { area } else { -area },
+                coarse_jump: inside - outside,
                 jump,
                 children,
                 deviation: values.map(|v| v - mean),
@@ -134,12 +191,8 @@ impl<'a> Pressures<'a> {
         })
     }
 
-    fn corrections(
-        &self,
-        mut visit: impl FnMut(Tile, f64) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    fn offset(&self) -> Result<f64, Error> {
         let h = self.parent.grid.spacing();
-        let rho = self.rho;
         // A child with no pressure opening has a free additive constant.
         // Align just that one mode by zeroing net correction flux, with
         // conductances proportional to area / normal spacing.
@@ -154,6 +207,16 @@ impl<'a> Pressures<'a> {
                 Ok(())
             })?;
         }
+        Ok(offset)
+    }
+
+    fn corrections(
+        &self,
+        mut visit: impl FnMut(Tile, f64) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let h = self.parent.grid.spacing();
+        let rho = self.rho;
+        let offset = self.offset()?;
         self.visit(|tile| {
             let scale = divide(self.dt, multiply(0.75 * rho, h[tile.axis.index()])?)?;
             let target = multiply(
@@ -163,6 +226,12 @@ impl<'a> Pressures<'a> {
             visit(tile, target)
         })
     }
+}
+
+// A sealed fine level can still cover physical wall segments. Use the
+// same pressure reference there and on the artificial interface.
+pub(super) fn fine_offset(parent: &State, fine: &State, block: WallBlock) -> Result<f64, Error> {
+    Pressures::new(parent, &parent.pressure, fine, block, 1.).offset()
 }
 
 // Only shared viscosity with independent offsets can change the
@@ -199,10 +268,10 @@ pub(super) fn update(
     block: WallBlock,
     dt: f64,
     pass: u8,
-    subfaces: bool,
+    subfaces: Option<SubfaceMethod>,
 ) -> Result<f64, Error> {
     let applied = parent.transport.pressure_scratch();
-    let mut offsets = subfaces.then(|| child.transport.subface_scratch());
+    let (start, dest) = child.transport.subface_scratch();
     let mut maximum = 0_f64;
     let pressures = Pressures::new(
         &parent.state,
@@ -225,8 +294,10 @@ pub(super) fn update(
         applied[d][i] = checked(previous + delta)?;
         velocity[d][i] = after;
         maximum = maximum.max(delta.abs());
-        if let Some((start, dest)) = offsets.as_mut() {
-            pressures.subfaces(&tile, start)?.update(dest)?;
+        if let Some(method) = subfaces {
+            pressures
+                .subfaces(&tile, start, method, parent.config.gravity)?
+                .update(dest)?;
         }
         Ok(())
     })?;
@@ -240,6 +311,7 @@ pub(super) fn residual(
     dt: f64,
     iterations: Iterations,
     adjustment: Option<f64>,
+    cancelled: &mut impl FnMut(super::Stage) -> bool,
 ) -> Result<Residual, Error> {
     let applied = parent.transport.pressure_scratch();
     let pressures = Pressures::new(
@@ -253,27 +325,35 @@ pub(super) fn residual(
     let mut area = 0.;
     let mut squares = 0.;
     let mut impulse = [0.; 3];
+    let mut normal = NormalPressure::default();
     let mut work = 0.;
-    let mut subfaces = iterations.subfaces.then(subfaces::Audit::default);
+    let mut subfaces = iterations
+        .subfaces
+        .map(|method| (method, subfaces::Audit::default()));
     // The final projection consumed the last iterate. Reuse those faces
     // to measure the pressure residual along admissible variations.
     let (start, raw) = child.transport.subface_scratch();
     pressures.corrections(|tile, target| {
         let (d, i, a) = (tile.axis.index(), tile.face, tile.signed_area.abs());
-        let r = checked(
-            target
-                - if iterations.count > 0 {
-                    applied[d][i]
-                } else {
-                    0.
-                },
-        )?;
+        let correction = if iterations.count > 0 {
+            applied[d][i]
+        } else {
+            0.
+        };
+        let r = checked(target - correction)?;
         let mass = multiply(
             0.75 * pressures.rho,
             multiply(a, pressures.parent.grid.spacing()[d])?,
         )?;
         let missing = multiply(mass, r)?;
         impulse[d] = checked(impulse[d] + missing)?;
+        // target and correction are changes relative to the usual
+        // parent projection, which acts on 3/4 of a parent dual mass.
+        let base = multiply(multiply(0.75 * dt, tile.signed_area)?, tile.coarse_jump)?;
+        normal.target_ns[d] =
+            checked(normal.target_ns[d] + checked(base + multiply(mass, target)?)?)?;
+        normal.applied_ns[d] =
+            checked(normal.applied_ns[d] + checked(base + multiply(mass, correction)?)?)?;
         // Integrate p u using the actual subface speeds. Matching the
         // mean force leaves work from fluctuations within each tile.
         let fine = pressures.fine;
@@ -281,6 +361,7 @@ pub(super) fn residual(
             .children
             .map(|q| fine.velocity(tile.axis)[fine.grid.face_unchecked(tile.axis, q)]);
         let mean = sum(speed.into_iter().map(|u| 0.25 * u))?;
+        normal.residual_work_j = checked(normal.residual_work_j + multiply(missing, mean)?)?;
         let covariance = sum(speed
             .into_iter()
             .zip(tile.deviation)
@@ -288,8 +369,8 @@ pub(super) fn residual(
         work = checked(
             work + multiply(missing, mean)? + multiply(dt * tile.signed_area, covariance)?,
         )?;
-        if let Some(audit) = &mut subfaces {
-            let sample = pressures.subfaces(&tile, start)?;
+        if let Some((method, audit)) = &mut subfaces {
+            let sample = pressures.subfaces(&tile, start, *method, parent.config.gravity)?;
             audit.add(&sample, mass, a)?;
             if iterations.balanced {
                 sample.store_residual(raw);
@@ -304,16 +385,40 @@ pub(super) fn residual(
         .balanced
         .then(|| moment::free_rms(block, pressures.fine, raw, area))
         .transpose()?;
-    let subfaces = subfaces
-        .map(|audit| audit.finish(area, adjustment, free))
+    let mut subfaces = subfaces
+        .map(|(_, audit)| audit.finish(area, adjustment, free))
         .transpose()?;
-    if let Some(report) = subfaces {
+    if let Some(report) = &mut subfaces {
         work = checked(work - report.applied_work_j)?;
+        if iterations.returns_moments() {
+            let paired = checked(work - report.coarse_deviation_work_j)?;
+            let transfer =
+                transpose::audit(&pressures, applied, &parent.candidate.velocity, paired)?;
+            work = checked(work - transfer.staggered_work_j)?;
+            report.moment_transfer = Some(transfer);
+        }
     }
+    let matched = if iterations.matched() {
+        let correction = matched::audit(parent, &child.candidate, block, cancelled)?;
+        work = checked(work - correction.stored_work_j)?;
+        let moment = subfaces
+            .as_mut()
+            .and_then(|s| s.moment_transfer.as_mut())
+            .ok_or(Error::UnsupportedPeriodicFlow)?;
+        moment.paired_residual_j = checked(
+            moment.paired_residual_j
+                + checked(correction.target_work_j - correction.paired_work_j)?,
+        )?;
+        Some(correction)
+    } else {
+        None
+    };
     Ok(Residual {
+        matched,
         maximum,
         rms: divide(squares, area)?.sqrt(),
         impulse,
+        normal,
         work,
         subfaces,
     })

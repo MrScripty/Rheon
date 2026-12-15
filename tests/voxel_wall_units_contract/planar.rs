@@ -30,6 +30,78 @@ fn assert_default_samples(state: &State) {
     }
 }
 
+fn planar_model(averaged: bool) -> Simulation {
+    let mut sim = model(1., 0.01);
+    if averaged {
+        sim.enable_averaged_wall_traction().unwrap();
+    } else {
+        sim.enable_planar_wall_traction().unwrap();
+    }
+    sim
+}
+
+fn assert_selected_rule(state: &State, averaged: bool) {
+    assert!(state.uses_planar_wall_traction());
+    assert_eq!(state.uses_averaged_wall_traction(), averaged);
+    let cut = state.cut_cell_geometry().unwrap();
+    let mut found = false;
+    for row in state.cut_wall_units() {
+        let units = row.unwrap();
+        if let CutWallStencil::PlanarBlend { cut_weight } = units.stencil {
+            found = true;
+            if averaged {
+                let grid = state.geometry();
+                let normal = units
+                    .wall
+                    .area_vector_m2
+                    .iter()
+                    .position(|&v| v != 0.)
+                    .unwrap();
+                let wet = cut.fluid_volumes()[units.wall.cell] / grid.cell_volume();
+                close(cut_weight, wet);
+                close(
+                    units.normal_distance_m,
+                    0.5 * (1. + wet * (1. - wet)) * grid.spacing()[normal],
+                );
+            }
+        }
+    }
+    assert!(found);
+}
+
+#[test]
+fn averaged_traction_excludes_strips_and_only_switches_before_the_first_step() {
+    let mut sim = planar_model(true);
+    let bytes = sim.allocated_bytes();
+    assert_eq!(
+        sim.enable_edge_wall_strips(4),
+        Err(Error::UnsupportedWallStrips)
+    );
+    assert_eq!(sim.allocated_bytes(), bytes);
+    assert!(!sim.state().uses_wall_strips());
+    assert_selected_rule(sim.state(), true);
+    sim.enable_planar_wall_traction().unwrap();
+    assert_selected_rule(sim.state(), false);
+    sim.enable_edge_wall_strips(4).unwrap();
+    let columns = sim.wall_strip_columns();
+    assert!(columns > 0);
+    assert_eq!(
+        sim.enable_averaged_wall_traction(),
+        Err(Error::UnsupportedPlanarTraction)
+    );
+    assert_eq!(sim.wall_strip_columns(), columns);
+    assert!(sim.state().uses_wall_strips());
+    assert!(!sim.state().uses_averaged_wall_traction());
+
+    let mut advanced = planar_model(false);
+    advanced.step(0.002, |_| false).unwrap();
+    assert_eq!(
+        advanced.enable_averaged_wall_traction(),
+        Err(Error::UnsupportedPlanarTraction)
+    );
+    assert_selected_rule(advanced.state(), false);
+}
+
 #[test]
 fn planar_requires_fresh_cuts_and_falls_back_for_mixed_and_inviscid_patches() {
     let mut sim = model(1., 0.01);
@@ -118,6 +190,9 @@ fn effective_distance_drives_wall_units_on_both_sides_of_the_solid() {
                 close(u.sample_distance_m, u.normal_distance_m);
             }
             CutWallStencil::FullCell => close(u.sample_distance_m, u.normal_distance_m),
+            CutWallStencil::PrismAperture { .. } | CutWallStencil::PrismWedge { .. } => {
+                panic!("unexpected prism stencil")
+            }
         }
     }
     assert_eq!(found, [true; 3]);
@@ -125,65 +200,62 @@ fn effective_distance_drives_wall_units_on_both_sides_of_the_solid() {
 
 #[test]
 fn adaptive_half_steps_use_the_selected_traction_after_cancellation() {
-    let build = || {
-        let mut sim = model(1., 0.01);
-        sim.enable_planar_wall_traction().unwrap();
-        sim
-    };
-    let mut uniform = build();
-    let mut adaptive = AdaptiveCutCells::new(
-        build(),
-        TemporalTolerance {
-            phase_m3: 1.,
-            speed_m_s: 1.,
-            force_n: 1.,
-            torque_n_m: 1.,
-        },
-    )
-    .unwrap();
-    for _ in 0..2 {
-        assert!(matches!(
-            adaptive.step(0.002, |stage| stage == Stage::BeforeCommit),
-            Err(Error::Cancelled)
-        ));
-        let report = adaptive.step(0.002, |_| false).unwrap();
-        for half in report.halves {
-            uniform.step(half.dt, |_| false).unwrap();
-        }
-        assert!(adaptive.state().uses_planar_wall_traction());
-        assert_eq!(adaptive.state().pressure(), uniform.state().pressure());
-        for axis in [Axis::X, Axis::Y, Axis::Z] {
-            assert_eq!(
-                adaptive.state().velocity(axis),
-                uniform.state().velocity(axis)
-            );
+    for averaged in [false, true] {
+        let mut uniform = planar_model(averaged);
+        let mut adaptive = AdaptiveCutCells::new(
+            planar_model(averaged),
+            TemporalTolerance {
+                phase_m3: 1.,
+                speed_m_s: 1.,
+                force_n: 1.,
+                torque_n_m: 1.,
+            },
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let generation = adaptive.state().generation();
+            assert!(matches!(
+                adaptive.step(0.002, |stage| stage == Stage::BeforeCommit),
+                Err(Error::Cancelled)
+            ));
+            assert_eq!(adaptive.state().generation(), generation);
+            assert_selected_rule(adaptive.state(), averaged);
+            let report = adaptive.step(0.002, |_| false).unwrap();
+            for half in report.halves {
+                let control = uniform.step(half.dt, |_| false).unwrap();
+                assert_eq!(half.solid_load, control.solid_load);
+            }
+            assert_selected_rule(adaptive.state(), averaged);
+            assert_eq!(adaptive.state().pressure(), uniform.state().pressure());
+            for axis in [Axis::X, Axis::Y, Axis::Z] {
+                assert_eq!(
+                    adaptive.state().velocity(axis),
+                    uniform.state().velocity(axis)
+                );
+            }
         }
     }
 }
 
 #[test]
 fn child_replacement_and_retry_keep_the_parent_wall_operator() {
-    let mut sim = model(1., 0.01);
-    sim.enable_planar_wall_traction().unwrap();
-    let mut flow = RefinedCutCells::new(sim, 2, 0).unwrap();
-    flow.enable_adaptive_growth(4, 1e-12).unwrap();
-    let initial = flow.block();
-    flow.step(0.002, |_| false).unwrap();
-    assert!(matches!(
-        flow.step(0.002, |stage| stage == Stage::BeforeCommit),
-        Err(Error::Cancelled)
-    ));
-    assert_eq!(initial, flow.block());
-    assert!(flow.fine().uses_planar_wall_traction());
-    flow.step(0.002, |_| false).unwrap();
-    assert_ne!(initial, flow.block());
-    for state in [flow.coarse(), flow.fine()] {
-        assert!(state.uses_planar_wall_traction());
-        assert!(
-            state
-                .cut_wall_units()
-                .any(|u| matches!(u.unwrap().stencil, CutWallStencil::PlanarBlend { .. }))
-        );
+    for averaged in [false, true] {
+        let sim = planar_model(averaged);
+        let mut flow = RefinedCutCells::new(sim, 2, 0).unwrap();
+        flow.enable_adaptive_growth(4, 1e-12).unwrap();
+        let initial = flow.block();
+        flow.step(0.002, |_| false).unwrap();
+        assert!(matches!(
+            flow.step(0.002, |stage| stage == Stage::BeforeCommit),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(initial, flow.block());
+        assert_selected_rule(flow.fine(), averaged);
+        flow.step(0.002, |_| false).unwrap();
+        assert_ne!(initial, flow.block());
+        for state in [flow.coarse(), flow.fine()] {
+            assert_selected_rule(state, averaged);
+        }
     }
 }
 

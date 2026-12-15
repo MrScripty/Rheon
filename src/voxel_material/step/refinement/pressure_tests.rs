@@ -241,6 +241,8 @@ fn audit(flow: &RefinedCutCells, r: &RefinedStepReport, control: Option<&Refined
     let mut square = 0.;
     let mut area = 0.;
     let mut impulse = [0.; 3];
+    let mut desired = [0.; 3];
+    let mut received = [0.; 3];
     let mut work = 0.;
     let mut uniform_work = 0.;
     for (i, t) in samples.into_iter().enumerate() {
@@ -265,6 +267,8 @@ fn audit(flow: &RefinedCutCells, r: &RefinedStepReport, control: Option<&Refined
         // before subtracting the pressure impulse already delivered.
         let scale = t.sign * dt * t.area;
         let delivered = 0.75 * RHO * t.width * t.area * (t.u - predictor);
+        desired[t.normal] += scale * (t.fine + gauge - t.exterior);
+        received[t.normal] += delivered;
         let delta = scale * (t.fine + gauge - t.exterior) - delivered;
         impulse[t.normal] += delta;
         work += scale * (t.fine_power_per_area + (gauge - t.exterior) * t.fine_speed)
@@ -278,6 +282,12 @@ fn audit(flow: &RefinedCutCells, r: &RefinedStepReport, control: Option<&Refined
     let actual = r.pressure_residual_rms_m_s.unwrap();
     let peak = r.pressure_residual_max_m_s.unwrap();
     let measured = r.pressure_impulse_residual_ns.unwrap();
+    let normal = r.normal_pressure.unwrap();
+    for d in 0..3 {
+        assert!((normal.target_ns[d] - desired[d]).abs() < 2e-15);
+        assert!((normal.applied_ns[d] - received[d]).abs() < 2e-15);
+    }
+    assert!((normal.residual_work_j - uniform_work).abs() < 2e-17);
     for (actual, expected) in measured.into_iter().zip(impulse) {
         assert!(
             (actual - expected).abs() < 2e-15,
@@ -402,6 +412,10 @@ fn pressure_passes_run_at_rest_and_skip_full_domain_coverage() {
     assert_eq!(r.pressure_residual_max_m_s, Some(0.));
     assert_eq!(r.pressure_residual_rms_m_s, Some(0.));
     assert_eq!(r.pressure_impulse_residual_ns, Some([0.; 3]));
+    let mean = r.normal_pressure.unwrap();
+    assert_eq!(mean.target_ns, [0.; 3]);
+    assert_eq!(mean.applied_ns, [0.; 3]);
+    assert_eq!(mean.residual_work_j, 0.);
     assert_eq!(r.pressure_work_residual_j, Some(0.));
     let mut full = scene(Setup::Full, PressureBackend::Multigrid);
     full.enable_two_way_with_pressure_passes(2, 2, 3);
@@ -410,6 +424,7 @@ fn pressure_passes_run_at_rest_and_skip_full_domain_coverage() {
     assert_eq!(r.pressure_residual_max_m_s, None);
     assert_eq!(r.pressure_residual_rms_m_s, None);
     assert_eq!(r.pressure_impulse_residual_ns, None);
+    assert!(r.normal_pressure.is_none());
     assert_eq!(r.pressure_work_residual_j, None);
 }
 

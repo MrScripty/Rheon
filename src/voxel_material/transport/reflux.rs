@@ -3,10 +3,22 @@
 //! Each transfer uses the same stage source on both sides. We correct
 //! the stage destination before the next stage, viscosity or pressure.
 use super::{
-    Axis, COURANT_LIMIT, CenteredSamples, MomentumStage, VoxelMaterialError as Error, checked,
-    divide, face_mass, momentum_product, multiply, stages::Update,
+    Axis, COURANT_LIMIT, CenteredSamples, CompositeImpulse, MomentumStage,
+    VoxelMaterialError as Error, checked, divide, face_mass, impulse::stage_interval,
+    momentum_product, multiply, stages::Update,
 };
 use crate::voxel_material::WallBlock;
+
+mod cycle;
+mod trace;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::voxel_material) enum InterfaceAdvection {
+    #[default]
+    Standard,
+    Affine,
+    Skew,
+    Cycle,
+}
 
 type Point = [usize; 3];
 
@@ -166,15 +178,18 @@ fn at_end(i: usize, size: usize, high: bool) -> bool {
     if high { i + 1 == size } else { i == 0 }
 }
 
-struct Pair<'a, 'b> {
+struct Pair<'a, 'b, 'c> {
     coarse: Update<'a>,
     fine: Update<'b>,
     block: WallBlock,
+    trace: InterfaceAdvection,
     dt: f64,
     stage_dt: f64,
+    audit: Option<&'c mut CompositeImpulse>,
+    interval: f64,
 }
 
-impl Pair<'_, '_> {
+impl Pair<'_, '_, '_> {
     // Split each fine primal tile into halves, matching its low and high
     // tangential endpoints to the corresponding endpoints on the parent.
     // Each parent endpoint receives half the total rate, even on a slope.
@@ -231,7 +246,13 @@ impl Pair<'_, '_> {
                     .periodic
                     .canonical_face(t, r[t] + end, counts[t]);
                 let inner = Face(a, r);
-                let shared = self.shared_speed(outer, inner, rate);
+                let shared = match self.trace {
+                    InterfaceAdvection::Standard => self.shared_speed(outer, inner, rate),
+                    InterfaceAdvection::Affine => self.affine_speed(b, outer, inner)?,
+                    InterfaceAdvection::Skew | InterfaceAdvection::Cycle => {
+                        self.skew_speed(side, outer, inner, rate)?
+                    }
+                };
                 rates.add(-rate, shared)?;
                 if !self.fine.state.face_active(a, r) {
                     continue;
@@ -241,6 +262,17 @@ impl Pair<'_, '_> {
                 let old = self.fine.state.velocity(a)[self.fine.index(inner)];
                 let mass = self.fine.mass(inner)?;
                 let diff = momentum_product(rate, checked(old - shared)?)?;
+                if let Some(audit) = self.audit.as_deref_mut() {
+                    let transfer = momentum_product(self.interval, diff)?;
+                    audit.exchange(t, transfer, transfer)?;
+                    if !active {
+                        // Along a physical inlet or wall a coarse endpoint
+                        // also overlaps the first free fine sample. Only
+                        // that sample receives this half-tile transfer.
+                        let incoming = momentum_product(-rate, shared)?;
+                        audit.constrained_end(t, momentum_product(self.interval, incoming)?)?;
+                    }
+                }
                 self.fine
                     .correct(inner, momentum_product(self.stage_dt, diff)?, mass)?;
                 let out = self.fine.outgoing(inner, None)?;
@@ -255,7 +287,11 @@ impl Pair<'_, '_> {
                 self.coarse.trace(outer, inside, old_rate)?,
             )?;
             let mass = self.coarse.mass(outer)?;
-            let impulse = momentum_product(self.stage_dt, checked(old - rates.momentum)?)?;
+            let change = checked(old - rates.momentum)?;
+            if let Some(audit) = self.audit.as_deref_mut() {
+                audit.exchange(t, momentum_product(self.interval, change)?, 0.)?;
+            }
+            let impulse = momentum_product(self.stage_dt, change)?;
             self.coarse.correct(outer, impulse, mass)?;
             let out = self
                 .coarse
@@ -274,6 +310,8 @@ impl Pair<'_, '_> {
         let face = Face(a, p);
         let mut old = Rates::default();
         let mut new = Rates::default();
+        let mut outer_end = Rates::default();
+        let mut inner_end = Rates::default();
         for b in Axis::ALL {
             let d = b.index();
             for upper in [false, true] {
@@ -284,6 +322,20 @@ impl Pair<'_, '_> {
                 if a == b {
                     if high == upper {
                         new.add(edge.sign() * native, speed)?;
+                        // The adjacent coarse velocity may itself be an
+                        // imposed inlet or wall when only one layer remains.
+                        if self.audit.is_some()
+                            && let Some(q) = self.coarse.fluxes.momentum_neighbor(
+                                self.coarse.state,
+                                a,
+                                p,
+                                a,
+                                upper,
+                            )
+                            && !self.coarse.state.face_active(a, q)
+                        {
+                            outer_end.add(edge.sign() * native, speed)?;
+                        }
                     } else {
                         // Match the four active fine faces one fine cell
                         // inward, using their own outgoing traces.
@@ -300,7 +352,14 @@ impl Pair<'_, '_> {
                 outside[t] -= usize::from(!high);
                 outside[d] += usize::from(upper);
                 let rate = 0.5 * self.coarse.primal(b, outside);
-                new.add(edge.sign() * rate, self.coarse.trace(face, edge, rate)?)?;
+                let speed = self.coarse.trace(face, edge, rate)?;
+                new.add(edge.sign() * rate, speed)?;
+                let physical = self.audit.is_some()
+                    && !self.coarse.state.periodic.0[d]
+                    && at_end(p[d], self.coarse.state.grid.counts()[d], upper);
+                if physical {
+                    outer_end.add(edge.sign() * rate, speed)?;
+                }
 
                 // Only the two fine subfaces on this perimeter contribute.
                 // Interior transfers between subfaces of this same tile cancel.
@@ -325,11 +384,30 @@ impl Pair<'_, '_> {
                         self.fine.trace(Face(a, q), edge, rate)?
                     };
                     new.add(edge.sign() * rate, speed)?;
+                    if physical {
+                        inner_end.add(edge.sign() * rate, speed)?;
+                    }
                 }
             }
         }
         let mass = multiply(0.75, self.coarse.mass(face)?)?;
         self.coarse.check_courant(self.dt, new.outgoing, mass)?;
+        if let Some(audit) = self.audit.as_deref_mut() {
+            // The native normal row was excluded on both grids. The four
+            // fine half-cells receive 1/3 of this combined row's impulse.
+            // Attribute physical perimeter fluxes directly to their own
+            // half-cells before computing the artificial exchange.
+            let physical = checked(outer_end.momentum + inner_end.momentum)?;
+            let total = checked(physical - new.momentum)?;
+            let fine = checked(inner_end.momentum - new.momentum / 3.)?;
+            audit.exterior[t] =
+                checked(audit.exterior[t] - momentum_product(self.interval, physical)?)?;
+            audit.exchange(
+                t,
+                momentum_product(self.interval, total)?,
+                momentum_product(self.interval, fine)?,
+            )?;
+        }
         let replacement = checked(0.75 * old.momentum - new.momentum)?;
         self.coarse
             .correct(face, momentum_product(self.stage_dt, replacement)?, mass)
@@ -369,8 +447,10 @@ pub(super) fn couple(
     coarse: Update<'_>,
     fine: Update<'_>,
     block: WallBlock,
+    trace: InterfaceAdvection,
     dt: f64,
     cancel: &mut impl FnMut() -> bool,
+    audit: Option<&mut CompositeImpulse>,
 ) -> Result<(), Error> {
     use MomentumStage::*;
     let weight = match coarse.stage {
@@ -380,9 +460,12 @@ pub(super) fn couple(
         CenteredFinal(_) => 2. / 3.,
     };
     let mut pair = Pair {
+        interval: stage_interval(coarse.stage, dt),
+        audit,
         coarse,
         fine,
         block,
+        trace,
         dt,
         stage_dt: multiply(dt, weight)?,
     };
@@ -394,6 +477,9 @@ pub(super) fn couple(
         count += 1;
         pair.tile(axis, p, children)
     })?;
+    if trace == InterfaceAdvection::Cycle {
+        pair.coarse_cycles(cancel)?;
+    }
     for a in Axis::ALL {
         for update in [&mut pair.coarse, &mut pair.fine] {
             update

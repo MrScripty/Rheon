@@ -1,5 +1,8 @@
 //! Pressure-aware restriction of a homogeneous, stationary MAC predictor.
-use super::{Axis, Error, Simulation, Stage, State, WallBlock, checked, divide, multiply, sum};
+use super::{
+    Axis, Error, Interface, Simulation, Stage, State, WallBlock, checked, divide, multiply,
+    pressure::Iterations, sum,
+};
 use crate::voxel_material::MomentumTransport;
 
 fn left(state: &State, face: [usize; 3], d: usize) -> usize {
@@ -57,7 +60,7 @@ pub(super) fn restrict(
     block: WallBlock,
     dt: f64,
     passes: u8,
-    iterations: super::pressure::Iterations,
+    iterations: Iterations,
     cancelled: &mut impl FnMut(Stage) -> bool,
 ) -> Result<f64, Error> {
     let fine = FinePredictor {
@@ -73,11 +76,18 @@ pub(super) fn restrict(
             child,
             block,
             dt,
-            Pass::Interior {
-                subfaces: iterations.subfaces,
-            },
-            iterations.balanced,
+            Pass::Interior,
+            iterations,
             cancelled,
+        )?);
+    }
+    if iterations.matched() {
+        super::pressure::matched::prepare(parent)?;
+    }
+    let moment = iterations.returns_moments();
+    if moment {
+        maximum = maximum.max(super::pressure::transpose::apply(
+            parent, child, block, iterations, true,
         )?);
     }
     for pass in 0..iterations.count {
@@ -86,13 +96,18 @@ pub(super) fn restrict(
             child,
             block,
             dt,
-            Pass::Pressure {
-                index: pass,
-                subfaces: iterations.subfaces,
-            },
-            iterations.balanced,
+            Pass::Pressure(pass),
+            iterations,
             cancelled,
         )?);
+        if moment {
+            maximum = maximum.max(super::pressure::transpose::apply(
+                parent, child, block, iterations, false,
+            )?);
+        }
+        if iterations.matched() {
+            maximum = maximum.max(super::pressure::matched::apply(parent, block, cancelled)?);
+        }
     }
     Ok(maximum)
 }
@@ -100,8 +115,8 @@ pub(super) fn restrict(
 enum Pass {
     InitialInterior,
     InitialVelocity,
-    Interior { subfaces: bool },
-    Pressure { index: u8, subfaces: bool },
+    Interior,
+    Pressure(u8),
 }
 
 pub(super) fn initialize(
@@ -114,6 +129,11 @@ pub(super) fn initialize(
 ) -> Result<(), Error> {
     // Both interior predictors already vanish, so a preliminary
     // restriction is unnecessary. Unit time scales the potential only.
+    // Initial moment balancing uses equal weights for every method.
+    let initial = Iterations {
+        balanced,
+        ..Iterations::mean(0)
+    };
     for _ in 0..passes {
         exchange(
             parent,
@@ -121,7 +141,7 @@ pub(super) fn initialize(
             block,
             1.,
             Pass::InitialInterior,
-            balanced,
+            initial,
             cancelled,
         )?;
     }
@@ -131,7 +151,7 @@ pub(super) fn initialize(
         block,
         1.,
         Pass::InitialVelocity,
-        balanced,
+        initial,
         cancelled,
     )?;
     Ok(())
@@ -145,7 +165,7 @@ fn exchange(
     block: WallBlock,
     dt: f64,
     pass: Pass,
-    balanced: bool,
+    iterations: Iterations,
     cancelled: &mut impl FnMut(Stage) -> bool,
 ) -> Result<f64, Error> {
     let incremental = parent.momentum_transport() == MomentumTransport::Incremental;
@@ -166,18 +186,13 @@ fn exchange(
     )?;
     // Initial offsets are seeded once per attempt. Interior refresh
     // uses the same offsets until the first pressure update.
-    let speeds = match pass {
-        Pass::Interior { subfaces: true } | Pass::Pressure { subfaces: true, .. } => {
-            Some(&*child.transport.pressure_scratch())
-        }
-        _ => None,
-    };
+    let offsets = iterations.offsets(child.transport.pressure_scratch());
     super::Interface {
         block,
         parent: &parent.candidate,
         flux: &parent.transport,
     }
-    .impose_offsets(&mut child.candidate, speeds, balanced)?;
+    .impose_offsets(&mut child.candidate, offsets, iterations.balanced)?;
     let inner = child.projection.project_with_face_pressure(
         &child.candidate,
         child.candidate.velocity.each_ref().map(Vec::as_slice),
@@ -199,9 +214,18 @@ fn exchange(
         .check(&child.candidate, true)?;
         return Ok(0.);
     }
-    if let Pass::Pressure { index, subfaces } = pass {
+    if let Pass::Pressure(index) = pass {
         // Freeze the restricted interior predictor while matching the
         // force on the shared normals. Both solves use interval pressure.
+        if iterations.matched() {
+            super::pressure::matched::update(
+                &parent.state,
+                block,
+                parent.transport.matched_scratch()?,
+                Axis::ALL.map(|axis| outer.velocity(axis)),
+                cancelled,
+            )?;
+        }
         parent.candidate.pressure.copy_from_slice(outer.pressure());
         child.candidate.pressure.copy_from_slice(inner.pressure());
         if incremental {
@@ -213,7 +237,7 @@ fn exchange(
                 )?;
             }
         }
-        return super::pressure::update(parent, child, block, dt, index, subfaces);
+        return super::pressure::update(parent, child, block, dt, index, iterations.subfaces);
     }
     let pressure = if incremental {
         child.candidate.pressure.copy_from_slice(inner.pressure());
@@ -285,13 +309,6 @@ fn transfer(
         potential[i] = checked(mapped - pc.map_or(0., |v| v[i]))?;
     }
 
-    let cut = |s: &State| {
-        s.cut_cell_geometry()
-            .cloned()
-            .ok_or(Error::UnsupportedWallRefinement)
-    };
-    let coarse = cut(outer)?;
-    let fine = cut(inner)?;
     let mut maximum = 0_f64;
     for axis in Axis::ALL {
         let d = axis.index();
@@ -310,7 +327,7 @@ fn transfer(
             let mut rates = [0.; 4];
             for (q, rate) in block.children(axis, p).into_iter().zip(&mut rates) {
                 let j = inner.grid.face_unchecked(axis, q);
-                let area = fine.open_areas(axis)[j];
+                let area = Interface::open_area(inner, axis, j)?;
                 if area == 0. {
                     continue;
                 }
@@ -322,7 +339,10 @@ fn transfer(
                 }
                 *rate = multiply(area, u)?;
             }
-            let restricted = divide(sum(rates.into_iter())?, coarse.open_areas(axis)[i])?;
+            let restricted = divide(
+                sum(rates.into_iter())?,
+                Interface::open_area(outer, axis, i)?,
+            )?;
             let next = checked(restricted + gradient_step(outer, potential, p, d, scale)?)?;
             maximum = maximum.max(checked(next - velocity[i])?.abs());
             velocity[i] = next;

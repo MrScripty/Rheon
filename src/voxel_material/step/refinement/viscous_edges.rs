@@ -33,7 +33,7 @@ fn check(gradient: [[f64; 3]; 3], backend: PressureBackend) {
         &mut flow.parent,
         &mut flow.child,
         block,
-        false,
+        Default::default(),
         0.001,
         &mut |_| false,
     )

@@ -8,6 +8,20 @@ pub struct SolidBox {
 }
 
 impl SolidBox {
+    // Only FloorBlock can carry this shape. It has one dry panel at Y−,
+    // unlike the through-periodic box that shares its indexing routines.
+    pub(crate) fn on_floor(
+        grid: &GridGeometry,
+        lower: [usize; 3],
+        upper: [usize; 3],
+    ) -> Option<Self> {
+        (lower[1] == 0
+            && lower[0] > 0
+            && lower[2] > 0
+            && (0..3).all(|d| lower[d] < upper[d] && upper[d] < grid.counts()[d]))
+        .then_some(Self { lower, upper })
+    }
+
     /// Bounds are grid plane indices. Solid cells occupy `[lower, upper)`.
     pub fn new(
         grid: &GridGeometry,
@@ -114,16 +128,20 @@ impl SolidBox {
 
     pub(crate) fn panels<E>(
         self,
+        on_floor: bool,
         mut visit: impl FnMut(Axis, bool, [usize; 3], [usize; 3]) -> Result<(), E>,
     ) -> Result<(), E> {
         for axis in Axis::ALL {
             let d = axis.index();
-            if self.lower[d] == 0 {
+            if self.lower[d] == 0 && !on_floor {
                 continue;
             }
             let a = (d + 1) % 3;
             let b = (d + 2) % 3;
             for high in [false, true] {
+                if !high && self.lower[d] == 0 {
+                    continue;
+                }
                 for j in self.lower[b]..self.upper[b] {
                     for i in self.lower[a]..self.upper[a] {
                         let mut face = [0; 3];

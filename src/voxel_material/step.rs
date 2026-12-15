@@ -1,15 +1,37 @@
 mod adaptive;
+mod forced;
+pub use forced::{ForcedCutReport, ForcedCutSimulation, GeometricTank};
+mod aligned_wall;
+pub use aligned_wall::AlignedWallLoad;
+mod open_momentum;
+pub use open_momentum::{CutWallWork, OpenMomentum};
+mod backward_step;
+mod column_inlet;
+mod open_sst;
+pub use backward_step::BackwardStep;
+pub use open_sst::OpenSstSimulation;
+mod ramp;
+pub use ramp::OscillatingInlet;
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+pub(super) mod resident;
+mod response;
+mod strip_forcing;
+pub use response::CutPressureResponse;
 mod refinement;
-pub use refinement::{RefinedCutCells, RefinedStepReport, SubfacePressure, WallBlock};
+pub use refinement::{
+    MatchedPressure, MomentTransfer, NormalPressure, RefinedCutCells, RefinedEnergy,
+    RefinedEnergyStage, RefinedOpenMomentum, RefinedStepReport, SubfacePressure, WallBlock,
+};
 #[cfg(test)]
 mod validation;
 use super::flux_tree::FluxTree;
 use super::solid_load::solid_load;
 use super::solid_motion::{FrameUpdate, MotionWorkspace, TranslationInputs, shift_predictor};
+use super::state::PrismTraction;
 use super::thermal::ThermalWorkspace;
 use super::transport::subcycle::{LocalTransport, MAX_STEPS, small};
 use super::transport::{BinaryDiffusion, TransportWorkspace, net_open_volume, phase_volumes};
-use super::viscosity::MaterialViscosityWorkspace;
+use super::viscosity::{MaterialViscosityWorkspace, WallStrips};
 use super::{
     MaterialPair, MaterialProjectionWorkspace, MomentumTransport, NoSlipWalls, OpenBoundaries,
     PressureBackend, ProjectionReport, SolidFrame, SolidMotion, ThermalConfig, ThermalInput,
@@ -22,6 +44,28 @@ use crate::{Axis, GridGeometry, PressureSettings, SolidBox, SolidMask, solid_mas
 pub use adaptive::{AdaptiveCutCells, AdaptiveStepReport, TemporalDifference, TemporalTolerance};
 
 const MAX_STEP_ATTEMPTS: usize = 8;
+
+type ColumnPredicate<'a> = &'a mut dyn FnMut(super::WallStripFootprint) -> bool;
+
+enum StripSetup<'a> {
+    Tapered {
+        depth_m: f64,
+    },
+    Uniform {
+        edges: bool,
+        depth_m: Option<f64>,
+    },
+    Selected {
+        depth_m: f64,
+        retain: ColumnPredicate<'a>,
+    },
+    Graded {
+        depth_m: f64,
+        reduced: usize,
+        minimum: usize,
+        refine: ColumnPredicate<'a>,
+    },
+}
 
 // A provisional nested projection and the final projection must use
 // the same interval pressure, including any change of reference cell.
@@ -68,6 +112,14 @@ fn retry_timestep(dt: f64, ratio: f64, attempt: usize) -> Result<f64, VoxelMater
         return Err(VoxelMaterialError::InvalidTimeStep);
     }
     Ok(shorter)
+}
+
+// The advected predictor changes the WALE stress bound on every retry.
+// If the initial correction is still unstable, leave 5% headroom under
+// the new bound. Every trial must still pass the recomputed limit.
+fn stress_retry_ratio(number: f64, attempt: usize, modeled: bool) -> f64 {
+    let target = if modeled && attempt > 1 { 0.95 } else { 1.0 };
+    target / number
 }
 
 // A cut can make the final cell encountered much more restrictive than
@@ -212,6 +264,8 @@ pub struct VoxelMaterialStepReport {
     pub translation: Option<TranslationReport>,
     pub viscosity: ViscosityReport,
     pub projection: ProjectionReport,
+    /// Selected pressure load and its sources, when requested.
+    pub pressure_response: Option<CutPressureResponse>,
     pub phase_masses: [f64; 2],
     pub cumulative_phase_volume_budgets: [f64; 2],
 }
@@ -223,10 +277,17 @@ struct Trial {
     expected: [f64; 2],
 }
 
+enum TrialObserver<'a> {
+    Open(&'a mut open_momentum::Audit),
+    Periodic(&'a mut dyn FnMut(VoxelMaterialStage, &VoxelMaterialState)),
+    ForcedShear(&'a mut [[f64; 3]]),
+}
+
 // Predictor fields live in candidate. Nested grids can exchange them
 // before either pressure solve without a second copy of the face arrays.
 struct DiffusionInput {
     dt: f64,
+    end_time: f64,
     transport: TransportReport,
     thermal: Option<ThermalReport>,
     pressure_predictor: bool,
@@ -249,6 +310,8 @@ pub struct VoxelMaterialSimulation {
     projection: MaterialProjectionWorkspace,
     transport: TransportWorkspace,
     viscosity: MaterialViscosityWorkspace,
+    strips: Option<WallStrips>,
+    response: Option<response::Response>,
     #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
     cuda_momentum: bool,
     capillarity: Option<SurfaceTensionWorkspace>,
@@ -261,6 +324,8 @@ pub struct VoxelMaterialSimulation {
     reference_volumes: [f64; 2],
     accumulated_budgets: [f64; 2],
     report: Option<VoxelMaterialStepReport>,
+    inlet_ramp: Option<ramp::InletRamp>,
+    transport_sample: Option<VoxelMaterialState>,
     allocated_bytes: usize,
 }
 fn impose_inlets(state: &mut VoxelMaterialState) {
@@ -268,12 +333,13 @@ fn impose_inlets(state: &mut VoxelMaterialState) {
     for axis in Axis::ALL {
         let d = axis.index();
         for (side, boundary) in state.open.0[d].into_iter().enumerate() {
-            let Some(speed) = boundary.and_then(|face| face.prescribed_speed(side)) else {
+            let Some(_) = boundary.and_then(|face| face.prescribed_speed(side)) else {
                 continue;
             };
             for mut p in lower_plane(grid, d) {
                 p[d] = side * grid.counts()[d];
-                state.velocity[d][grid.face_unchecked(axis, p)] = speed;
+                state.velocity[d][grid.face_unchecked(axis, p)] =
+                    state.prescribed_normal(axis, side, p).unwrap_or(0.);
             }
         }
     }
@@ -496,6 +562,32 @@ impl VoxelMaterialSimulation {
         )
     }
 
+    /// Sealed tank with a fixed rectangular block attached to the Y− wall.
+    /// The half-open cell bounds must leave X and Z passages and a free
+    /// layer above the block. Only the five wetted sides contribute loads.
+    /// The pressure datum matters for this open set of panels.
+    pub fn new_with_floor_block(
+        grid: GridGeometry,
+        materials: MaterialPair,
+        fraction: &[f64],
+        config: VoxelMaterialConfig,
+        pressure_backend: PressureBackend,
+        lower: [usize; 3],
+        upper: [usize; 3],
+    ) -> Result<Self, VoxelMaterialError> {
+        let block = SolidBox::on_floor(&grid, lower, upper)
+            .ok_or(VoxelMaterialError::IncompatibleSolidGeometry)?;
+        Self::new_with_geometry(
+            grid,
+            materials,
+            fraction,
+            config,
+            VoxelMaterialPhysics::default(),
+            pressure_backend,
+            Some(OccupiedSolid::FloorBlock(block)),
+        )
+    }
+
     /// Run the voxel model around a full-cell immersed solid. Grid geometry
     /// must match the mask, `physics.solid_box` must be absent, and the
     /// remaining fluid must be face connected.
@@ -522,6 +614,7 @@ impl VoxelMaterialSimulation {
     /// Use fractional fluid volumes and open face areas from a fixed closed solid.
     /// Fractions are per fluid volume. Fully covered cells ignore their fraction.
     /// The body is insulated. Surface tension and body motion are unsupported.
+    /// A periodic prism must have its spanning axis enabled in `physics.periodic_axes`.
     pub fn new_with_cut_cells(
         grid: GridGeometry,
         materials: MaterialPair,
@@ -531,6 +624,12 @@ impl VoxelMaterialSimulation {
         pressure_backend: PressureBackend,
         geometry: &crate::CutCellGeometry,
     ) -> Result<Self, VoxelMaterialError> {
+        if geometry
+            .spanning_axis()
+            .is_some_and(|axis| !physics.periodic_axes[axis.index()])
+        {
+            return Err(VoxelMaterialError::IncompatibleSolidGeometry);
+        }
         if physics.solid_motion != SolidMotion::Fixed || physics.surface_tension_n_m != 0.0 {
             return Err(VoxelMaterialError::UnsupportedCutCellPhysics);
         }
@@ -627,8 +726,17 @@ impl VoxelMaterialSimulation {
         let (occupancy_bytes, fluid_count) = if let Some(ref solid) = embedded {
             let (geometry, bytes, dry) = match solid {
                 OccupiedSolid::Mask(m) => (m.geometry(), m.allocated_bytes(), m.occupied_count()),
+                OccupiedSolid::FloorBlock(block) => {
+                    let (lo, hi) = block.bounds();
+                    (&grid, 0, (0..3).map(|d| hi[d] - lo[d]).product())
+                }
                 OccupiedSolid::Cut(g) => (g.geometry(), g.allocated_bytes(), g.occupied_count()),
-                OccupiedSolid::Box(_) => return Err(VoxelMaterialError::IncompatibleSolidGeometry),
+                OccupiedSolid::Step(hi) if OccupiedSolid::step_fits(*hi, &grid, periodic_axes) => {
+                    (&grid, 0, hi.iter().product())
+                }
+                OccupiedSolid::Box(_) | OccupiedSolid::Step(_) => {
+                    return Err(VoxelMaterialError::IncompatibleSolidGeometry);
+                }
             };
             if solid_box.is_some() || geometry != &grid {
                 return Err(VoxelMaterialError::IncompatibleSolidGeometry);
@@ -811,6 +919,8 @@ impl VoxelMaterialSimulation {
             projection,
             transport,
             viscosity,
+            strips: None,
+            response: None,
             #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
             cuda_momentum: false,
             capillarity,
@@ -823,6 +933,8 @@ impl VoxelMaterialSimulation {
             reference_volumes,
             accumulated_budgets: [0.0; 2],
             report: None,
+            inlet_ramp: None,
+            transport_sample: None,
             allocated_bytes: used,
         })
     }
@@ -831,15 +943,314 @@ impl VoxelMaterialSimulation {
     /// Unsupported patches retain the full-cell stencil. Check the stencil
     /// used on each patch with [`VoxelMaterialState::cut_wall_units`].
     pub fn enable_planar_wall_traction(&mut self) -> Result<(), VoxelMaterialError> {
+        self.configure_planar_traction(false)
+    }
+
+    /// Use wet aperture averages for planar embedded shear on a fresh,
+    /// stationary cut simulation. This experimental option uses the
+    /// [planar](Self::enable_planar_wall_traction) eligibility tests.
+    /// It changes the applied forces, wall units and explicit time bound.
+    /// Other patches retain the full-cell rule. Incompatible with wall
+    /// strips. The last selection before the first step takes effect.
+    pub fn enable_averaged_wall_traction(&mut self) -> Result<(), VoxelMaterialError> {
+        self.configure_planar_traction(true)
+    }
+
+    /// Experimental transverse no-slip treatment on periodic prisms.
+    /// Use before the first step. Where the wet cross section is a
+    /// triangle, sample the two open legs directly. Axial shear retains
+    /// full-cell sampling. The explicit stability bound changes too.
+    /// Other patches keep their configured rule. Inspect coverage with
+    /// [VoxelMaterialState::cut_wall_units]. Incompatible with wall strips.
+    /// This selection disables the optional extension to corners.
+    pub fn enable_prism_aperture_traction(&mut self) -> Result<(), VoxelMaterialError> {
+        self.configure_prism_traction(PrismTraction::Triangles)
+    }
+
+    /// Extend [the prism aperture rule](Self::enable_prism_aperture_traction)
+    /// to cells with a triangular solid corner and two partial openings
+    /// at the same mean distance from the wall. At least one opening must
+    /// have a more than half wet neighbour. The smaller distances can
+    /// reduce the explicit time step. Experimental, for stationary periodic
+    /// prisms without wall strips. Select before the first step.
+    pub fn enable_prism_corner_traction(&mut self) -> Result<(), VoxelMaterialError> {
+        self.configure_prism_traction(PrismTraction::TrianglesAndCorners)
+    }
+
+    /// Extend [corner traction](Self::enable_prism_corner_traction) to
+    /// two incident wall fragments in a periodic prism cell. Both slopes
+    /// sample a shared transverse velocity when their aperture moments
+    /// permit interpolation. Other cells retain the corner rule. Experimental.
+    /// Select before the first step. Incompatible with wall strips.
+    pub fn enable_prism_wedge_traction(&mut self) -> Result<(), VoxelMaterialError> {
+        self.configure_prism_traction(PrismTraction::Wedges)
+    }
+
+    fn configure_prism_traction(&mut self, rule: PrismTraction) -> Result<(), VoxelMaterialError> {
+        if self.state.generation() != 0
+            || self
+                .state
+                .cut_cell_geometry()
+                .and_then(|c| c.spanning_axis())
+                .is_none()
+            || self.state.solid_frame().is_some()
+            || self.strips.is_some()
+        {
+            return Err(VoxelMaterialError::UnsupportedPrismTraction);
+        }
+        self.state.prism_traction = Some(rule);
+        self.candidate.prism_traction = Some(rule);
+        Ok(())
+    }
+
+    fn configure_planar_traction(&mut self, averaged: bool) -> Result<(), VoxelMaterialError> {
         if self.state.generation() != 0
             || self.state.cut_cell_geometry().is_none()
             || self.state.solid_frame().is_some()
+            || (averaged && self.strips.is_some())
         {
             return Err(VoxelMaterialError::UnsupportedPlanarTraction);
         }
-        self.state.planar_wall_traction = true;
-        self.candidate.planar_wall_traction = true;
+        for state in [&mut self.state, &mut self.candidate] {
+            state.planar_wall_traction = true;
+            state.averaged_wall_traction = averaged;
+        }
         Ok(())
+    }
+
+    /// Experimental three-parent wall-normal refinement of eligible planar
+    /// cut patches on one grid. Each full parent is split into 2..=32 layers.
+    /// Unsupported portions keep the planar or full-cell wall operator.
+    /// Configure a single stationary pure fluid before stepping. This model
+    /// has no recording, adaptive step-doubling or nested-grid support.
+    pub fn enable_wall_strips(&mut self, subdivisions: usize) -> Result<(), VoxelMaterialError> {
+        self.configure_strips(
+            subdivisions,
+            StripSetup::Uniform {
+                edges: false,
+                depth_m: None,
+            },
+        )
+    }
+
+    /// Experimental variant of [Self::enable_wall_strips] that admits
+    /// pairs right up to the last complete planar footprint. Partial
+    /// footprints remain explicit, as do overlapping columns. Compare
+    /// against the original method before interpreting corner loads.
+    pub fn enable_edge_wall_strips(
+        &mut self,
+        subdivisions: usize,
+    ) -> Result<(), VoxelMaterialError> {
+        self.configure_strips(
+            subdivisions,
+            StripSetup::Uniform {
+                edges: true,
+                depth_m: None,
+            },
+        )
+    }
+
+    /// Like [Self::enable_wall_strips], with a common physical depth in
+    /// metres measured from each wall. The transition may split a parent.
+    /// It must fit inside the first three wet parents of every retained
+    /// column. No column is dropped to satisfy a depth request.
+    pub fn enable_wall_strips_to_depth(
+        &mut self,
+        subdivisions: usize,
+        depth_m: f64,
+    ) -> Result<(), VoxelMaterialError> {
+        self.configure_strips(
+            subdivisions,
+            StripSetup::Uniform {
+                edges: false,
+                depth_m: Some(depth_m),
+            },
+        )
+    }
+
+    /// Use the footprint selection of [Self::enable_edge_wall_strips] with
+    /// the physical depth control of [Self::enable_wall_strips_to_depth].
+    pub fn enable_edge_wall_strips_to_depth(
+        &mut self,
+        subdivisions: usize,
+        depth_m: f64,
+    ) -> Result<(), VoxelMaterialError> {
+        self.configure_strips(
+            subdivisions,
+            StripSetup::Uniform {
+                edges: true,
+                depth_m: Some(depth_m),
+            },
+        )
+    }
+
+    /// Keep the fine spacing of [Self::enable_edge_wall_strips_to_depth]
+    /// out to `depth_m`, then grow layer widths by factors of two inside
+    /// each remaining coarse interval. The first three wet parents share
+    /// the same total mass as before. The fourth remains one volume.
+    /// Experimental. Additional layers count against the memory limit.
+    pub fn enable_tapered_edge_wall_strips_to_depth(
+        &mut self,
+        subdivisions: usize,
+        depth_m: f64,
+    ) -> Result<(), VoxelMaterialError> {
+        self.configure_strips(subdivisions, StripSetup::Tapered { depth_m })
+    }
+
+    /// Restrict edge refinement at fixed physical depth. Visits every
+    /// independent column in geometry order after rejecting conflicts.
+    /// Returning false leaves both half footprints and the corresponding
+    /// strain rows in the explicit operator. The callback is not retained.
+    /// The selection must keep at least one column. A failed setup leaves
+    /// the simulation unchanged, including its allocation budget.
+    pub fn enable_selected_edge_wall_strips_to_depth(
+        &mut self,
+        subdivisions: usize,
+        depth_m: f64,
+        mut retain: impl FnMut(super::WallStripFootprint) -> bool,
+    ) -> Result<(), VoxelMaterialError> {
+        self.configure_strips(
+            subdivisions,
+            StripSetup::Selected {
+                depth_m,
+                retain: &mut retain,
+            },
+        )
+    }
+
+    /// Use two wall-normal resolutions at a common physical depth.
+    /// Like [Self::enable_selected_edge_wall_strips_to_depth], the callback
+    /// sees intact columns only, once in geometry order. A true result uses
+    /// `subdivisions` and false uses `reduced` (2 ≤ reduced < subdivisions ≤ 32).
+    /// Both keep the coupled wall equation and shared strain rows. Conflicts
+    /// and unsupported footprints still use the ordinary cut-wall operator.
+    /// The state reports the configured upper subdivision count even when
+    /// every column uses the reduced count.
+    pub fn enable_graded_edge_wall_strips_to_depth(
+        &mut self,
+        subdivisions: usize,
+        reduced: usize,
+        depth_m: f64,
+        refine: impl FnMut(super::WallStripFootprint) -> bool,
+    ) -> Result<(), VoxelMaterialError> {
+        self.enable_graded_edge_wall_strips_to_depth_with_minimum(
+            subdivisions,
+            reduced,
+            depth_m,
+            1,
+            refine,
+        )
+    }
+
+    /// As [Self::enable_graded_edge_wall_strips_to_depth], with a minimum
+    /// of `1..=reduced` fine layers in a partially wet first parent.
+    /// The minimum applies to both grades. When the selected depth ends
+    /// inside that parent, only its refined portion is subdivided.
+    /// Full parents and all subsequent parents keep their usual spacing.
+    pub fn enable_graded_edge_wall_strips_to_depth_with_minimum(
+        &mut self,
+        subdivisions: usize,
+        reduced: usize,
+        depth_m: f64,
+        minimum: usize,
+        mut refine: impl FnMut(super::WallStripFootprint) -> bool,
+    ) -> Result<(), VoxelMaterialError> {
+        if !(2..subdivisions).contains(&reduced) || !(1..=reduced).contains(&minimum) {
+            return Err(VoxelMaterialError::UnsupportedWallStrips);
+        }
+        self.configure_strips(
+            subdivisions,
+            StripSetup::Graded {
+                depth_m,
+                reduced,
+                minimum,
+                refine: &mut refine,
+            },
+        )
+    }
+
+    fn configure_strips(
+        &mut self,
+        subdivisions: usize,
+        setup: StripSetup<'_>,
+    ) -> Result<(), VoxelMaterialError> {
+        if self.state.generation() != 0
+            || self.strips.is_some()
+            || self.state.uses_averaged_wall_traction()
+            || self.state.uses_prism_aperture_traction()
+            || self.thermal.is_some()
+            || self.transport.diffusion.is_some()
+            || self.state.solid_frame().is_some()
+            || self.state.refinement_axes().contains(&true)
+            || !(2..=32).contains(&subdivisions)
+        {
+            return Err(VoxelMaterialError::UnsupportedWallStrips);
+        }
+        let limit = self.config.memory_limit - self.allocated_bytes;
+        let (strips, accepted, trial, bytes) = match setup {
+            StripSetup::Tapered { depth_m } => {
+                WallStrips::tapered_to_depth(&self.state, subdivisions, depth_m, limit)
+            }
+            StripSetup::Uniform {
+                edges,
+                depth_m: None,
+            } => WallStrips::new(&self.state, edges, subdivisions, limit),
+            StripSetup::Uniform {
+                edges,
+                depth_m: Some(depth),
+            } => WallStrips::to_depth(&self.state, edges, subdivisions, depth, limit),
+            StripSetup::Selected { depth_m, retain } => {
+                WallStrips::selected_to_depth(&self.state, subdivisions, depth_m, limit, retain)
+            }
+            StripSetup::Graded {
+                depth_m,
+                reduced,
+                minimum,
+                refine,
+            } => WallStrips::graded_to_depth_with_minimum(
+                &self.state,
+                subdivisions,
+                reduced,
+                depth_m,
+                minimum,
+                limit,
+                refine,
+            ),
+        }?;
+        self.enable_planar_wall_traction()?;
+        self.allocated_bytes += bytes;
+        self.strips = Some(strips);
+        self.state.strips = Some(accepted);
+        self.candidate.strips = Some(trial);
+        Ok(())
+    }
+
+    /// Number of independent tangential columns used by the wall update.
+    pub fn wall_strip_columns(&self) -> usize {
+        self.strips.as_ref().map_or(0, |s| s.columns())
+    }
+
+    /// Columns using the reduced count in a graded wall solve.
+    pub fn wall_strip_reduced_columns(&self) -> usize {
+        self.strips.as_ref().map_or(0, WallStrips::reduced_columns)
+    }
+
+    /// Number of f64 deviation slots in one stored wall profile, including
+    /// any padding. Accepted and trial profiles each have this many slots.
+    /// Geometry, contacts and scratch storage are additional.
+    pub fn wall_strip_profile_scalars(&self) -> usize {
+        self.strips.as_ref().map_or(0, WallStrips::profile_scalars)
+    }
+
+    /// Independent columns deliberately left to the explicit operator
+    /// by [Self::enable_selected_edge_wall_strips_to_depth].
+    pub fn wall_strip_excluded(&self) -> usize {
+        self.strips.as_ref().map_or(0, |s| s.excluded())
+    }
+
+    /// Candidate columns excluded because their momentum or shear rows overlap.
+    pub fn wall_strip_conflicts(&self) -> usize {
+        self.strips.as_ref().map_or(0, |s| s.conflicts())
     }
 
     /// Additional device arrays for bulk cut-cell viscosity. Excludes
@@ -858,6 +1269,10 @@ impl VoxelMaterialSimulation {
         if self.state.cut_cell_geometry().is_none() {
             return Err(VoxelMaterialError::IncompatibleSolidGeometry);
         }
+        self.allocate_cuda_viscosity(device_limit)
+    }
+
+    fn allocate_cuda_viscosity(&mut self, device_limit: usize) -> Result<(), VoxelMaterialError> {
         let grid = self.state.geometry();
         let bytes = Self::cuda_viscosity_device_bytes(grid)?;
         check_limit(
@@ -1066,7 +1481,7 @@ impl VoxelMaterialSimulation {
             };
         }
         // RVM1–17 use the first violation for their replay timestep.
-        let global = self.momentum_transport().is_centered();
+        let global = self.momentum_transport().is_centered() || self.open_sst();
         let actual = regular_courant(&self.candidate, dt, global)?;
         if actual > 0.5 {
             return Err(VoxelMaterialError::Courant { actual, limit: 0.5 });
@@ -1079,8 +1494,11 @@ impl VoxelMaterialSimulation {
         attempts: usize,
         midpoint: Option<(&VoxelMaterialState, &Trial)>,
         cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        observer: Option<&mut TrialObserver<'_>>,
     ) -> Result<Trial, VoxelMaterialError> {
-        let prediction = self.predict(dt, midpoint.map(|(state, _)| state), cancelled)?;
+        let start = midpoint.map(|(state, _)| state);
+        self.sample_inlet(dt, start, |_, _| Ok(()), cancelled)?;
+        let prediction = self.predict(dt, start, cancelled, observer)?;
         self.project_trial(prediction, attempts, midpoint, cancelled)
     }
 
@@ -1089,11 +1507,19 @@ impl VoxelMaterialSimulation {
         dt: f64,
         midpoint: Option<&VoxelMaterialState>,
         cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        mut observer: Option<&mut TrialObserver<'_>>,
     ) -> Result<Prediction, VoxelMaterialError> {
-        let transport = self
-            .prepare_transport(dt, midpoint, cancelled)?
-            .finish(|| cancelled(VoxelMaterialStage::Transport))?;
-        self.finish_prediction(transport, dt, midpoint, cancelled)
+        let mut impulse = super::transport::DualImpulse::default();
+        let transport = self.prepare_transport(dt, midpoint, cancelled)?.finish(
+            || cancelled(VoxelMaterialStage::Transport),
+            matches!(observer, Some(TrialObserver::Open(_))).then_some(&mut impulse),
+        )?;
+        let prediction =
+            self.finish_prediction(transport, dt, midpoint, cancelled, observer.as_deref_mut())?;
+        if let Some(TrialObserver::Open(audit)) = observer {
+            audit.transport(impulse.exterior, impulse.blocked);
+        }
+        Ok(prediction)
     }
 
     fn prepare_transport<'a>(
@@ -1103,6 +1529,13 @@ impl VoxelMaterialSimulation {
         cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
     ) -> Result<super::transport::TransportStep<'a>, VoxelMaterialError> {
         let start = midpoint.unwrap_or(&self.state);
+        let start = self
+            .transport_sample
+            .as_ref()
+            .filter(|_| self.sampling(start))
+            .unwrap_or(start);
+        // A discarded candidate can carry the speed of a later trial.
+        self.candidate.open = start.open;
         if cancelled(VoxelMaterialStage::BeforeTransport) {
             return Err(VoxelMaterialError::Cancelled);
         }
@@ -1130,12 +1563,84 @@ impl VoxelMaterialSimulation {
         dt: f64,
         midpoint: Option<&VoxelMaterialState>,
         cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        mut observer: Option<&mut TrialObserver<'_>>,
     ) -> Result<Prediction, VoxelMaterialError> {
         let input = self.begin_diffusion(transport, dt, midpoint, cancelled)?;
-        let viscosity = self.viscosity.apply(&mut self.candidate, dt, || {
-            cancelled(VoxelMaterialStage::Viscosity)
-        })?;
-        self.complete_prediction(input, viscosity, cancelled)
+        let sample = self
+            .transport_sample
+            .as_ref()
+            .filter(|_| self.sampling(midpoint.unwrap_or(&self.state)));
+        match observer.as_deref_mut() {
+            Some(TrialObserver::Open(tracker)) => {
+                tracker.before_viscosity(&self.candidate, dt, sample, &self.viscosity)?
+            }
+            Some(TrialObserver::Periodic(observe)) => {
+                observe(VoxelMaterialStage::Transport, &self.candidate)
+            }
+            Some(TrialObserver::ForcedShear(shear)) => {
+                for (sample, row) in shear.iter_mut().zip(self.candidate.cut_wall_shear_pa()) {
+                    *sample = row?.1;
+                }
+            }
+            None => {}
+        }
+        if let Some(probe) = &mut self.response {
+            probe.before_viscosity(&self.state, sample, &self.candidate, dt)?;
+        }
+        let interrupt = || cancelled(VoxelMaterialStage::Viscosity);
+        let ramp_duration = self.inlet_ramp_duration_s();
+        let viscosity = if let Some(strips) = &mut self.strips {
+            let observe = |n, component, face, change| {
+                if let Some(probe) = &mut self.response {
+                    probe.strip_change(n, component, face, change);
+                }
+            };
+            let report = if strips.forcing {
+                let predictor = strip_forcing::Predictor::new(
+                    &self.state,
+                    sample,
+                    ramp_duration,
+                    self.report.map(|r| r.interval_start),
+                    self.config.gravity,
+                    dt,
+                )?;
+                strips.apply_with_source(
+                    &mut self.viscosity,
+                    &self.state,
+                    &mut self.candidate,
+                    dt,
+                    interrupt,
+                    observe,
+                    Some(&|d, f| predictor.stages(d, f)),
+                )?
+            } else {
+                strips.apply(
+                    &mut self.viscosity,
+                    &self.state,
+                    &mut self.candidate,
+                    dt,
+                    interrupt,
+                    observe,
+                )?
+            };
+            if let Some(TrialObserver::Open(tracker)) = observer.as_deref_mut() {
+                tracker.strip_loads(strips.interval_shear());
+            }
+            report
+        } else {
+            self.viscosity.apply(&mut self.candidate, dt, interrupt)?
+        };
+        if let Some(probe) = &mut self.response {
+            probe.after_viscosity(&self.candidate, dt, self.strips.as_ref())?;
+        }
+        match observer {
+            Some(TrialObserver::Open(tracker)) => tracker.after_viscosity(&self.candidate)?,
+            Some(TrialObserver::Periodic(observe)) => {
+                observe(VoxelMaterialStage::Viscosity, &self.candidate)
+            }
+            Some(TrialObserver::ForcedShear(_)) | None => {}
+        }
+        self.complete_prediction(input, viscosity, midpoint, cancelled)
     }
 
     fn begin_diffusion(
@@ -1146,6 +1651,17 @@ impl VoxelMaterialSimulation {
         cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
     ) -> Result<DiffusionInput, VoxelMaterialError> {
         let start = midpoint.unwrap_or(&self.state);
+        // Use the same velocity as material transport, including the
+        // interval-mean projected field during an integrated inlet ramp.
+        let sample = self
+            .transport_sample
+            .as_ref()
+            .filter(|_| self.sampling(start))
+            .unwrap_or(start);
+        self.viscosity
+            .predict_sst(sample, &self.candidate, &self.transport, dt, || {
+                cancelled(VoxelMaterialStage::Viscosity)
+            })?;
         let thermal = self
             .thermal
             .as_mut()
@@ -1163,6 +1679,7 @@ impl VoxelMaterialSimulation {
         // Once pressure enters the predictor, balance it with the body
         // forces before evaluating strain. Otherwise even stationary
         // hydrostatics sees a fictitious velocity gradient at closed walls.
+        let end_time = start.time + dt;
         let pressure_predictor = self.momentum_transport() == MomentumTransport::Incremental
             && start.pressure().is_some();
         if pressure_predictor {
@@ -1170,6 +1687,7 @@ impl VoxelMaterialSimulation {
         }
         Ok(DiffusionInput {
             dt,
+            end_time,
             transport,
             thermal,
             pressure_predictor,
@@ -1180,16 +1698,23 @@ impl VoxelMaterialSimulation {
         &mut self,
         input: DiffusionInput,
         viscosity: ViscosityReport,
+        midpoint: Option<&VoxelMaterialState>,
         cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
     ) -> Result<Prediction, VoxelMaterialError> {
+        self.restore_start_velocity(midpoint, cancelled)?;
         let DiffusionInput {
             dt,
+            end_time,
             transport,
             thermal,
             pressure_predictor,
         } = input;
         if !pressure_predictor {
             self.apply_forces(dt, cancelled)?;
+        }
+        if let Some(ramp) = self.inlet_ramp {
+            self.candidate.open = ramp.at(checked(end_time)?)?;
+            impose_inlets(&mut self.candidate);
         }
         let rho = [
             self.state.materials.liquid().density(),
@@ -1355,6 +1880,11 @@ impl VoxelMaterialSimulation {
             translation,
             viscosity,
             projection,
+            pressure_response: self
+                .response
+                .as_ref()
+                .map(|p| p.finish(start, &self.candidate, dt))
+                .transpose()?,
             phase_masses,
             cumulative_phase_volume_budgets: accumulated,
         };
@@ -1376,14 +1906,22 @@ impl VoxelMaterialSimulation {
     // No allocation, callback or other fallible operation follows commit.
     fn publish(&mut self, trial: Trial) -> VoxelMaterialStepReport {
         std::mem::swap(&mut self.state, &mut self.candidate);
+        self.viscosity.commit_sst();
         if let Some(workspace) = &mut self.thermal {
             workspace.commit();
         }
         self.accumulated_budgets = trial.report.cumulative_phase_volume_budgets;
         self.reference_volumes = trial.expected;
+        if let Some(probe) = &mut self.response {
+            probe.commit();
+        }
         self.report = Some(trial.report);
         trial.report
     }
+    fn open_sst(&self) -> bool {
+        !self.state.open.is_empty() && self.viscosity.channel_sst().is_some()
+    }
+
     fn limited_dt(&self, requested_dt: f64) -> Result<f64, VoxelMaterialError> {
         if !requested_dt.is_finite() || requested_dt <= 0.0 {
             return Err(VoxelMaterialError::InvalidTimeStep);
@@ -1404,7 +1942,7 @@ impl VoxelMaterialSimulation {
             if rate > 0.5 / dt {
                 dt = divide(0.5, rate)?.next_down();
             }
-        } else if self.momentum_transport().is_centered() {
+        } else if self.momentum_transport().is_centered() || self.open_sst() {
             // A small margin accommodates changes under the projection. The
             // phase, dual mass and final velocity limits remain independent.
             let rate = regular_courant(&self.state, 1.0, true)?;
@@ -1421,16 +1959,97 @@ impl VoxelMaterialSimulation {
     pub fn step(
         &mut self,
         requested_dt: f64,
+        cancelled: impl FnMut(VoxelMaterialStage) -> bool,
+    ) -> Result<VoxelMaterialStepReport, VoxelMaterialError> {
+        self.step_internal(requested_dt, cancelled, None)
+    }
+
+    /// Advance as in [Self::step] and inspect trial velocities immediately
+    /// after [transport](VoxelMaterialStage::Transport) and again after
+    /// [viscosity](VoxelMaterialStage::Viscosity), before projection. Requires
+    /// the unforced periodic single fluid of [Self::initialize_periodic_velocity]
+    /// and can be used at any generation.
+    ///
+    /// The callback borrows the grid and face velocities in m/s for the
+    /// duration of each call. Trial clocks, generation and pressure can be
+    /// stale. Retries may repeat either observation. Use the last pair on
+    /// success and discard all observations on failure or cancellation.
+    /// Failed trials leave accepted fields unchanged. The solver cannot undo
+    /// side effects of the callback.
+    pub fn step_with_periodic_stages(
+        &mut self,
+        requested_dt: f64,
+        cancelled: impl FnMut(VoxelMaterialStage) -> bool,
+        mut observe: impl FnMut(VoxelMaterialStage, &VoxelMaterialState),
+    ) -> Result<VoxelMaterialStepReport, VoxelMaterialError> {
+        self.check_periodic_flow()?;
+        self.step_internal(
+            requested_dt,
+            cancelled,
+            Some(TrialObserver::Periodic(&mut observe)),
+        )
+    }
+
+    fn step_internal(
+        &mut self,
+        requested_dt: f64,
+        cancelled: impl FnMut(VoxelMaterialStage) -> bool,
+        observer: Option<TrialObserver<'_>>,
+    ) -> Result<VoxelMaterialStepReport, VoxelMaterialError> {
+        self.advance_single(requested_dt, cancelled, observer, None)
+    }
+
+    fn advance_single(
+        &mut self,
+        requested_dt: f64,
         mut cancelled: impl FnMut(VoxelMaterialStage) -> bool,
+        mut observer: Option<TrialObserver<'_>>,
+        mut drive: Option<&mut forced::ChannelDrive>,
     ) -> Result<VoxelMaterialStepReport, VoxelMaterialError> {
         let mut dt = self.limited_dt(requested_dt)?;
         for attempt in 1..=MAX_STEP_ATTEMPTS {
-            match self.trial(dt, attempt, None, &mut cancelled) {
-                Ok(trial) => return self.commit_trial(trial, &mut cancelled),
+            let trial = if let Some(drive) = drive.as_deref_mut() {
+                self.predict(dt, None, &mut cancelled, None)
+                    .and_then(|prediction| {
+                        drive.apply(&mut self.candidate, &mut cancelled)?;
+                        self.project_trial(prediction, attempt, None, &mut cancelled)
+                    })
+            } else {
+                self.trial(dt, attempt, None, &mut cancelled, observer.as_mut())
+            };
+            match trial {
+                Ok(trial) => {
+                    if let Some(TrialObserver::Open(tracker)) = observer {
+                        tracker.finish(
+                            &self.state,
+                            &self.candidate,
+                            &trial.report,
+                            self.config.gravity,
+                        )?;
+                    }
+                    return self.commit_trial(trial, &mut cancelled);
+                }
                 Err(error) => {
                     let ratio = match error {
-                        VoxelMaterialError::Courant { actual, limit } => Some(limit / actual),
-                        VoxelMaterialError::ViscousStability { number } => Some(1.0 / number),
+                        VoxelMaterialError::Courant { actual, limit } => {
+                            // On open SST grids the first dual-volume violation
+                            // can move to a neighboring outlet row on each retry.
+                            // Keep legacy replay clocks and give repeated failures
+                            // on this new path room below the bound.
+                            let guard = if self.open_sst() && attempt > 1 {
+                                if attempt == 2 { 0.9 } else { 0.5 }
+                            } else {
+                                1.
+                            };
+                            Some(guard * limit / actual)
+                        }
+                        VoxelMaterialError::ViscousStability { number } => {
+                            Some(stress_retry_ratio(
+                                number,
+                                attempt,
+                                self.viscosity.channel_eddy_viscosity().is_some(),
+                            ))
+                        }
                         _ => None,
                     };
                     if attempt == MAX_STEP_ATTEMPTS || ratio.is_none() {
@@ -1452,6 +2071,17 @@ use super::capillarity::SurfaceTensionWorkspace;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evolving_stress_gets_headroom_only_on_repeated_rejection() {
+        let number = 1.0000003310846735;
+        assert_eq!(stress_retry_ratio(number, 1, true), 1.0 / number);
+        assert_eq!(stress_retry_ratio(number, 2, false), 1.0 / number);
+        let dt = 0.004;
+        let retry = retry_timestep(dt, stress_retry_ratio(number, 2, true), 2).unwrap();
+        assert!(retry < 0.95 * dt && retry > 0.949 * dt);
+        assert!(number * 1.04 * (retry / dt) < 1.0);
+    }
 
     #[test]
     fn repeated_courant_rejection_reduces_timestep_beyond_roundoff() {

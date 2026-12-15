@@ -31,6 +31,15 @@ fn pair() -> MaterialPair {
 
 #[test]
 fn inlet_and_pressure_outlet_match_the_plug_flow_donor_oracle_on_each_axis() {
+    check_thermal_plug(false);
+}
+
+#[test]
+fn integrated_ramp_carries_phase_and_heat_through_the_same_swept_volume() {
+    check_thermal_plug(true);
+}
+
+fn check_thermal_plug(integrated: bool) {
     let inlet = Inflow {
         liquid_fraction: 0.75,
         temperature_kelvin: 320.0,
@@ -41,9 +50,19 @@ fn inlet_and_pressure_outlet_match_the_plug_flow_donor_oracle_on_each_axis() {
         wall_temperature_kelvin: [[None; 2]; 3],
     };
     let grid = GridGeometry::new([8; 3], [0.125; 3], [0.0; 3]).unwrap();
-    let speed = 0.25;
+    let target = 0.25;
     let dt = 0.1;
-    let courant = speed * dt / 0.125;
+    let duration = 3.5 * dt;
+    // Integrate the profile analytically. The fourth interval crosses
+    // the end of the ramp. A unit inlet area makes distance equal volume.
+    let distance = |t: f64| {
+        if t >= duration {
+            target * (t - 0.5 * duration)
+        } else {
+            let x = t / duration;
+            target * duration * (x.powi(3) - 0.5 * x.powi(4))
+        }
+    };
     let inlet_capacity = 8.0 * inlet.liquid_fraction + 2.0 * (1.0 - inlet.liquid_fraction);
     let inlet_energy = inlet_capacity * inlet.temperature_kelvin;
     for (d, axis) in [Axis::X, Axis::Y, Axis::Z].into_iter().enumerate() {
@@ -52,7 +71,7 @@ fn inlet_and_pressure_outlet_match_the_plug_flow_donor_oracle_on_each_axis() {
             let exit = 1 - entry;
             let mut faces = OpenBoundaries::default();
             faces.0[d][entry] = Some(OpenFace::VelocityInlet {
-                speed_m_s: speed,
+                speed_m_s: target,
                 inflow: inlet,
             });
             faces.0[d][exit] = Some(OpenFace::Pressure {
@@ -78,7 +97,11 @@ fn inlet_and_pressure_outlet_match_the_plug_flow_donor_oracle_on_each_axis() {
             )
             .unwrap();
             assert!(sim.state().pressure().is_none());
-            let signed = if reverse { -speed } else { speed };
+            if integrated {
+                sim.enable_integrated_inlet_ramp(duration).unwrap();
+            }
+            let sign = if reverse { -1. } else { 1. };
+            let signed = if integrated { 0. } else { sign * target };
             assert!(
                 sim.state()
                     .velocity(axis)
@@ -87,7 +110,14 @@ fn inlet_and_pressure_outlet_match_the_plug_flow_donor_oracle_on_each_axis() {
             );
             let mut f = [0.0; 8];
             let mut e = [560.0; 8];
-            for _ in 0..12 {
+            for n in 0..12 {
+                let speed = if integrated {
+                    (distance((n + 1) as f64 * dt) - distance(n as f64 * dt)) / dt
+                } else {
+                    target
+                };
+                let signed = sign * speed;
+                let courant = speed * dt / 0.125;
                 let report = sim.step(dt, |_| false).unwrap();
                 assert_eq!(report.dt, dt);
                 let entry_budget = report.transport.open_exchange[d][entry];

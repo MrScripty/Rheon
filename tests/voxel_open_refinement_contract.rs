@@ -15,8 +15,14 @@ const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
 const SPEED: f64 = 0.137;
 const DT: f64 = 0.0015;
 
+#[path = "voxel_open_refinement_contract/adjoint.rs"]
+mod adjoint;
 #[path = "voxel_open_refinement_contract/balanced.rs"]
 mod balanced;
+#[path = "voxel_open_refinement_contract/momentum.rs"]
+mod momentum;
+#[path = "voxel_open_refinement_contract/ramp.rs"]
+mod ramp;
 
 fn reservoir(phase: f64) -> Inflow {
     Inflow {

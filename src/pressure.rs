@@ -408,6 +408,12 @@ impl PressureWorkspace {
         })
     }
 
+    /// Gauge used by the most recent sealed solve, including a shifted
+    /// multigrid reference in the lighter phase.
+    pub(crate) fn sealed_reference(&self) -> usize {
+        self.multigrid.as_ref().map_or(0, |mg| mg.reference)
+    }
+
     pub(crate) fn set_multigrid_reference(&mut self, reference: impl FnOnce() -> usize) {
         if let Some(hierarchy) = &mut self.multigrid {
             hierarchy.reference = reference();
@@ -747,9 +753,7 @@ impl PressureWorkspace {
             hierarchy.prepare(operator)?;
         }
         self.residual.copy_from_slice(&self.product);
-        let gauge = operator
-            .has_gauge()
-            .then(|| self.multigrid.as_ref().map_or(0, |mg| mg.reference));
+        let gauge = operator.has_gauge().then(|| self.sealed_reference());
         // A non-leading reference stays zero through every vector update
         // because both the direction and operator product are zero there.
         let first = usize::from(gauge == Some(0));

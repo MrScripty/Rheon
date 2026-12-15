@@ -83,6 +83,75 @@ fn slab(scheme: MomentumTransport, backend: PressureBackend) -> RefinedCutCells 
     flow
 }
 
+#[test]
+fn periodic_cut_slab_requires_room_and_a_fixed_centered_solver() {
+    let parent = |scheme| fixture([8, 8, 16], scheme, PressureBackend::Multigrid).parent;
+    for (scheme, normal, pad) in [
+        (MomentumTransport::Centered, Axis::X, 2),
+        (MomentumTransport::Centered, Axis::Z, 8),
+        (MomentumTransport::Incremental, Axis::Z, 2),
+        (MomentumTransport::DonorCell, Axis::Z, 2),
+    ] {
+        assert!(matches!(
+            RefinedCutCells::new_periodic_cut_slab(parent(scheme), normal, pad, LIMIT),
+            Err(Error::UnsupportedWallRefinement)
+        ));
+    }
+    let mut ordinary = slab(MomentumTransport::Centered, PressureBackend::Multigrid);
+    assert!(ordinary.enable_cycle_interface_advection().is_err());
+    let mut f = RefinedCutCells::new_periodic_cut_slab(ordinary.parent, Axis::Z, 2, LIMIT).unwrap();
+    assert!(f.enable_adaptive_growth(4, 0.01).is_err());
+    f.enable_two_way_with_pressure_passes(2, 2, 2);
+    f.enable_zero_mean_subface_pressure().unwrap();
+    f.enable_viscous_coupling().unwrap();
+    f.enable_cubic_interface_shear().unwrap();
+    f.enable_cycle_interface_advection().unwrap();
+    assert!(f.enable_skew_interface_advection().is_err());
+    assert!(f.enable_affine_interface_advection().is_err());
+    assert!(matches!(
+        f.step_with_periodic_energy(DT, |_| false),
+        Err(Error::UnsupportedPeriodicFlow)
+    ));
+    assert_eq!(f.coarse().generation(), 0);
+    assert_eq!(f.fine().generation(), 0);
+}
+
+#[test]
+fn periodic_cut_slab_spans_transverse_axes_and_preserves_rest() {
+    for axis in Axis::ALL {
+        let parent = fixture(
+            [16; 3],
+            MomentumTransport::Centered,
+            PressureBackend::Multigrid,
+        )
+        .parent;
+        let mut f = RefinedCutCells::new_periodic_cut_slab(parent, axis, 2, LIMIT).unwrap();
+        for d in 0..3 {
+            if d == axis.index() {
+                assert!(f.block().lower()[d] > 0 && f.block().upper()[d] < 16);
+            } else {
+                assert_eq!((f.block().lower()[d], f.block().upper()[d]), (0, 16));
+            }
+        }
+        f.enable_two_way_with_pressure_passes(2, 2, 2);
+        f.enable_zero_mean_subface_pressure().unwrap();
+        f.enable_viscous_coupling().unwrap();
+        f.enable_cubic_interface_shear().unwrap();
+        f.enable_cycle_interface_advection().unwrap();
+        let fixed = f.block();
+        let report = f.step(DT, |_| false).unwrap();
+        assert_eq!(f.block(), fixed);
+        assert_eq!(report.fine.dt, DT);
+        assert_eq!(report.interface_flux_error_m3_s, 0.);
+        assert_eq!(report.fine.solid_load.unwrap().pressure.force_n, [0.; 3]);
+        for state in [f.coarse(), f.fine()] {
+            for a in Axis::ALL {
+                assert!(state.velocity(a).iter().all(|&v| v == 0.));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Signal {
     Incoming,
@@ -500,8 +569,15 @@ fn counterflow_with_zero_coarse_rate_still_transports_momentum() {
     }
     tile_balance(flow.coarse(), flow.fine(), block);
     assert_eq!(composite(&flow), 0.);
-    RefinedCutCells::advect_pair(&mut flow.parent, &mut flow.child, block, DT, &mut |_| false)
-        .unwrap();
+    RefinedCutCells::advect_pair(
+        &mut flow.parent,
+        &mut flow.child,
+        block,
+        Default::default(),
+        DT,
+        &mut |_| false,
+    )
+    .unwrap();
     let outer = &flow.parent.candidate;
     let inner = &flow.child.candidate;
     tile_balance(outer, inner, block);
@@ -522,8 +598,15 @@ fn advected(
     let mut flow = circulation(scheme, backend, high_edge);
     let block = flow.block();
     tile_balance(flow.coarse(), flow.fine(), block);
-    RefinedCutCells::advect_pair(&mut flow.parent, &mut flow.child, block, DT, &mut |_| false)
-        .unwrap();
+    RefinedCutCells::advect_pair(
+        &mut flow.parent,
+        &mut flow.child,
+        block,
+        Default::default(),
+        DT,
+        &mut |_| false,
+    )
+    .unwrap();
     let outer = &flow.parent.candidate;
     let inner = &flow.child.candidate;
     for axis in Axis::ALL {

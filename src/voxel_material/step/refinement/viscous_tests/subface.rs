@@ -33,7 +33,10 @@ fn decay(backend: PressureBackend, high: bool, wave: [usize; 2]) {
         &mut flow.parent,
         &mut flow.child,
         block,
-        true,
+        crate::voxel_material::viscosity::InterfaceStrain {
+            free_offsets: true,
+            ..Default::default()
+        },
         DT,
         &mut |_| false,
     )

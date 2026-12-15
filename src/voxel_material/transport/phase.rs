@@ -2,6 +2,42 @@
 //! are well resolved. Keep gradual underflow in the dimensionless scalar and
 //! its reductions. No fraction cutoff or change to the mixture mass gates.
 use super::super::{VoxelMaterialError as Error, checked, compensated, gamma, upper};
+use crate::{Axis, GridGeometry};
+
+// Compressive minmod trace for a straight, open, uncut duct. Only the
+// oscillating-inlet owner opts into this. The same trace supplies both
+// cells, the material flux and hence the dual momentum mass transfer.
+// With neighbors in [0,1], the change from the donor f is bounded by
+// min(f,1-f). Inflow and outflow Courant sums are each at most 1/2,
+// so even simultaneous worst-case incoming and outgoing changes cannot
+// remove more liquid or gas than is present. Leave room for roundoff.
+pub(super) fn limited_trace(
+    grid: &GridGeometry,
+    fractions: &[f64],
+    axis: Axis,
+    face: [usize; 3],
+    q: f64,
+    f: f64,
+) -> f64 {
+    let d = axis.index();
+    let n = grid.counts()[d];
+    let i = face[d];
+    let (mut back, mut ahead) = (face, face);
+    (back[d], ahead[d]) = if q > 0. && i >= 2 && i < n {
+        (i - 2, i)
+    } else if q < 0. && i > 0 && i + 1 < n {
+        (i + 1, i - 1)
+    } else {
+        return f;
+    };
+    let left = f - fractions[grid.cell_unchecked(back)];
+    let right = fractions[grid.cell_unchecked(ahead)] - f;
+    if left.is_sign_positive() != right.is_sign_positive() {
+        return f;
+    }
+    let change = left.abs().min(right.abs()).copysign(left);
+    f + (1. - 64. * f64::EPSILON) * change
+}
 
 pub(in crate::voxel_material) fn phase_sum(
     values: impl Iterator<Item = f64>,

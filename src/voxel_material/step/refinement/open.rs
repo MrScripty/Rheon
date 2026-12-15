@@ -44,7 +44,10 @@ impl RefinedCutCells {
     ) -> Result<u8, Error> {
         let passes = self
             .two_way
-            .filter(|p| p.shared_advection && (!balanced || (p.pressure.subfaces && p.startup > 0)))
+            .filter(|p| {
+                p.shared_advection
+                    && (!balanced || (p.pressure.subfaces.is_some() && p.startup > 0))
+            })
             .ok_or(Error::UnsupportedWallRefinement)?
             .startup;
         if self.parent.state.generation() != 0 || !self.parent.state.open.has_velocity_inlet() {
@@ -57,6 +60,7 @@ impl RefinedCutCells {
         for level in levels {
             // A cancelled interval may have left arbitrary trial data.
             let scratch = &mut level.candidate;
+            scratch.open = level.state.open;
             scratch
                 .liquid_fraction
                 .copy_from_slice(&level.state.liquid_fraction);
@@ -91,9 +95,13 @@ impl WallBlock {
     // normal speeds on two artificial planes. Never copy reservoirs to
     // those artificial boundaries.
     pub(super) fn open_boundaries(self, parent: &State) -> OpenBoundaries {
+        self.physical_faces(parent.open)
+    }
+
+    pub(super) fn physical_faces(self, open: OpenBoundaries) -> OpenBoundaries {
         OpenBoundaries(std::array::from_fn(|d| {
             if self.low[d] == 0 {
-                parent.open.0[d]
+                open.0[d]
             } else {
                 [None; 2]
             }
@@ -253,4 +261,65 @@ pub(super) fn exchange(
         }
     }
     Ok(exterior)
+}
+
+// Project the coarse transport sample first. Its closed volume rates
+// prescribe the mean of the four fine normal velocities on each tile.
+// The final physical pressure exchange is still performed at the endpoint.
+pub(super) fn sample_pair(
+    parent: &mut Simulation,
+    child: &mut Simulation,
+    block: WallBlock,
+    two_way: Option<super::FeedbackPasses>,
+    dt: f64,
+    cancelled: &mut impl FnMut(Stage) -> bool,
+) -> Result<(), Error> {
+    if !parent.sampling(&parent.state) {
+        return Ok(());
+    }
+    parent.sample_inlet(dt, None, |_, _| Ok(()), cancelled)?;
+    if !child.state.refinement_axes().contains(&true) {
+        return child.sample_inlet(dt, None, |_, _| Ok(()), cancelled);
+    }
+    let coarse = parent
+        .transport_sample
+        .as_ref()
+        .ok_or(Error::InvalidInletRamp)?;
+    parent
+        .transport
+        .close_flux(coarse, parent.config.pressure.divergence_limit, || {
+            cancelled(Stage::Transport)
+        })?;
+    let boundary = Interface {
+        block,
+        parent: coarse,
+        flux: &parent.transport,
+    };
+    child.sample_inlet(
+        dt,
+        None,
+        |sample, start| {
+            // Use the accepted child deviations, including the pressure
+            // correction, as the starting point for the provisional solve.
+            if let Some(passes) = two_way {
+                boundary.impose_offsets(
+                    sample,
+                    passes.pressure.offsets(&start.velocity),
+                    passes.pressure.balanced,
+                )?;
+            } else {
+                boundary.impose(sample)?;
+            }
+            Ok(())
+        },
+        cancelled,
+    )?;
+    boundary.check(
+        child
+            .transport_sample
+            .as_ref()
+            .ok_or(Error::InvalidInletRamp)?,
+        two_way.is_some(),
+    )?;
+    Ok(())
 }

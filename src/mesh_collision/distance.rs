@@ -13,13 +13,28 @@ impl CollisionMesh {
     // The caller supplies a finite query from the cut grid and a squared
     // upper bound from physical walls or previously visited periodic images.
     pub(crate) fn nearest_surface_sq(&self, point: [f64; 3], best: f64) -> f64 {
+        self.nearest_wall_sq(point, best, None)
+    }
+
+    pub(crate) fn nearest_wall_sq(
+        &self,
+        point: [f64; 3],
+        best: f64,
+        span: Option<crate::Axis>,
+    ) -> f64 {
         if self.nodes[0].bounds.distance_sq(point) >= best {
             return best;
         }
-        self.nearest_in_node(0, point, best)
+        self.nearest_in_node(0, point, best, span.map(crate::Axis::index))
     }
 
-    fn nearest_in_node(&self, node: usize, point: [f64; 3], mut best: f64) -> f64 {
+    fn nearest_in_node(
+        &self,
+        node: usize,
+        point: [f64; 3],
+        mut best: f64,
+        span: Option<usize>,
+    ) -> f64 {
         let node = &self.nodes[node];
         if let Some(children) = node.children {
             let [mut a, mut b] = children.map(|i| (self.nodes[i].bounds.distance_sq(point), i));
@@ -27,15 +42,21 @@ impl CollisionMesh {
                 std::mem::swap(&mut a, &mut b);
             }
             if a.0 < best {
-                best = self.nearest_in_node(a.1, point, best);
+                best = self.nearest_in_node(a.1, point, best, span);
             }
             if b.0 < best {
-                best = self.nearest_in_node(b.1, point, best);
+                best = self.nearest_in_node(b.1, point, best, span);
             }
         } else {
             for &index in &self.order[node.begin..node.end] {
+                // Validated prism normals are either axial (artificial caps)
+                // or transverse (walls). Allow for roundoff on split sides.
+                let normal = self.normals[index];
+                if span.is_some_and(|d| normal[d].abs() > std::f64::consts::FRAC_1_SQRT_2) {
+                    continue;
+                }
                 let vertices = self.triangles[index].map(|i| self.vertices[i]);
-                best = best.min(triangle_sq(point, vertices, self.normals[index]));
+                best = best.min(triangle_sq(point, vertices, normal));
             }
         }
         best

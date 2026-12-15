@@ -115,6 +115,9 @@ pub fn voxel_material_publication_bytes_with_cut_cells(
     thermal: bool,
     open: bool,
 ) -> Result<usize, RecordingError> {
+    if cut.spanning_axis().is_some() {
+        return Err(RecordingError::Unsupported("periodic cut prism"));
+    }
     raw_capacity(
         cut.geometry(),
         accepted,

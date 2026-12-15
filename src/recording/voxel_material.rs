@@ -903,7 +903,28 @@ pub fn voxel_material_metadata(
 }
 
 fn require_recordable_geometry(sim: &VoxelMaterialSimulation) -> Result<(), RecordingError> {
+    if sim.state().floor_block_bounds().is_some() {
+        return Err(RecordingError::Unsupported("floor block"));
+    }
+    // Existing RVM cut profiles reconstruct a fully interior closed mesh.
+    if sim
+        .state()
+        .cut_cell_geometry()
+        .is_some_and(|cut| cut.spanning_axis().is_some())
+    {
+        return Err(RecordingError::Unsupported("periodic cut prism"));
+    }
+    if sim.state().developed_pressure_axis().is_some() {
+        return Err(RecordingError::Unsupported("developed pressure ends"));
+    }
+    // The stored boundary configuration describes constant speeds only.
+    if sim.inlet_ramp_duration_s().is_some() {
+        return Err(RecordingError::Unsupported("time-dependent velocity inlet"));
+    }
     // Existing profiles replay the full-cell wall operator.
+    if sim.state().uses_wall_strips() {
+        return Err(RecordingError::Unsupported("wall strips"));
+    }
     if sim.state().uses_planar_wall_traction() {
         return Err(RecordingError::Unsupported("planar wall traction"));
     }

@@ -42,7 +42,7 @@ pub struct InterfaceViscosity {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) enum Region {
+pub(in crate::voxel_material) enum Region {
     #[default]
     Whole,
     Exterior(WallBlock, bool),
@@ -57,7 +57,12 @@ impl Region {
     // The active parent unknowns outside the block retain their usual
     // masses. Each boundary of the block contributes just its adjacent
     // half cell. A full axis has no artificial normal at either end.
-    pub(super) fn mass(self, state: &State, axis: Axis, p: [usize; 3]) -> Result<f64, Error> {
+    pub(in crate::voxel_material) fn mass(
+        self,
+        state: &State,
+        axis: Axis,
+        p: [usize; 3],
+    ) -> Result<f64, Error> {
         self.measure::<false>(state, axis, p)
     }
 
@@ -148,7 +153,15 @@ impl Level<'_> {
     }
 }
 
+/// Independent choices for the normal updates and the shear quadrature.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::voxel_material) struct InterfaceStrain {
+    pub free_offsets: bool,
+    pub cubic: bool,
+}
+
 struct Pair<'a> {
+    cubic: bool,
     coarse: Level<'a>,
     fine: Level<'a>,
     block: WallBlock,
@@ -320,11 +333,15 @@ impl Workspace {
         coarse: &mut State,
         (inner, fine): (&mut Workspace, &mut State),
         block: WallBlock,
-        free_offsets: bool,
+        InterfaceStrain {
+            free_offsets,
+            cubic,
+        }: InterfaceStrain,
         dt: f64,
         cancelled: impl FnMut() -> bool,
     ) -> Result<(ViscosityReport, ViscosityReport, InterfaceViscosity), Error> {
         Pair {
+            cubic,
             coarse: Level {
                 state: coarse,
                 stress: self,

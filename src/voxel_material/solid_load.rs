@@ -1,6 +1,11 @@
 use super::{VoxelMaterialError, VoxelMaterialState, checked, divide, multiply};
 use crate::Axis;
 
+pub(super) mod balance;
+pub(super) mod dual;
+pub(super) mod quadratic;
+pub use balance::{CutPressureBalance, CutPressureForces};
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct ForceTorque {
     pub force_n: [f64; 3],
@@ -15,6 +20,17 @@ impl ForceTorque {
         force: f64,
         arm: [f64; 3],
     ) -> Result<(), VoxelMaterialError> {
+        self.apply_with(axis, force, arm, checked, multiply)
+    }
+
+    pub(super) fn apply_with(
+        &mut self,
+        axis: Axis,
+        force: f64,
+        arm: [f64; 3],
+        checked: impl Fn(f64) -> Result<f64, VoxelMaterialError>,
+        multiply: impl Fn(f64, f64) -> Result<f64, VoxelMaterialError>,
+    ) -> Result<(), VoxelMaterialError> {
         let d = axis.index();
         let a = (d + 1) % 3;
         let b = (d + 2) % 3;
@@ -25,7 +41,7 @@ impl ForceTorque {
     }
 }
 
-/// Interval pressure and explicit tangential viscous reaction on the solid.
+/// Interval pressure and tangential viscous reaction on the solid.
 /// Both moments are about `center_m` in world coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SolidLoad {
@@ -34,21 +50,44 @@ pub struct SolidLoad {
     pub viscosity: ForceTorque,
 }
 
-// Reconstruct at each planar patch. Interior pressure unknowns remain
-// Cartesian samples. Differentiate only across a shared open face, using a
-// one-sided difference when the body or exterior blocks the other side.
-fn cut_pressure(
-    state: &VoxelMaterialState,
+/// Tractions on one solid patch over an accepted interval, in geometry
+/// order. Multiply `-pressure_pa` by the outward area vector and
+/// `shear_pa` by its magnitude to recover the reported force in N.
+/// The linear pressure distribution also contributes a moment about
+/// the centroid, so centroid forces alone cannot recover exact torque.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CutWallLoad {
+    /// Pressure reconstructed at the patch centroid.
+    pub pressure_pa: f64,
+    /// Pressure in the adjoining cell before spatial reconstruction.
+    pub cell_pressure_pa: f64,
+    /// Interval-mean tangential traction in world XYZ, including any
+    /// implicit wall-strip impulses divided by the interval duration.
+    pub shear_pa: [f64; 3],
+}
+
+struct PressureSlope {
+    d: usize,
+    low: usize,
+    high: usize,
+    centered: bool,
+    offset_m: f64,
+    spacing_m: f64,
+}
+
+// Interior pressures are Cartesian samples. Differentiate only across a
+// shared open face. Both the reconstruction and its transpose must use
+// the same one-sided difference at a blocking wall or grid boundary.
+fn pressure_slopes(
     geometry: &crate::CutCellGeometry,
     wall: &crate::CutCellWall,
-) -> Result<(f64, [f64; 3]), VoxelMaterialError> {
-    let grid = &state.grid;
+    mut visit: impl FnMut(PressureSlope) -> Result<(), VoxelMaterialError>,
+) -> Result<(), VoxelMaterialError> {
+    let grid = geometry.geometry();
     let cell = super::coordinate(grid, wall.cell);
     let x = grid
         .cell_position(cell)
         .ok_or(VoxelMaterialError::GeometryMismatch)?;
-    let mut pressure = state.pressure[wall.cell];
-    let mut gradient = [0.0; 3];
     for axis in Axis::ALL {
         let d = axis.index();
         let sample = |high: bool| {
@@ -60,19 +99,121 @@ fn cut_pressure(
             }
             let neighbor = grid.cell_index(q)?;
             let face = if high { q } else { cell };
-            (geometry.open_areas(axis)[grid.face_unchecked(axis, face)] > 0.0)
-                .then_some(state.pressure[neighbor])
+            (geometry.open_areas(axis)[grid.face_unchecked(axis, face)] > 0.0).then_some(neighbor)
         };
-        let delta = match (sample(false), sample(true)) {
-            (Some(a), Some(b)) => 0.5 * (b - a),
-            (Some(a), None) => state.pressure[wall.cell] - a,
-            (None, Some(b)) => b - state.pressure[wall.cell],
+        let (low, high, centered) = match (sample(false), sample(true)) {
+            (Some(a), Some(b)) => (a, b, true),
+            (Some(a), None) => (a, wall.cell, false),
+            (None, Some(b)) => (wall.cell, b, false),
             (None, None) => continue,
         };
-        gradient[d] = divide(delta, grid.spacing()[d])?;
-        pressure = checked(pressure + multiply(wall.centroid_m[d] - x[d], gradient[d])?)?;
+        visit(PressureSlope {
+            d,
+            low,
+            high,
+            centered,
+            offset_m: wall.centroid_m[d] - x[d],
+            spacing_m: grid.spacing()[d],
+        })?;
     }
+    Ok(())
+}
+
+pub(super) fn cut_pressure(
+    state: &VoxelMaterialState,
+    geometry: &crate::CutCellGeometry,
+    wall: &crate::CutCellWall,
+) -> Result<(f64, [f64; 3]), VoxelMaterialError> {
+    pressure_at(&state.pressure, geometry, wall)
+}
+
+fn pressure_at(
+    samples: &[f64],
+    geometry: &crate::CutCellGeometry,
+    wall: &crate::CutCellWall,
+) -> Result<(f64, [f64; 3]), VoxelMaterialError> {
+    let mut pressure = samples[wall.cell];
+    let mut gradient = [0.0; 3];
+    pressure_slopes(geometry, wall, |s| {
+        let delta = samples[s.high] - samples[s.low];
+        gradient[s.d] = divide(if s.centered { 0.5 * delta } else { delta }, s.spacing_m)?;
+        pressure = checked(pressure + multiply(s.offset_m, gradient[s.d])?)?;
+        Ok(())
+    })?;
     Ok((pressure, gradient))
+}
+
+/// Cell weights in m² whose dot product with the pressure field gives
+/// the selected component of the pressure force on the solid in N.
+pub(super) fn cut_pressure_transpose(
+    state: &VoxelMaterialState,
+    axis: Axis,
+    mut select: impl FnMut(&crate::CutCellWall) -> bool,
+    weights: &mut [f64],
+) -> Result<(), VoxelMaterialError> {
+    weights.fill(0.);
+    if weights.len() != state.grid.cell_len() {
+        return Err(VoxelMaterialError::GeometryMismatch);
+    }
+    let geometry = state
+        .cut_cell_geometry()
+        .ok_or(VoxelMaterialError::GeometryMismatch)?;
+    for wall in geometry.walls() {
+        let area = -wall.area_vector_m2[axis.index()];
+        if !select(wall) || area == 0. {
+            continue;
+        }
+        weights[wall.cell] = checked(weights[wall.cell] + area)?;
+        pressure_slopes(geometry, wall, |s| {
+            let factor = divide(s.offset_m, s.spacing_m)?;
+            let weight = multiply(area, if s.centered { 0.5 * factor } else { factor })?;
+            weights[s.low] = checked(weights[s.low] - weight)?;
+            weights[s.high] = checked(weights[s.high] + weight)?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+// Return the cell sample and the extrapolated pressure on an aligned
+// wall. The normal points into the fluid. The open SST audit and the
+// integrated solid force use this same reconstruction.
+pub(super) fn aligned_pressure(
+    state: &VoxelMaterialState,
+    axis: Axis,
+    high: bool,
+    fluid: [usize; 3],
+) -> Result<(f64, f64), VoxelMaterialError> {
+    let grid = &state.grid;
+    let counts = grid.counts();
+    let d = axis.index();
+    let cell_pressure = state.pressure[grid.cell_unchecked(fluid)];
+    // One-sided linear extrapolation through the adjacent fluid cells.
+    // A one-cell gap next to an outer wall has only one sample.
+    let neighbor = if state.periodic.0[d]
+        || (if high {
+            fluid[d] + 1 < counts[d]
+        } else {
+            fluid[d] > 0
+        }) {
+        let mut q = fluid;
+        q[d] = if high {
+            state.periodic.next(d, q[d], counts[d])
+        } else {
+            state.periodic.previous(d, q[d], counts[d])
+        };
+        if state.solid_cell(q) {
+            cell_pressure
+        } else {
+            state.pressure[grid.cell_unchecked(q)]
+        }
+    } else {
+        cell_pressure
+    };
+    Ok((
+        cell_pressure,
+        checked(cell_pressure + 0.5 * (cell_pressure - neighbor))?,
+    ))
 }
 
 pub(crate) fn solid_load(
@@ -83,7 +224,6 @@ pub(crate) fn solid_load(
         return Ok(None);
     };
     let grid = &state.grid;
-    let counts = grid.counts();
     let center_m = solid.center(grid);
     let mut pressure = ForceTorque::default();
     if let Some(geometry) = state.cut_cell_geometry() {
@@ -117,30 +257,7 @@ pub(crate) fn solid_load(
     }
     solid.panels(|axis, high, face, fluid| {
         let d = axis.index();
-        let cell_pressure = state.pressure[grid.cell_unchecked(fluid)];
-        // One-sided linear extrapolation through the adjacent fluid cells.
-        // A one-cell gap next to an outer wall has only one sample.
-        let neighbor = if state.periodic.0[d]
-            || (if high {
-                fluid[d] + 1 < counts[d]
-            } else {
-                fluid[d] > 0
-            }) {
-            let mut q = fluid;
-            q[d] = if high {
-                state.periodic.next(d, q[d], counts[d])
-            } else {
-                state.periodic.previous(d, q[d], counts[d])
-            };
-            if solid.contains_cell(q) {
-                cell_pressure
-            } else {
-                state.pressure[grid.cell_unchecked(q)]
-            }
-        } else {
-            cell_pressure
-        };
-        let wall_pressure = checked(cell_pressure + 0.5 * (cell_pressure - neighbor))?;
+        let wall_pressure = aligned_pressure(state, axis, high, fluid)?.1;
         let area = divide(grid.cell_volume(), grid.spacing()[d])?;
         let force = multiply(wall_pressure, if high { -area } else { area })?;
         let position = grid
@@ -164,6 +281,9 @@ pub(crate) fn solid_load(
         viscosity,
     }))
 }
+
+#[cfg(test)]
+mod transpose_tests;
 
 #[cfg(test)]
 mod tests {

@@ -105,6 +105,10 @@ fn momentum(state: &VoxelMaterialState, faces: &[Vec<Face>; 3]) -> [f64; 3] {
 // A constrained normal face can exchange momentum through the normal
 // strain of its wet neighbour. These terms are separate from cut shear.
 fn normal_force(state: &VoxelMaterialState) -> [f64; 3] {
+    normal_force_with_mu(state, MU)
+}
+
+fn normal_force_with_mu(state: &VoxelMaterialState, mu: f64) -> [f64; 3] {
     let g = state.geometry();
     let [nx, ny, nz] = g.counts();
     let mut force = [0.; 3];
@@ -129,7 +133,7 @@ fn normal_force(state: &VoxelMaterialState) -> [f64; 3] {
                         continue;
                     }
                     let u = state.velocity(axis)[g.face_unchecked(axis, if lo { p } else { q })];
-                    force[d] -= 2. * MU * wet * u / g.spacing()[d].powi(2);
+                    force[d] -= 2. * mu * wet * u / g.spacing()[d].powi(2);
                 }
             }
         }
@@ -151,6 +155,12 @@ fn velocity_error(state: &VoxelMaterialState, faces: &[Vec<Face>; 3]) -> f64 {
         }
     }
     (error / reference).sqrt()
+}
+
+fn exact_impulse() -> f64 {
+    // F''(0)=2, integral of G on [-1,1] = 256/315.
+    let force = 2. * MU * SPEED / HEIGHT * (HALF * 256. / 315.).powi(2);
+    force * (-(-RATE * END).exp_m1()) / RATE
 }
 
 struct PlateResult {
@@ -227,9 +237,7 @@ fn compare(n: usize, phase: f64, planar: bool) -> PlateResult {
         );
         residual = residual.max(imbalance.abs());
     }
-    // F''(0)=2, integral of G on [-1,1] = 256/315.
-    let force = 2. * MU * SPEED / HEIGHT * (HALF * 256. / 315.).powi(2);
-    let exact = force * (-(-RATE * END).exp_m1()) / RATE;
+    let exact = exact_impulse();
     let error = wall[0] / exact - 1.;
     let source_error = source[0] / exact - 1.;
     let velocity = velocity_error(&state, &faces);
@@ -290,3 +298,5 @@ fn evolved_plate_impulse_fine() {
     let fine = check_offsets(64, [0.09, 0.41, 0.31, 0.16], [0.03, 0.025, 0.01, 0.065]);
     check_refinement(medium, fine);
 }
+
+mod coupled;

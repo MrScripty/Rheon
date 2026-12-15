@@ -13,6 +13,9 @@ pub(super) struct FluxTreeCell {
 pub(super) struct FluxTree {
     pub cells: Vec<FluxTreeCell>,
     pub root: [usize; 3],
+    /// With a pressure opening each extruded cross section can drain
+    /// independently. Only the small corrective flux follows this tree.
+    pub outlet_span: Option<usize>,
     pub depth: usize,
 }
 
@@ -47,14 +50,26 @@ impl FluxTree {
         if let Some((axis, 1)) = sink {
             root[axis.index()] = counts[axis.index()] - 1;
         }
-        let index = grid.cell_unchecked(root);
-        visited[index] = true;
-        // The root has no parent. Its entry is skipped during correction.
-        cells.push(FluxTreeCell {
-            index: index as u32,
-            axis: Axis::X,
-            parent_high: false,
-        });
+        let outlet_span = match (solid, sink) {
+            (SolidView::Cut(cut), Some(_)) => cut.spanning_axis().map(Axis::index),
+            (SolidView::Step(_), Some(_)) => Some(Axis::Z.index()),
+            _ => None,
+        };
+        // A pressure outlet can absorb the residual of each plane separately.
+        // Keep a single connected tree when no outlet is available.
+        for k in 0..outlet_span.map_or(1, |s| counts[s]) {
+            let mut point = root;
+            if let Some(s) = outlet_span {
+                point[s] = k;
+            }
+            let index = grid.cell_unchecked(point);
+            visited[index] = true;
+            cells.push(FluxTreeCell {
+                index: index as u32,
+                axis: Axis::X,
+                parent_high: false,
+            });
+        }
         let mut depth = 0;
         // A shortest path through a sliver can concentrate the rounding
         // residual of a whole column into a tiny volume. Grow the full-cell
@@ -70,7 +85,15 @@ impl FluxTree {
             while first < cells.len() {
                 let level_end = cells.len();
                 for i in first..level_end {
-                    append_children(grid, solid, &mut visited, &mut cells, i, full_only);
+                    append_children(
+                        grid,
+                        solid,
+                        &mut visited,
+                        &mut cells,
+                        i,
+                        full_only,
+                        outlet_span,
+                    );
                 }
                 if cells.len() > level_end {
                     depth += 1;
@@ -81,7 +104,12 @@ impl FluxTree {
         if cells.len() != fluid_count {
             return Err(VoxelMaterialError::DisconnectedFluid);
         }
-        Ok(Self { cells, root, depth })
+        Ok(Self {
+            cells,
+            root,
+            outlet_span,
+            depth,
+        })
     }
 
     pub fn allocated_bytes(&self) -> usize {
@@ -96,11 +124,15 @@ fn append_children(
     cells: &mut Vec<FluxTreeCell>,
     parent: usize,
     full_only: bool,
+    outlet_span: Option<usize>,
 ) {
     let cell = coordinate(grid, cells[parent].index as usize);
     let counts = grid.counts();
     for axis in Axis::ALL {
         let d = axis.index();
+        if outlet_span == Some(d) {
+            continue;
+        }
         for high in [false, true] {
             if (high && cell[d] + 1 == counts[d]) || (!high && cell[d] == 0) {
                 continue;

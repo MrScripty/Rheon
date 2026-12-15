@@ -607,6 +607,88 @@ fn incremental_cut_pressure_records_absolute_pressure_and_binds_both_tags() {
 }
 
 #[test]
+fn recording_distinguishes_reservoirs_from_developed_sections() {
+    let inflow = Inflow {
+        liquid_fraction: 1.,
+        temperature_kelvin: 300.,
+    };
+    let mut open = OpenBoundaries::default();
+    open.0[2] = [1., 0.].map(|pressure_pa| {
+        Some(OpenFace::Pressure {
+            pressure_pa,
+            inflow,
+        })
+    });
+    let mut sim = VoxelMaterialSimulation::new_with_physics(
+        grid(),
+        MaterialPair::water_air(),
+        &[1.; 512],
+        VoxelMaterialConfig {
+            gravity: [0.; 3],
+            pressure: PressureSettings {
+                relative_residual: 1e-10,
+                absolute_residual: 1e-12,
+                divergence_limit: 1e-8,
+                max_iterations: 2000,
+            },
+            memory_limit: LIMIT,
+        },
+        VoxelMaterialPhysics {
+            open_boundaries: open,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let header = run(&sim);
+    let initial = voxel_material_publication(&sim, 0, RECORD).unwrap();
+    RecordedVoxelMaterial::decode(&header, &initial).unwrap();
+    sim.enable_developed_pressure_ends().unwrap();
+    let identity = SessionIdentity {
+        run_id: 7,
+        source_revision: "developed".into(),
+    };
+    assert!(matches!(
+        voxel_material_run(identity, &sim, [0; 32], "channel"),
+        Err(RecordingError::Unsupported("developed pressure ends"))
+    ));
+    assert!(matches!(
+        voxel_material_publication(&sim, 0, RECORD),
+        Err(RecordingError::Unsupported("developed pressure ends"))
+    ));
+}
+
+#[test]
+fn legacy_profiles_reject_ramped_inlets_even_at_target_speed() {
+    for integrated in [false, true] {
+        let mut sim = simulation(
+            PressureBackend::Multigrid,
+            false,
+            open_thermal(MomentumTransport::Centered),
+        );
+        let dt = 1e-4;
+        if integrated {
+            sim.enable_integrated_inlet_ramp(dt).unwrap();
+        } else {
+            sim.enable_inlet_ramp(dt).unwrap();
+        }
+        assert_eq!(sim.step(dt, |_| false).unwrap().time, dt);
+        assert_eq!(sim.state().open_boundaries(), sim.target_open_boundaries());
+        let identity = SessionIdentity {
+            run_id: 7,
+            source_revision: "ramp".into(),
+        };
+        assert!(matches!(
+            voxel_material_run(identity, &sim, [0; 32], "cut"),
+            Err(RecordingError::Unsupported("time-dependent velocity inlet"))
+        ));
+        assert!(matches!(
+            voxel_material_publication(&sim, 1, RECORD),
+            Err(RecordingError::Unsupported("time-dependent velocity inlet"))
+        ));
+    }
+}
+
+#[test]
 fn legacy_profiles_cannot_silently_drop_planar_traction() {
     let mut sim = simulation(PressureBackend::Multigrid, false, Default::default());
     sim.enable_planar_wall_traction().unwrap();

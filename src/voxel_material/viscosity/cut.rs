@@ -1,6 +1,13 @@
 mod cubic;
 mod planar;
+mod prism;
 mod reconstruction;
+mod response;
+pub(in crate::voxel_material) use response::WallStripAudit;
+use response::fallback_fraction;
+pub use response::{WallSourceResponse, WallStripRegion};
+pub use strip::solver::WallStripFootprint;
+mod strip;
 use super::{
     Dof, EMPTY, MaterialViscosityWorkspace, VoxelMaterialError, VoxelMaterialState, checked,
     divide, multiply,
@@ -9,6 +16,24 @@ use crate::voxel_material::{CutWallStencil, coordinate};
 use crate::{Axis, CutCellGeometry, CutCellWall};
 pub use cubic::{CubicWallShear, CutWallCubicEstimate};
 pub use reconstruction::CutWallEstimate;
+pub(in crate::voxel_material) use strip::solver::{Profiles, WallStrips};
+
+type Sample = ([usize; 3], f64);
+
+// A periodic extrusion needs at most the four outward candidates in
+// the cross-section. Ordinary meshes retain their single nearest sample.
+struct Anchors {
+    points: [Sample; 4],
+    count: usize,
+}
+
+fn sample(
+    cut: &CutCellGeometry,
+    wall: &CutCellWall,
+    normal: [f64; 3],
+) -> Result<Sample, VoxelMaterialError> {
+    Ok(anchors(cut, wall, normal)?.points[0])
+}
 
 // Choose the nearest Cartesian velocity sample with a full cell on the
 // fluid side of the supporting plane. The outward corner shift spans that
@@ -16,22 +41,29 @@ pub use reconstruction::CutWallEstimate;
 // distance in the normal derivative is measured from the actual patch.
 // This avoids interpreting velocities carried by two half cells as if they
 // were sampled in a sliver an arbitrarily small distance from the wall.
-fn sample(
+fn anchors(
     cut: &CutCellGeometry,
     wall: &CutCellWall,
     normal: [f64; 3],
-) -> Result<([usize; 3], f64), VoxelMaterialError> {
+) -> Result<Anchors, VoxelMaterialError> {
     let grid = cut.geometry();
     let cell = coordinate(grid, wall.cell);
     let h = grid.spacing();
     let half = 0.5 * (0..3).map(|d| normal[d].abs() * h[d]).sum::<f64>();
-    let mut best = None;
+    let mut best = Anchors {
+        points: [([0; 3], 0.); 4],
+        count: 0,
+    };
+    let span = cut.spanning_axis().map(Axis::index);
     let mut minimum = f64::INFINITY;
     // A concave notch may have a second wall in the outward octant.
     // Search both transverse directions and check actual line of sight.
     let general = cut.source_mesh().policy() == crate::MeshPolicy::TwoSidedSurface;
     let candidates = if general { 27 } else { 8 };
     for mask in 0..candidates {
+        if span.is_some_and(|d| mask & (1 << d) != 0) {
+            continue;
+        }
         let mut q = cell;
         for d in 0..3 {
             if general {
@@ -64,21 +96,46 @@ fn sample(
         // subtraction error at large absolute coordinates, but require
         // a resolved normal distance even there.
         let roundoff = 16.0 * f64::EPSILON * position.iter().map(|v| v.abs()).sum::<f64>();
-        if distance >= half - roundoff.min(0.5 * half)
-            && length_sq < minimum
+        if distance < half - roundoff.min(0.5 * half) {
+            continue;
+        }
+        // Reflection across the duct can exchange which of two mathematically
+        // equidistant centres rounds nearer. Split the area only when the
+        // offsets along the normal agree as well. This preserves the stencil
+        // of a planar wall and does not depend on the input velocities.
+        if let Some(s) = span
+            && best.count > 0
+        {
+            let tolerance = 16.
+                * f64::EPSILON
+                * (0..3)
+                    .filter(|&d| d != s)
+                    .map(|d| position[d].abs() + wall.centroid_m[d].abs() + h[d])
+                    .sum::<f64>();
+            if (length_sq.sqrt() - minimum.sqrt()).abs() <= tolerance
+                && (distance - best.points[0].1).abs() <= tolerance
+            {
+                best.points[best.count] = (q, distance);
+                best.count += 1;
+                continue;
+            }
+        }
+        if length_sq < minimum
             && (!general
                 || cut
                     .source_mesh()
                     .visible_from_wall(wall.centroid_m, position, distance))
         {
-            best = Some((q, distance));
+            best.points[0] = (q, distance);
+            best.count = 1;
             minimum = length_sq;
         }
     }
-    best.ok_or(VoxelMaterialError::UnresolvedWallSample { cell: wall.cell })
+    if best.count == 0 {
+        return Err(VoxelMaterialError::UnresolvedWallSample { cell: wall.cell });
+    }
+    Ok(best)
 }
-
-type Sample = ([usize; 3], f64);
 
 #[derive(Clone, Copy)]
 pub(in crate::voxel_material) struct WallSample {
@@ -112,12 +169,38 @@ fn visit_terms(
         return Ok(None);
     }
     let normal = wall.area_vector_m2.map(|a| a / area);
-    let (cell, distance) = sample(cut, wall, normal)?;
+    let anchors = anchors(cut, wall, normal)?;
+    let anchor = anchors.points[0];
     if state.uses_planar_wall_traction()
-        && let Some(stencil) = planar::Stencil::new(state, cut, wall, (cell, distance))
+        && let Some(stencil) = planar::Stencil::new(state, cut, wall, anchor)
     {
         return stencil.apply(state, multiply(mu, area)?, visit).map(Some);
     }
+    // Each sample contributes its own nonnegative strain energy. The
+    // operator, stability bound and wall reaction all use the same shares.
+    let legs = state
+        .prism_traction
+        .and_then(|rule| prism::Legs::new(cut, wall, area, rule));
+    let weight = divide(multiply(mu, area)?, anchors.count as f64)?;
+    for &point in &anchors.points[..anchors.count] {
+        full_cell_terms(state, point, normal, weight, legs.as_ref(), &mut visit)?;
+    }
+    let mut sample = WallSample::full(anchor);
+    if let Some(legs) = legs {
+        sample.distance = sample.distance.max(legs.distance);
+        sample.stencil = legs.stencil();
+    }
+    Ok(Some(sample))
+}
+
+fn full_cell_terms(
+    state: &VoxelMaterialState,
+    (cell, distance): Sample,
+    normal: [f64; 3],
+    weight: f64,
+    legs: Option<&prism::Legs>,
+    mut visit: impl FnMut(&[Dof; 4], f64, &[(Axis, f64)]) -> Result<(), VoxelMaterialError>,
+) -> Result<(), VoxelMaterialError> {
     let mut interpolation = [[EMPTY; 2]; 3];
     for (d, pair) in interpolation.iter_mut().enumerate() {
         let mut high = cell;
@@ -127,8 +210,12 @@ fn visit_terms(
             Dof::sample(state, d, high, 0.5)?,
         ];
     }
-    let stiffness = divide(multiply(mu, area)?, distance)?;
+    let stiffness = divide(weight, distance)?;
     for d in 0..3 {
+        if let Some(t) = legs.filter(|t| t.span == d) {
+            t.apply(state, normal, weight, &mut visit)?;
+            continue;
+        }
         let a = (d + 1) % 3;
         let b = (d + 2) % 3;
         let mut dofs = [EMPTY; 4];
@@ -141,20 +228,23 @@ fn visit_terms(
             };
             *dof = interpolation[component][i % 2];
             dof.coefficient = multiply(dof.coefficient, scale)?;
-            speed =
-                checked(speed + multiply(dof.coefficient, state.velocity[component][dof.index])?)?;
+            speed = state.viscous_sum(
+                speed
+                    + state
+                        .viscous_product(dof.coefficient, state.velocity[component][dof.index])?,
+            )?;
         }
-        let reaction = multiply(stiffness, speed)?;
+        let reaction = state.viscous_product(stiffness, speed)?;
         visit(
             &dofs,
             stiffness,
             &[
-                (Axis::ALL[b], multiply(normal[a], reaction)?),
-                (Axis::ALL[a], multiply(-normal[b], reaction)?),
+                (Axis::ALL[b], state.viscous_product(normal[a], reaction)?),
+                (Axis::ALL[a], state.viscous_product(-normal[b], reaction)?),
             ],
         )?;
     }
-    Ok(Some(WallSample::full((cell, distance))))
+    Ok(())
 }
 
 fn patch_area(wall: &CutCellWall) -> Result<f64, VoxelMaterialError> {
@@ -169,20 +259,36 @@ fn endpoint_shear(
     cut: &CutCellGeometry,
     wall: &CutCellWall,
 ) -> Result<([f64; 3], Option<WallSample>), VoxelMaterialError> {
+    patch_shear(state, cut, wall, |_, _| Ok(()))
+}
+
+fn patch_shear(
+    state: &VoxelMaterialState,
+    cut: &CutCellGeometry,
+    wall: &CutCellWall,
+    mut observe: impl FnMut(&[Dof; 4], f64) -> Result<(), VoxelMaterialError>,
+) -> Result<([f64; 3], Option<WallSample>), VoxelMaterialError> {
     let area = patch_area(wall)?;
     let mut force = [0.; 3];
-    let point = visit_terms(state, cut, wall, area, |_, _, terms| {
+    let point = visit_terms(state, cut, wall, area, |dofs, stiffness, terms| {
+        observe(dofs, stiffness)?;
         for &(axis, value) in terms {
             let f = &mut force[axis.index()];
-            *f = checked(*f + value)?;
+            *f = state.viscous_sum(*f + value)?;
         }
         Ok(())
     })?;
     let [x, y, z] = force;
-    Ok((
-        [divide(x, area)?, divide(y, area)?, divide(z, area)?],
-        point,
-    ))
+    let shear = [
+        state.viscous_ratio(x, area)?,
+        state.viscous_ratio(y, area)?,
+        state.viscous_ratio(z, area)?,
+    ];
+    if let Some(profiles) = &state.strips {
+        profiles.endpoint(state, wall.cell, shear, point)
+    } else {
+        Ok((shear, point))
+    }
 }
 
 impl VoxelMaterialState {
@@ -210,7 +316,8 @@ impl VoxelMaterialState {
     /// grids without cut geometry. No pressure contribution is included.
     ///
     /// This samples the current velocity. The accepted interval load uses
-    /// the intermediate velocity after advection and before viscosity.
+    /// the intermediate velocity after advection for explicit terms and
+    /// the integrated reaction for implicit wall strips.
     pub fn cut_wall_shear_pa(
         &self,
     ) -> impl Iterator<Item = Result<(&CutCellWall, [f64; 3]), VoxelMaterialError>> {
@@ -218,6 +325,31 @@ impl VoxelMaterialState {
             cut.walls().iter().map(move |wall| {
                 let (shear, _) = endpoint_shear(self, cut, wall)?;
                 Ok((wall, shear))
+            })
+        })
+    }
+
+    // The explicit work audit observes every strain before summing the
+    // forces. Tied anchors and higher order stencils contribute separate
+    // squares, which cannot be recovered from the resultant traction.
+    pub(in crate::voxel_material) fn cut_wall_shear_work(
+        &self,
+    ) -> impl Iterator<Item = Result<([f64; 3], f64), VoxelMaterialError>> {
+        self.cut_cell_geometry().into_iter().flat_map(move |cut| {
+            cut.walls().iter().map(move |wall| {
+                let mut power = 0.;
+                let mut roundoff = super::WorkRoundoff::default();
+                let (shear, _) = patch_shear(self, cut, wall, |dofs, stiffness| {
+                    let mut strain = 0.;
+                    for dof in dofs {
+                        let speed = self.velocity[dof.axis][dof.index];
+                        let term = self.strain_product(dof.coefficient, speed)?;
+                        strain = super::viscous_value(strain + term)?;
+                    }
+                    power = checked(power + roundoff.square(stiffness, strain, false)?)?;
+                    Ok(())
+                })?;
+                Ok((shear, power))
             })
         })
     }
@@ -271,7 +403,7 @@ impl SpacingTotals {
         force_magnitude: f64,
         distance: f64,
     ) -> Result<(), VoxelMaterialError> {
-        let stress = divide(force_magnitude, area)?;
+        let stress = state.viscous_ratio(force_magnitude, area)?;
         let (speed, Some(value)) = state.friction_and_spacing(wall, stress, distance)? else {
             return Ok(());
         };
@@ -320,7 +452,7 @@ impl ShearTotals {
         wall: &CutCellWall,
         area: f64,
         [x, y, z]: [f64; 3],
-        sample: Option<WallSample>,
+        distance: Option<f64>,
     ) {
         let magnitude = x.hypot(y).hypot(z);
         let stress = magnitude / area;
@@ -330,12 +462,12 @@ impl ShearTotals {
         }
         self.area += area;
         self.sum_magnitudes += magnitude;
-        if let Some(point) = sample
+        if let Some(distance) = distance
             && !self.spacing.invalid
         {
             self.spacing.invalid = self
                 .spacing
-                .add(state, wall, area, magnitude, point.distance)
+                .add(state, wall, area, magnitude, distance)
                 .is_err();
         }
     }
@@ -373,14 +505,15 @@ impl MaterialViscosityWorkspace {
         let area = patch_area(wall)?;
         let mut force = [0.; 3];
         let sample = visit_terms(state, cut, wall, area, |dofs, stiffness, terms| {
-            self.strain(state, dofs, stiffness)?;
+            self.solid_strain(state, dofs, stiffness)?;
             for &(axis, value) in terms {
                 self.wall_reaction.apply(axis, value, arm)?;
                 force[axis.index()] += value;
             }
             Ok(())
         })?;
-        self.cut_shear_totals.add(state, wall, area, force, sample);
+        self.cut_shear_totals
+            .add(state, wall, area, force, sample.map(|p| p.distance));
         Ok(())
     }
 }
