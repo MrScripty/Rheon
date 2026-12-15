@@ -147,6 +147,9 @@ A one-step derivative of a periodic cosine mode has exact decay rate
 32 and 64 parent layers were 0.135709844, 0.136842909 and 0.137026748
 s⁻¹. These are spatial checks on a prescribed smooth mode. They do
 not establish long-time decay in an evolving wake.
+The [vortex and diagonal wave](voxel-viscous-decay.md) extend the
+comparison to evolving periodic solutions. The vortex tracks kinetic
+energy through transport, shared stress and projection on every step.
 
 The [three-axis test](../../src/voxel_material/step/refinement/viscous_edges.rs)
 uses the actual bracket at 24³ with a buffer of two parent cells.
