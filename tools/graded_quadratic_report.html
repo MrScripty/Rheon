@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-__SCRIPT_HASH__'; base-uri 'none'; form-action 'none'">
+<title>Reynolds stress comparison · Rheon</title>
+<style>
+:root{--ink:#142f42;--muted:#4d6674;--line:#d6e1e5;--qcr:#00776c;--linear:#ad4f18;
+  color:var(--ink);background:#f0f5f6;font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+*{box-sizing:border-box}
+body,h1,h2,h3,p,figure{margin:0}
+.wrap{width:min(100% - 56px,1280px);margin:auto}
+header{background:#112b3c;color:white;padding:21px 0}
+.brand,.legend,.heading{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+.brand{font-weight:720;font-size:16px}
+.brand span{border-left:1px solid #54717d;margin-left:6px;padding-left:15px;color:#bcdae3;
+  text-transform:uppercase;font-size:11px;letter-spacing:.14em}
+h1{font-size:clamp(26px,3vw,36px);letter-spacing:-.04em;margin:7px 0 2px}
+header p{color:#c8dde6;font-size:14px}
+h2{font-size:22px;letter-spacing:-.035em}
+h3{font-size:17px;letter-spacing:-.02em}
+section,details{margin:18px 0}
+.panel,figure,details{background:white;border:1px solid var(--line);border-radius:12px;padding:16px 18px;min-width:0}
+.controls,.charts{display:grid;gap:14px}
+.controls{grid-template-columns:1.6fr 1fr .85fr 1.5fr auto;align-items:end}
+label{display:grid;gap:5px;font-weight:650;font-size:13px;min-width:0}
+select,button{min-width:0;max-width:100%;padding:8px 11px;min-height:40px;color:var(--ink);
+  background:#fff;border:1px solid #aabdca;border-radius:6px;cursor:pointer;font:600 14px system-ui}
+button,summary{color:var(--qcr)}
+button{padding-inline:18px}
+select:hover,button:hover{border-color:var(--qcr)}
+:focus-visible{outline:3px solid #247cd3;outline-offset:2px}
+.heading{justify-content:space-between;margin-bottom:10px}
+.legend{gap:7px;font-size:14px}
+.legend span{margin-right:10px}
+.dot{background:var(--ink);width:8px;height:8px;border-radius:50%}
+.dash,.solid{width:26px;border-top:3px solid var(--qcr)}
+.dash{border-top:3px dashed var(--linear)}
+.charts{grid-template-columns:1fr 1fr minmax(265px,.72fr)}
+figure{padding:15px}
+.chart{display:block;width:100%;margin:9px auto 0}
+.chart text{font:13px system-ui;fill:var(--muted)}
+.chart .axis{font-weight:640}
+figcaption,.note,footer{font-size:13px;color:var(--muted)}
+.note{margin-top:10px}
+table{width:100%;text-align:right;border-collapse:collapse;font-size:14px;margin:10px 0}
+td,th{padding:7px;border-bottom:1px solid #e3ecef;white-space:nowrap}
+th{font-weight:630}
+th:first-child{text-align:left}
+tr.selected{background:#def3ef}
+tfoot{font-weight:700}
+#stationTable th:nth-child(2){color:var(--linear)}
+#stationTable th:nth-child(3){color:var(--qcr)}
+details{padding:13px 18px}
+summary{cursor:pointer;font-size:14px;font-weight:670}
+.scroll{overflow:auto}
+#profileTable th:first-child{position:sticky;left:0;background:#f1f6f7}
+footer{padding-bottom:24px}
+footer p+p{margin-top:5px}
+@media(max-width:1060px){
+  .charts{grid-template-columns:1fr 1fr}
+  .panel:last-child{grid-column:1/-1}
+  .controls{grid-template-columns:1.8fr 1fr .85fr}
+  label:last-of-type{grid-column:1/3}
+}
+@media(max-width:720px){
+  .wrap{width:calc(100% - 26px)}
+  .controls{grid-template-columns:1fr 1fr;gap:9px}
+  label:first-child{grid-column:1/-1}
+  .controls button{grid-column:1/-1;min-height:34px}
+  .charts{grid-template-columns:1fr}
+  .legend{font-size:13px}
+  .panel,figure{padding:12px}
+  .legend span{margin-right:3px}
+}
+@media print{
+  .wrap{width:100%}
+  header,body,header p,.brand span{background:white;color:#142f42}
+  figure,.panel{break-inside:avoid}
+  button{display:none}
+}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="brand">
+    <svg width="25" height="18" viewBox="0 0 25 18" aria-hidden="true">
+      <path d="M0 4H10C17 4 15 12 25 12M0 9H9C15 9 14 17 25 17M0 1H11C20 1 18 7 25 7" fill="none" stroke="#67e0cb" stroke-width="2"/>
+    </svg>
+    Rheon <span>Flow validation</span>
+  </div>
+  <h1>Reynolds stress comparison</h1>
+  <p>Backward-facing step · Re<sub>H</sub> = 36,000 · Driver–Seegmiller experiment</p>
+</div></header>
+<main class="wrap">
+  <noscript>This offline report needs JavaScript to display the profiles.</noscript>
+  <section class="panel" aria-label="Comparison settings">
+    <div class="controls">
+      <label>Simulation case<select id="case"></select></label>
+      <label>Time window<select id="window"></select></label>
+      <label>Station x/H<select id="station"></select></label>
+      <label>Velocity gradient<select id="source">
+        <option value="simulated">Simulated fields</option>
+        <option value="holdout">Measured gradient · holdout</option>
+      </select></label>
+      <button id="reset" type="button">Reset</button>
+    </div>
+    <p class="note" id="sourceNote"></p>
+  </section>
+  <section aria-labelledby="status">
+    <div class="heading">
+      <h2 id="status" role="status"></h2>
+      <div class="legend">
+        <i class="dot"></i><span>Measured</span>
+        <i class="dash"></i><span>Linear</span>
+        <i class="solid"></i><span>QCR2000</span>
+      </div>
+    </div>
+    <div class="charts">
+      <figure>
+        <h3>Normal stress half-difference</h3>
+        <svg class="chart" id="normal" role="img" viewBox="0 0 360 304" aria-label="Normal stress half-difference against height"></svg>
+        <figcaption>N = (⟨u′²⟩ − ⟨v′²⟩) / 2. Positive values mean larger streamwise fluctuations.</figcaption>
+      </figure>
+      <figure>
+        <h3>Downward shear stress</h3>
+        <svg class="chart" id="shear" role="img" viewBox="0 0 360 304" aria-label="Downward shear stress against height"></svg>
+        <figcaption>S = −⟨u′v′⟩. Positive values indicate downward transport of streamwise momentum.</figcaption>
+      </figure>
+      <div class="panel">
+        <h3>Joint relative error</h3>
+        <table id="stationTable" aria-label="Relative error for both stress components">
+          <thead><tr><th>x/H</th><th>Linear</th><th>QCR2000</th></tr></thead>
+          <tbody></tbody><tfoot></tfoot>
+        </table>
+        <p class="note">Lower is better. Each percentage divides the joint error norm for N and S by the measured norm. The total pools all 119 locations.</p>
+      </div>
+    </div>
+  </section>
+  <details>
+    <summary id="profileTitle">Profile values in millipascals</summary>
+    <div class="scroll" role="region" aria-label="Profile values" tabindex="0">
+      <table id="profileTable">
+        <thead><tr><th>y/H</th><th>Measured N</th><th>Linear N</th><th>QCR2000 N</th><th>Measured S</th><th>Linear S</th><th>QCR2000 S</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </details>
+  <footer>
+    <p>Both models use the same frozen flow solution. The stress tensors are constrained to be positive semidefinite. The flow has not been recomputed with QCR2000.</p>
+    <p>H is the step height. The lip is at y/H = 1. Density is 1 kg/m³ and 1 mPa = 0.001 Pa. A dash marks a zero measured norm.</p>
+  </footer>
+</main>
+<script type="application/json" id="data">__QUADRATIC_DATA__</script>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const cases = JSON.parse(el("data").textContent);
+const windowKey = w => w.start + "-" + w.end;
+const run = () => cases.find(c => c.case === el("case").value);
+function options(id, choices, preferred) {
+  const select = el(id);
+  select.replaceChildren(...choices.map(([value,label]) => new Option(label, value)));
+  if (choices.some(([value]) => value === preferred)) select.value = preferred;
+}
+function windows(preferred) {
+  const choices = run().windows.map(w => [windowKey(w), w.start+"–"+w.end+" s"]);
+  options("window", choices, choices.some(([v]) => v === preferred) ? preferred : choices.at(-1)[0]);
+}
+function graphic(svg, tag, attrs, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key,value] of Object.entries(attrs)) node.setAttribute(key,value);
+  if (text !== undefined) node.textContent = text;
+  svg.append(node);
+}
+function plot(id, component, samples, fields) {
+  const svg = el(id);
+  svg.replaceChildren();
+  const values = samples.flatMap(p => fields.map(f => 1000*p[f+"_"+component]));
+  const low = Math.min(0,...values), high = Math.max(0,...values);
+  const scale = (high-low || 1)/4;
+  const base = 10**Math.floor(Math.log10(scale));
+  const step = base*[1,2,2.5,5,10].find(v => v*base >= scale);
+  const left = Math.floor(low/step), right = Math.ceil(high/step) || (left===0 ? 1 : 0);
+  const x = value => 42 + 295*(value/step-left)/(right-left);
+  const y = height => 258 - 130*height;
+  const line = (x1,y1,x2,y2,attrs) => graphic(svg,"line",{x1,y1,x2,y2,...attrs});
+  const label = (x,y,t,anchor="middle",style="") => graphic(svg,"text",{x,y,"text-anchor":anchor,"class":style},t);
+  label(5,14,"y/H","start","axis");
+  for (let i=left;i<=right;i++) {
+    const pos = x(i*step);
+    line(pos,24,pos,258,{stroke:i===0?"#8ca7b5":"#e0e9eb"});
+    label(pos,276,Number((i*step).toPrecision(4)));
+  }
+  for (const h of [0,.25,.5,.75,1,1.25,1.5,1.75]) {
+    label(34,y(h)+4,h,"end");
+    line(42,y(h),337,y(h),{stroke:h===1?"#94acb7":"#e0e9eb","stroke-dasharray":h===1?"4 4":"none"});
+  }
+  label(190,298,component.toUpperCase()+" (mPa)","middle","axis");
+  for (const index of [1,2]) {
+    const points = samples.map(p => [x(1000*p[fields[index]+"_"+component]),y(p.y)].join(",")).join(" ");
+    graphic(svg,"polyline",{points,fill:"none",stroke:index===1?"var(--linear)":"var(--qcr)",
+      "stroke-dasharray":index===1?"6 4":"none","stroke-width":2.8,"stroke-linejoin":"round"});
+  }
+  for (const p of samples) {
+    graphic(svg,"circle",{cx:x(1000*p["measured_"+component]),cy:y(p.y),r:3.6,fill:"var(--ink)",stroke:"white"});
+  }
+}
+function tableRow(rows, cells, selected=false) {
+  const row = rows.insertRow();
+  if (selected) row.className = "selected";
+  cells.forEach((value,i) => {
+    const cell = document.createElement(i ? "td" : "th");
+    if (!i) cell.scope = "row";
+    cell.textContent = value;
+    row.append(cell);
+  });
+}
+function draw() {
+  const w = run().windows.find(w => windowKey(w) === el("window").value);
+  const station = w.stations.find(s => s.x === Number(el("station").value));
+  const hold = el("source").value === "holdout";
+  const fields = ["measured",...(hold ? ["holdout_linear","holdout_qcr"] : ["linear","qcr"])];
+  el("sourceNote").textContent = hold
+    ? "Each station’s gradient comes from neighboring measurements, excluding that station. Turbulent kinetic energy and eddy viscosity still come from the simulation."
+    : "Both models use the simulated velocity gradient, turbulent kinetic energy and eddy viscosity.";
+  el("status").textContent = "Profiles at x/H = "+station.x+" · "+w.start+"–"+w.end+" s";
+  plot("normal","n",station.points,fields);
+  plot("shear","s",station.points,fields);
+  const table = el("stationTable"), body = table.tBodies[0];
+  body.replaceChildren();
+  table.tFoot.replaceChildren();
+  const percent = value => value === null ? "—" : (100*value).toFixed(1)+"%";
+  const scores = s => fields.slice(1).map(f => percent(s.errors[f]));
+  for (const s of w.stations) tableRow(body,[s.x,...scores(s)],s === station);
+  tableRow(table.tFoot,["Total",...scores(w)]);
+  const profile = el("profileTable").tBodies[0];
+  profile.replaceChildren();
+  el("profileTitle").textContent = "Profile values in millipascals at x/H = "+station.x;
+  for (const p of station.points) {
+    const values = ["n","s"].flatMap(k => fields.map(f => (1000*p[f+"_"+k]).toFixed(4)));
+    tableRow(profile,[p.y,...values]);
+  }
+}
+function reset() {
+  options("case",cases.map(c=>[c.case,c.case]),"limited_x4_y20");
+  windows("80-120");
+  options("station",run().windows[0].stations.map(s=>[String(s.x),String(s.x)]),"4");
+  el("source").value = "simulated";
+  draw();
+}
+el("case").addEventListener("change",()=>{windows(el("window").value);draw()});
+for (const id of ["window","source","station"]) el(id).addEventListener("change",draw);
+el("reset").addEventListener("click",reset);
+reset();
+</script>
+</body>
+</html>

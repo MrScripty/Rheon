@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-__SCRIPT_HASH__'; base-uri 'none'; form-action 'none'">
+<title>Backward-facing step · Rheon</title>
+<style>
+:root {
+  --ink:#132f40; --muted:#4b6674; --border:#d3e0e4; --linear:#a34912; --qcr:#006f63;
+  background:#f0f5f6; color:var(--ink); font:15px/1.45 system-ui,sans-serif;
+  font-variant-numeric:tabular-nums;
+}
+* {box-sizing:border-box}
+body,h1,h2,h3,p,figure {margin:0}
+.wrap {width:min(100% - 56px,1250px); margin:auto}
+header {background:#112b3c; color:white; padding:21px 0}
+.brand,.heading,.legend,.errors {display:flex; align-items:center; flex-wrap:wrap; gap:9px}
+.brand {font-weight:720; font-size:16px}
+.brand span {border-left:1px solid #54717d; margin-left:6px; padding-left:15px;
+  color:#bcdae3; text-transform:uppercase; font-size:11px; letter-spacing:.14em}
+h1 {font-size:clamp(26px,3vw,36px); letter-spacing:-.04em; margin:7px 0 2px}
+header p {font-size:14px; color:#c8dde6}
+h2 {font-size:21px; letter-spacing:-.03em}
+h3 {font-size:17px; letter-spacing:-.02em}
+section,details {margin:16px 0}
+.card,figure,details {background:white; border:1px solid var(--border); border-radius:12px;
+  padding:15px 18px; min-width:0}
+.controls,.grid {display:grid; gap:14px}
+.controls {grid-template-columns:2fr .8fr .9fr auto; align-items:end}
+#settings {display:none; grid-column:1/-1; font-size:13px; color:var(--muted)}
+label {display:grid; gap:5px; font-weight:650; font-size:13px; min-width:0}
+select,button {min-width:0; max-width:100%; padding:8px 11px; min-height:40px; color:var(--ink);
+  background:white; border:1px solid #aabdca; border-radius:6px; cursor:pointer; font:600 14px system-ui}
+button,summary {color:var(--qcr)}
+button {padding-inline:18px}
+select:hover,button:hover {border-color:var(--qcr)}
+:focus-visible {outline:3px solid #247cd3; outline-offset:2px}
+.overview {grid-template-columns:minmax(338px,1fr) 1.38fr}
+.heading {justify-content:space-between; margin-bottom:10px}
+.legend {gap:7px; font-size:14px}
+.legend span {margin-right:8px}
+.dot {background:var(--ink); width:8px; height:8px; border-radius:50%}
+.dash,.solid {width:26px; border-top:3px solid var(--qcr)}
+.dash {border-top:3px dashed var(--linear)}
+.charts {grid-template-columns:repeat(3,minmax(0,1fr))}
+figure {padding:14px}
+.chart {display:block; width:100%; margin:6px auto 0}
+.chart text {font:13px system-ui; fill:var(--muted)}
+.chart .axis {font-weight:640}
+figcaption,.note,footer {font-size:13px; color:var(--muted)}
+.note {margin-top:8px}
+.errors {gap:6px 10px; justify-content:space-between; border-top:1px solid var(--border);
+  padding-top:10px; font-size:13px}
+.linear,.qcr {font-weight:670}
+.linear {color:var(--linear)}
+.qcr {color:var(--qcr)}
+.attachment {display:grid; align-content:space-between}
+.attachment .chart {max-width:450px}
+.readings {display:flex; gap:15px; margin-top:10px}
+.readings span {font-size:14px; flex:1; min-width:0}
+.readings strong {display:block; font-size:clamp(18px,2vw,25px); letter-spacing:-.04em}
+table {border-collapse:collapse; width:100%; text-align:right; font-size:14px; margin-top:6px}
+td,th {padding:6px; border-bottom:1px solid #e2ebee}
+td {white-space:nowrap}
+th {font-weight:620}
+th:first-child {text-align:left; padding-left:0}
+td:last-child, th:last-child {padding-right:0}
+tbody th {font-weight:500}
+summary {cursor:pointer; font-size:14px; font-weight:670}
+.scroll {overflow:auto}
+#profileTable th {white-space:nowrap}
+#profileTable th:first-child {position:sticky; left:0; background:#f0f5f6; padding-left:7px}
+footer {padding-bottom:22px}
+footer p+p {margin-top:5px}
+@media(max-width:980px) {
+  .charts {gap:9px}
+  figure {padding:10px}
+  .controls {grid-template-columns:1fr 1fr auto}
+  .controls label:first-child {grid-column:1/-1}
+  .overview {grid-template-columns:1fr 1.25fr}
+  .overview .card {padding:12px}
+}
+@media(max-width:800px) {
+  .wrap {width:calc(100% - 26px)}
+  .overview,.charts {grid-template-columns:1fr}
+  .charts .chart {max-width:415px}
+  .readings strong {font-size:22px}
+  .legend {font-size:13px}
+  .legend span {margin-right:2px}
+}
+@media(max-width:550px) {
+  #settings {display:block}
+  .controls {grid-template-columns:1fr 1fr; gap:9px; padding:12px}
+  .controls button {grid-column:1/-1; min-height:34px}
+  select {padding-inline:5px; font-size:13px}
+  .readings {gap:6px}
+  .readings span,.errors {font-size:12px}
+  .readings strong {font-size:18px}
+  table {font-size:12px}
+  th,td {padding:6px 3px}
+}
+@media print {
+  .wrap {width:100%}
+  header,header p,body,.brand span {background:white; color:var(--ink)}
+  .card,figure {break-inside:avoid}
+  button {display:none}
+}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="brand">
+    <svg width="25" height="18" viewBox="0 0 25 18" aria-hidden="true">
+      <path d="M0 4H10C17 4 15 12 25 12M0 9H9C15 9 14 17 25 17M0 1H11C20 1 18 7 25 7" fill="none" stroke="#67e0cb" stroke-width="2"/>
+    </svg>
+    Rheon <span>Flow validation</span>
+  </div>
+  <h1>Flow over a backward-facing step</h1>
+  <p>Linear SST and coupled QCR2000 · Driver–Seegmiller experiment · Re<sub>H</sub> = 36,000</p>
+</div></header>
+<main class="wrap">
+  <noscript>This offline report needs JavaScript to display the results.</noscript>
+  <section class="card controls" aria-label="Comparison settings">
+    <label>Simulation case<select id="case"></select></label>
+    <label>Time window<select id="window"></select></label>
+    <label>Profile station<select id="station"></select></label>
+    <button type="button" id="reset">Reset</button>
+    <p id="settings"></p>
+  </section>
+  <section class="grid overview" aria-label="Results across the selected run and time window">
+    <div class="card attachment">
+      <h2>Reattachment distance</h2>
+      <div class="readings">
+        <span>Measured<strong id="reference"></strong></span>
+        <span class="linear">Linear<strong id="linearDistance"></strong></span>
+        <span class="qcr">QCR2000<strong id="qcrDistance"></strong></span>
+      </div>
+      <svg class="chart" id="distance" aria-hidden="true" viewBox="0 0 390 106"></svg>
+      <p class="note" id="distanceNote"></p>
+    </div>
+    <div class="card">
+      <h2>Errors across all stations</h2>
+      <table id="metrics" aria-label="Root mean square errors for this time window">
+        <thead><tr><th>Quantity</th><th class="linear">Linear</th><th class="qcr">QCR2000</th><th>Change</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="note">Change is relative to the linear root mean square error. A negative value means QCR2000 reduced the error.</p>
+    </div>
+  </section>
+  <section aria-labelledby="status">
+    <div class="heading">
+      <h2 id="status" role="status"></h2>
+      <div class="legend">
+        <i class="dot"></i><span>Measured</span>
+        <i class="dash"></i><span>Linear</span>
+        <i class="solid"></i><span>QCR2000</span>
+      </div>
+    </div>
+    <div class="grid charts">
+      <figure>
+        <h3>Streamwise velocity</h3>
+        <svg class="chart" id="u" role="img" viewBox="0 0 350 286" aria-label="Streamwise velocity against height"></svg>
+        <figcaption class="errors" id="uErrors"></figcaption>
+      </figure>
+      <figure>
+        <h3>Vertical velocity</h3>
+        <svg class="chart" id="v" role="img" viewBox="0 0 350 286" aria-label="Vertical velocity against height"></svg>
+        <figcaption class="errors" id="vErrors"></figcaption>
+      </figure>
+      <figure>
+        <h3>Downward shear stress</h3>
+        <svg class="chart" id="shear" role="img" viewBox="0 0 350 286" aria-label="Applied modeled shear against height"></svg>
+        <figcaption class="errors" id="shearErrors"></figcaption>
+      </figure>
+    </div>
+    <p class="note">The horizontal dashed line marks the step height H. Negative U indicates reverse flow. Positive shear transfers streamwise momentum downward.</p>
+  </section>
+  <details>
+    <summary id="values">Measured and simulated values</summary>
+    <div class="scroll" role="region" aria-label="Profile values" tabindex="0">
+      <table id="profileTable">
+        <thead><tr>
+          <th>y/H</th><th>U measured</th><th>U linear</th><th>U QCR2000</th>
+          <th>V measured</th><th>V linear</th><th>V QCR2000</th>
+          <th>Shear measured</th><th>Shear linear</th><th>Shear QCR2000</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </details>
+  <footer>
+    <p>Each law advances the entire flow on identical time steps. Means use the 40 whole seconds after the start of the window, including its end. The layer counts give the number below and above the lip.</p>
+    <p>Velocity and shear errors pool 179 measured locations. Shear compares the applied turbulent stress with −ρ⟨u′v′⟩ and excludes molecular stress. Both wall pressure coefficients use the floor tap 11 H downstream as the datum.</p>
+    <p>H = 1 m · Reference speed = 1 m/s · Density = 1 kg/m³ · 1 mPa = 0.001 Pa. This benchmark does not establish the accuracy of loads on CAD parts.</p>
+  </footer>
+</main>
+<script type="application/json" id="data">__COUPLED_DATA__</script>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const data = JSON.parse(el("data").textContent);
+const initial = data.cases.find(c => c.case === "limited_x4_y20") || data.cases[0];
+const laws = ["linear", "qcr2000"];
+const plots = [
+  ["u","u","U (m/s)","u_rmse",1,4],
+  ["v","v","V (m/s)","v_rmse",1,4],
+  ["shear","modeled_pa","Shear (mPa)","shear_rmse_pa",1000,3]
+];
+const metrics = [
+  ["Streamwise U (m/s)","growth_u_rmse",1,4],
+  ["Vertical V (m/s)","growth_v_rmse",1,4],
+  ["Shear (mPa)","growth_shear_rmse_pa",1000,3],
+  ["Lower wall Cₚ","bottom_cp_rms",1,4],
+  ["Roof Cₚ","top_cp_rms",1,4]
+];
+function graphic(svg, tag, attrs, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key,value] of Object.entries(attrs)) node.setAttribute(key,value);
+  if (text !== undefined) node.textContent = text;
+  svg.append(node);
+}
+function axis(values, left, right) {
+  const low = Math.min(...values), high = Math.max(...values);
+  const scale = (high-low || 1)/4;
+  const base = 10**Math.floor(Math.log10(scale));
+  const step = base*[1,2,2.5,5,10].find(v => v*base >= scale);
+  const start = Math.floor(low/step), end = Math.max(start+1, Math.ceil(high/step));
+  const x = value => left+(right-left)*(value/step-start)/(end-start);
+  const ticks = Array.from({length:end-start+1},(_,i)=>(start+i)*step);
+  return {x,ticks};
+}
+function distance(scores) {
+  const svg = el("distance");
+  svg.replaceChildren();
+  const measured = data.measured, interval = data.uncertainty;
+  const readings = laws.map(law => scores[law].reattachment);
+  const values = readings.filter(v => v !== null);
+  const {x,ticks} = axis([measured-interval,measured+interval,...values],87,366);
+  el("reference").textContent = measured.toFixed(2)+" H";
+  const format = n => n === null ? "Unresolved" : n.toFixed(3)+" H";
+  el("linearDistance").textContent = format(readings[0]);
+  el("qcrDistance").textContent = format(readings[1]);
+  el("distanceNote").textContent = "The shaded band marks the experimental range of "+measured.toFixed(2)+" ± "+interval.toFixed(2)+" H downstream of the step.";
+  graphic(svg,"rect",{x:x(measured-interval),y:4,width:x(measured+interval)-x(measured-interval),height:72,fill:"#dce9f0"});
+  for (const v of ticks) {
+    graphic(svg,"line",{x1:x(v),y1:4,x2:x(v),y2:76,stroke:"#dae5ea"});
+    graphic(svg,"text",{x:x(v),y:98,"text-anchor":"middle"},Number(v.toPrecision(4)));
+  }
+  graphic(svg,"line",{x1:x(measured),y1:4,x2:x(measured),y2:76,stroke:"#476679","stroke-width":1.5});
+  readings.forEach((value,i) => {
+    const y = 22+i*36, color = i===0 ? "var(--linear)" : "var(--qcr)";
+    graphic(svg,"text",{x:0,y:y+4,class:"axis"},i===0?"Linear":"QCR2000");
+    graphic(svg,"line",{x1:87,y1:y,x2:366,y2:y,stroke:"#becfd6"});
+    if (value === null) return;
+    graphic(svg,"line",{x1:x(measured),y1:y,x2:x(value),y2:y,stroke:color,"stroke-width":3,"stroke-dasharray":i===0?"6 4":"none"});
+    graphic(svg,"circle",{cx:x(value),cy:y,r:6,fill:color,stroke:"white","stroke-width":1.5});
+  });
+}
+function plot(station,[id,key,title,metric,scale,digits]) {
+  const svg = el(id), points = station.points;
+  svg.replaceChildren();
+  const sources = ["measured",...laws];
+  const values = points.flatMap(p => sources.map(s => p[s][key]*scale));
+  const {x,ticks} = axis([0,...values],42,323);
+  const y = h => 239-107*h;
+  const label = (a,b,t,anchor="middle",style="") => graphic(svg,"text",{x:a,y:b,"text-anchor":anchor,class:style},t);
+  const line = (x1,y1,x2,y2,attrs) => graphic(svg,"line",{x1,y1,x2,y2,...attrs});
+  label(5,14,"y/H","start","axis");
+  for (const v of ticks) {
+    line(x(v),25,x(v),239,{stroke:v===0?"#869dab":"#e1eaee"});
+    label(x(v),258,Number(v.toPrecision(4)));
+  }
+  for (const h of [0,.25,.5,.75,1,1.25,1.5,1.75,2]) {
+    label(34,y(h)+4,h,"end");
+    line(42,y(h),323,y(h),{stroke:h===1?"#7796a7":"#e1eaee","stroke-dasharray":h===1?"4 4":"none"});
+  }
+  label(182,279,title,"middle","axis");
+  // Preserve the solid line in the gaps of the dashed line when profiles coincide.
+  for (const law of ["qcr2000","linear"]) {
+    const trace = points.map(p=>[x(p[law][key]*scale),y(p.y)].join(",")).join(" ");
+    graphic(svg,"polyline",{points:trace,fill:"none",stroke:law==="linear"?"var(--linear)":"var(--qcr)",
+      "stroke-dasharray":law==="linear"?"6 4":"none","stroke-width":2.7,"stroke-linejoin":"round"});
+  }
+  for (const p of points) {
+    graphic(svg,"circle",{cx:x(p.measured[key]*scale),cy:y(p.y),r:3.8,fill:"var(--ink)",stroke:"white"});
+  }
+  const caption = el(id+"Errors");
+  caption.replaceChildren("RMS error");
+  laws.forEach((law,i) => {
+    const text = document.createElement("span");
+    text.className = i===0 ? "linear" : "qcr";
+    text.textContent = (i===0?"Linear ":"QCR2000 ")+(station.errors[law][metric]*scale).toFixed(digits);
+    caption.append(text);
+  });
+}
+function table(id, rows) {
+  const body = el(id).tBodies[0];
+  body.replaceChildren();
+  for (const fields of rows) {
+    const row = body.insertRow();
+    fields.forEach((value,i) => {
+      const cell = document.createElement(i?"td":"th");
+      if (!i) cell.scope = "row";
+      cell.textContent = value;
+      row.append(cell);
+    });
+  }
+}
+function draw() {
+  const run = data.cases.find(c => c.case===el("case").value);
+  el("settings").textContent = run.label;
+  const w = run.windows.find(w => w.start+"-"+w.end===el("window").value);
+  const station = w.stations.find(s => s.x===Number(el("station").value));
+  distance(w.summary);
+  table("metrics",metrics.map(([name,key,scale,digits]) => {
+    const [a,b] = laws.map(law => w.summary[law][key]*scale);
+    const change = a ? 100*(b-a)/a : null;
+    const label = change===null?"—":(change>0?"+":"")+change.toFixed(1)+"%";
+    return [name,a.toFixed(digits),b.toFixed(digits),label];
+  }));
+  el("status").textContent = "Profiles at x/H = "+station.x+" · "+w.start+"–"+w.end+" s";
+  for (const item of plots) plot(station,item);
+  el("values").textContent = "Values at x/H = "+station.x+" in m/s and mPa";
+  table("profileTable", station.points.map(p=>[p.y,...plots.flatMap(([,key,,,scale]) =>
+    ["measured",...laws].map(law=>(scale*p[law][key]).toFixed(5))
+  )]));
+}
+function reset() {
+  el("case").value = initial.case;
+  el("window").value = "80-120";
+  el("station").value = "4";
+  draw();
+}
+for (const c of data.cases) el("case").add(new Option(c.label,c.case));
+for (const w of initial.windows) el("window").add(new Option(w.start+"–"+w.end+" s",w.start+"-"+w.end));
+for (const s of initial.windows[0].stations) el("station").add(new Option(s.x===0?"Step lip":s.x+" H downstream",s.x));
+for (const id of ["case","window","station"]) el(id).addEventListener("change",draw);
+el("reset").addEventListener("click",reset);
+reset();
+</script>
+</body>
+</html>

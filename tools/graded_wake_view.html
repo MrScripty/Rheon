@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Momentum in the wake · Rheon</title>
+<style>
+:root {
+  --night:#102d3b; --ink:#122f40; --sub:#485f6e; --line:#d9e3e7;
+  --a:#006f6a; --b:#b54911; --c:#694cab; --mist:#eef4f6;
+  color:var(--ink); background:var(--mist);
+  font:15px/1.5 system-ui,sans-serif; font-variant-numeric:tabular-nums;
+}
+* {box-sizing:border-box}
+body,h1,h2,h3,p,figure {margin:0}
+header {background:var(--night); color:white; border-top:4px solid #45c7af}
+.intro,main {width:min(100% - 48px,1160px); margin:auto}
+.intro {display:grid; grid-template-columns:1fr minmax(295px,36%); align-items:center; gap:30px; padding:28px 0 31px}
+.eyebrow {font:600 12px/1.4 ui-monospace,monospace; text-transform:uppercase; letter-spacing:.1em}
+header .eyebrow {color:#85e7d5}
+h1 {font-size:clamp(29px,3.8vw,42px); letter-spacing:-.038em; line-height:1.12; margin:9px 0 12px}
+header p {max-width:65ch; color:#d5e5eb}
+h2 {font-size:20px; line-height:1.3; letter-spacing:-.023em}
+h3 {font-size:16px; line-height:1.4; margin-bottom:8px}
+svg {display:block; width:100%; height:auto}
+main {padding:20px 0 38px; display:grid; gap:16px}
+.panel {background:white; padding:21px; border:1px solid var(--line); border-radius:13px; min-width:0}
+.pair {display:grid; gap:16px; grid-template-columns:repeat(2,minmax(0,1fr))}
+.filters {display:grid; grid-template-columns:minmax(300px,2.2fr) repeat(3,minmax(0,1fr)); gap:12px}
+label {color:var(--ink); font-size:13px; font-weight:640; min-width:0}
+select {display:block; width:100%; border:1px solid #adbec6; background:#f8fbfc; color:var(--ink); font:500 15px system-ui,sans-serif; padding:8px; border-radius:6px; cursor:pointer; margin-top:5px; min-height:43px}
+select:hover {border-color:var(--a)}
+select:focus-visible,summary:focus-visible {outline:3px solid #026bc5; outline-offset:3px}
+#note:not(:empty),#notice:not(:empty) {color:#903e10; font-weight:600; margin-top:10px}
+.detail,.unit,summary {font-size:13px; line-height:1.56}
+.detail,.unit {color:var(--sub)}
+.detail {margin-top:9px}
+.heading {display:flex; justify-content:space-between; align-items:baseline; gap:3px 12px; flex-wrap:wrap}
+.totals {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); border-top:1px solid var(--line); margin-top:16px; padding-top:16px}
+.total {text-align:center; font-size:13px; color:var(--sub); padding:0 5px}
+.total+.total {border-left:1px solid var(--line)}
+.total b {display:block; font-size:clamp(20px,2.6vw,31px); line-height:1.2; margin-bottom:5px; color:var(--ink); letter-spacing:-.03em}
+.solver,.total .solver {color:var(--a)}
+.reference,.total .reference {color:var(--b)}
+.alternate {color:var(--c)}
+table {width:100%; border-collapse:collapse; font-size:14px; margin-top:11px}
+th,td {text-align:right; padding:8px 4px; border-bottom:1px solid #e4ecef}
+th:first-child,td:first-child {text-align:left; padding-left:0}
+th:last-child,td:last-child {padding-right:0}
+thead th {font-size:13px; border-bottom:1px solid #afc4ce; vertical-align:bottom}
+tbody th {font-weight:450}
+.emphasis,.emphasis th,tfoot {font-weight:700}
+.emphasis {background:#ebf7f5}
+#balance {table-layout:fixed}
+#balance th:first-child {width:37%}
+#balance th:last-child {width:24%}
+.bar {height:16px; position:relative; background:linear-gradient(90deg,transparent calc(50% - .5px),#8ba4ae calc(50% - .5px),#8ba4ae calc(50% + .5px),transparent calc(50% + .5px))}
+.bar span {position:absolute; top:2px; height:12px; border-radius:2px}
+.bar .neg {right:50%; background:#b34a1c}
+.bar .pos {left:50%; background:#007b73}
+#balance .scale {display:flex; justify-content:space-between; font-size:12px; color:var(--sub)}
+#balance tfoot th,#balance tfoot td {border-bottom:0}
+#diagnostics {background:#f2f6f8; padding:10px 12px; border-radius:6px; margin-top:12px}
+#diagnostics div {display:flex; flex-wrap:wrap; justify-content:space-between; gap:3px}
+#diagnostics b {color:var(--ink); font-weight:600}
+.legend {display:flex; align-items:center; flex-wrap:wrap; gap:5px 16px; margin:12px 0 13px; font-size:13px; font-weight:650}
+.legend span {display:inline-flex; align-items:center; gap:6px}
+.legend span:before {content:""; width:20px; border-top:3px solid}
+.legend .reference:before {border-top-style:dashed}
+.legend .alternate:before {border-top-style:dotted}
+.chart text {font:13px system-ui,sans-serif; fill:var(--sub)}
+.chart .axis {font-weight:600; fill:var(--ink)}
+summary {cursor:pointer; font-weight:650; color:var(--a); padding:10px 0 2px}
+#refinement,#outlet {margin-bottom:5px}
+tr[aria-current] {background:#e3f5f1; color:#045653; font-weight:700}
+tr[aria-current] th {font-weight:700}
+#extent {margin-top:22px; padding-top:17px; border-top:1px solid var(--line)}
+.footer {font-size:13px; color:var(--sub); max-width:106ch; margin:1px auto}
+[hidden] {display:none!important}
+@media(max-width:960px) {
+  .filters {grid-template-columns:repeat(3,minmax(0,1fr))}
+  .filters label:first-child {grid-column:1/-1}
+  .panel {padding:17px}
+  .intro,main {width:calc(100% - 32px)}
+}
+@media(max-width:850px) {
+  .pair {grid-template-columns:minmax(0,1fr)}
+  .intro {grid-template-columns:minmax(0,1fr); gap:15px; padding:21px 0}
+  .intro svg {max-width:425px; margin:auto}
+}
+@media(max-width:560px) {
+  :root {font-size:14px}
+  .intro,main {width:calc(100% - 22px)}
+  .intro {padding-inline:4px}
+  .panel {padding:14px}
+  main,.pair {gap:12px}
+  .filters {grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px}
+  .filters label:last-child {grid-column:1/-1}
+  select {font-size:14px; padding-inline:5px}
+  .detail,.unit,thead th,table,.legend {font-size:12px}
+  th,td {padding:8px 3px}
+  .totals {grid-template-columns:1fr}
+  .total {display:flex; flex-direction:row-reverse; justify-content:space-between; align-items:center; text-align:left; padding:4px 0}
+  .total+.total {border:0}
+  .total b {font-size:21px; margin:0}
+  .chart text {font-size:16px}
+  #run {font-size:13px}
+  #refinement td:nth-child(2) {white-space:nowrap}
+  h2 {font-size:18px}
+  .wide {display:none}
+  .eyebrow {font-size:11px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="intro">
+    <div>
+      <div class="eyebrow">Rheon / Engineering validation</div>
+      <h1>Momentum in the wake</h1>
+      <p>How much downstream momentum reaches the fluid near the floor? Compare the graded CPU solver with measurements behind a backward-facing step of height H.</p>
+    </div>
+    <svg viewBox="0 0 390 135" aria-hidden="true">
+      <defs>
+        <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse">
+          <path d="M0 7L7 0" stroke="#4b6d79"/>
+        </pattern>
+      </defs>
+      <path d="M0 46H52V100H390V110H0Z" fill="url(#hatch)"/>
+      <path d="M0 46H52V100H390" stroke="#b6cfd7" fill="none" stroke-width="2"/>
+      <path d="M0 46H352M172 46V100M232 46V100M352 46V100" stroke="#7b97a1" stroke-dasharray="3 4" fill="none"/>
+      <rect id="band" fill="#42c9ad" fill-opacity=".34" stroke="#80eed9" stroke-width="2"/>
+      <path d="M12 22H79M70 16L79 22L70 28" stroke="#9aeddc" stroke-width="2.5" fill="none"/>
+      <g font-size="14" fill="#d5e5eb" text-anchor="middle">
+        <text x="107" y="27">Flow</text>
+        <text x="24" y="79">H</text>
+        <text x="52" y="129">0</text><text x="172" y="129">4</text><text x="232" y="129">6</text>
+        <text x="352" y="129">10</text><text x="107" y="129">x / H</text>
+        <text id="place" x="260" y="27" fill="#90ecd8" font-weight="600"></text>
+      </g>
+    </svg>
+  </div>
+</header>
+<main>
+  <noscript>Enable JavaScript to use this offline comparison.</noscript>
+  <p id="error" role="alert" hidden>Wake data unavailable. Rebuild this comparison from the completed runs.</p>
+  <section class="panel" aria-label="Choose a simulation and control volume">
+    <div class="filters">
+      <label>Simulation<select id="run"></select></label>
+      <label>Downstream region<select id="region"></select></label>
+      <label>Time window<select id="time"></select></label>
+      <label>Top height<select id="height"></select></label>
+    </div>
+    <p class="detail" id="mesh"></p>
+    <p class="detail" id="note" role="status"></p>
+    <div class="totals" aria-live="polite" aria-atomic="true">
+      <div class="total"><b class="solver" id="predicted"></b>Solver transfer · mPa</div>
+      <div class="total"><b class="reference" id="observed"></b>Experiment estimate · mPa</div>
+      <div class="total"><b id="gap"></b>Solver minus estimate · mPa</div>
+    </div>
+    <p class="detail">Transfer across the top includes downstream momentum carried by the flow and turbulent shear. Positive values add downstream momentum to the fluid below. Molecular shear appears separately in the full balance.</p>
+  </section>
+  <div class="pair">
+    <section class="panel">
+      <div class="heading"><h2>What drives the wake?</h2><span class="unit">Mean contribution · mPa</span></div>
+      <table id="balance" aria-label="Signed contributions to downstream momentum">
+        <thead><tr><th scope="col">Source</th><th scope="col"><span class="scale"><span>−</span><span>0</span><span>+</span></span></th><th scope="col">mPa</th></tr></thead>
+        <tbody></tbody><tfoot></tfoot>
+      </table>
+      <p class="detail">Pressure, advection and normal stress at the two ends use their net contributions. The total equals the change in stored momentum per unit time and horizontal area, up to the residual.</p>
+      <div id="diagnostics" class="detail"></div>
+    </section>
+    <section class="panel">
+      <div class="heading"><h2>Comparison with the experiment</h2><span class="unit">mPa</span></div>
+      <table id="comparison" aria-label="Solver and experiment in millipascals">
+        <thead><tr><th scope="col">Quantity</th><th scope="col" class="solver">Solver</th><th scope="col" class="reference">Estimate</th><th scope="col">Difference</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="detail" id="notice"></p>
+      <p class="detail">The experiment estimate combines measured mean velocities (−ρUV) and velocity covariance (−ρu′v′). It uses trapezoidal integration along the wake. The solver integrates its actual fluxes at every step.</p>
+      <p class="detail">The pressure proxy assumes the floor pressure difference holds over the whole height. Compare the two proxies here. The signed balance uses the solver’s pressure integrated over both end sections.</p>
+      <p class="detail" id="centered"></p>
+    </section>
+  </div>
+  <section class="panel">
+    <h2>How the result changes with height</h2>
+    <p class="detail">Each point uses the full region from the floor to that layer boundary. The vertical marker shows the selected height. Lines connect available points.</p>
+    <div class="legend"><span class="solver">Solver</span><span class="reference">Experiment estimate</span><span class="alternate">Continuity estimate</span></div>
+    <div class="pair">
+      <figure>
+        <h3>Momentum transfer at the top · mPa</h3>
+        <svg id="transfer" class="chart" viewBox="0 0 420 235" aria-hidden="true"></svg>
+      </figure>
+      <figure>
+        <h3>Vertical velocity at the top · mm/s</h3>
+        <svg id="vertical" class="chart" viewBox="0 0 420 235" aria-hidden="true"></svg>
+      </figure>
+    </div>
+    <table id="velocity" aria-label="Vertical velocity at selected height in millimetres per second">
+      <thead><tr><th scope="col">Velocity</th><th scope="col" class="solver">Solver</th><th scope="col" class="reference">Measured</th><th scope="col" class="alternate">Continuity</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p class="detail">Positive V points up. The continuity estimate uses the difference in measured streamwise flow at the ends, with a straight line to zero speed at the floor below 0.1 H. Differences between the two experimental estimates show how sensitive the comparison is to the available profiles.</p>
+    <details id="sensitivity">
+      <summary>Check near-floor assumptions and the effect of U and V at each end</summary>
+      <p class="detail" id="sensitivityNote"></p>
+      <div id="endpoints">
+        <table id="split" aria-label="Velocities and contributions to the difference in the product of means">
+          <thead><tr><th scope="col">Position</th><th scope="col" id="left"></th><th scope="col" id="right"></th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="detail">The last two rows split the local difference in −ρUV, measured minus simulated, using the average of the two V values to weight the change in U and vice versa. A positive sum means the measured product contributes more downstream momentum. The solver values here use one snapshot per second. This calculation at each end is separate from the transfer averaged across the region.</p>
+      </div>
+    </details>
+    <details>
+      <summary>Read the values at every height</summary>
+      <table id="fluxes" aria-label="Momentum transfer at every height in millipascals">
+        <thead><tr><th scope="col">y / H</th><th scope="col" class="solver">Solver · mPa</th><th scope="col" class="reference">Estimate · mPa</th></tr></thead><tbody></tbody>
+      </table>
+      <table id="speeds" aria-label="Vertical velocities at every height in millimetres per second">
+        <thead><tr><th scope="col">y / H</th><th scope="col" class="solver">Solver</th><th scope="col" class="reference">Measured</th><th scope="col" class="alternate">Continuity</th></tr></thead><tbody></tbody>
+      </table>
+    </details>
+  </section>
+  <section class="panel">
+    <div class="heading"><h2>Compare grid resolution</h2><span class="unit">At the same physical height</span></div>
+    <p id="gridCaption" class="detail"></p>
+    <table id="refinement" aria-label="Transfer and vertical velocity by grid resolution">
+      <thead><tr><th scope="col">X cells / H</th><th scope="col">Layers<span class="wide"> below + above</span></th><th scope="col">Transfer<br>mPa</th><th scope="col">Difference<br>mPa</th><th scope="col">V<br>mm/s</th></tr></thead><tbody></tbody>
+    </table>
+    <p class="detail">Only grids with a face at the selected height appear. Select the steeper inlet, the 14 H outlet and 0.5 H or 1 H for the widest comparison. A smaller difference here establishes agreement for this quantity and region only.</p>
+    <h3>Check span symmetry and time steps</h3>
+    <p id="stepsNote" class="detail"></p>
+    <table id="clocks" aria-label="Time and span comparison for the same geometry and in-plane grid">
+      <thead><tr><th scope="col">Planes</th><th scope="col">Steps</th><th scope="col">Transfer<br>mPa</th><th scope="col">V<br>mm/s</th></tr></thead><tbody></tbody>
+    </table>
+    <div id="extent">
+      <h3>Move the outlet downstream</h3>
+      <p class="detail" id="extentNote"></p>
+      <table id="outlet" aria-label="Outlet sensitivity at the same grid spacing">
+        <thead><tr><th scope="col">Outlet</th><th scope="col">Pressure<br>mPa</th><th scope="col">Transfer<br>mPa</th><th scope="col">V<br>mm/s</th></tr></thead><tbody></tbody>
+      </table>
+    </div>
+  </section>
+  <footer class="footer">Rheon · Graded k–ω SST simulation of the Driver–Seegmiller backward-facing step. H = 1 m, reference speed 1 m/s, density 1 kg/m³ and Reynolds number 36,000. Four periodic planes represent the 3D controls. Single-plane runs impose spanwise symmetry. Momentum conservation alone cannot establish the accuracy of turbulent loads on a CAD part.</footer>
+</main>
+<script>
+"use strict";
+const rows = __WAKE_DATA__;
+const byId = id => document.getElementById(id);
+const run = byId("run"), region = byId("region"), time = byId("time"), height = byId("height");
+const format = value => value == null ? "—" : (value * 1000).toFixed(3);
+const delta = (a, b) => b == null ? null : a - b;
+const fraction = n => String(Number(n.toFixed(5)));
+const transfer = r => r.top_advection_pa + r.top_modeled_pa;
+const estimate = r => r.observed_advection_pa == null || r.observed_modeled_pa == null
+  ? null : r.observed_advection_pa + r.observed_modeled_pa;
+const unique = values => [...new Set(values)].sort((a,b) => a-b);
+
+const configurations = new Map(rows.map(r=>[r.run,r]));
+function describe(key) {
+  const m = /^(limited|donor)\/(both|linear)_/.exec(key);
+  if (!m) throw Error("Unsupported run");
+  const mode = m[1] === "limited" ? "Limited" : "Donor";
+  const inlet = m[2] === "both" ? "Steeper" : "Linear";
+  const {x_per_h:x,height:lower,ny,downstream_h:outlet} = configurations.get(key);
+  const upper = ny - lower;
+  const r = configurations.get(key);
+  const method = r.nz===4 ? "4 planes" : r.half_steps ? "1 plane · half dt" : "1 plane";
+  return {mode, inlet, x, lower, upper, outlet, method, title:mode+" · "+inlet+" · X"+x+" Y"+lower+" · "+outlet+" H"};
+}
+
+function choices(select, values, name, target) {
+  select.replaceChildren(...values.map(v => new Option(name(v), v)));
+  if (values.includes(target)) select.value = target;
+}
+
+function fillTable(id, list) {
+  const table = byId(id).tBodies[0];
+  table.replaceChildren();
+  return list.map(values => {
+    const tr = table.insertRow();
+    values.forEach((value,i) => {
+      const td = document.createElement(i ? "td" : "th");
+      if (!i) td.scope = "row";
+      td.textContent = value;
+      tr.append(td);
+    });
+    return tr;
+  });
+}
+
+function balanceChart(r) {
+  const terms = [
+    ["Pressure at ends",r.pressure_pa],["Advection at ends",r.advective_pa],
+    ["Normal stress",r.normal_pa],["Advection at top",r.top_advection_pa],
+    ["Turbulent shear",r.top_modeled_pa],["Molecular shear",r.top_molecular_pa],
+    ["Floor shear",r.wall_pa]
+  ];
+  const extent = Math.max(...terms.map(t => Math.abs(t[1]))) || 1;
+  fillTable("balance",terms.map(([name,v]) => [name,"",format(v)])).forEach((tr,i) => {
+    const value = terms[i][1];
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    bar.setAttribute("aria-hidden","true");
+    const fill = document.createElement("span");
+    fill.className = value < 0 ? "neg" : "pos";
+    fill.style.width = 50 * Math.abs(value) / extent + "%";
+    bar.append(fill);
+    tr.cells[1].append(bar);
+  });
+  byId("balance").tFoot.innerHTML = '<tr><th scope="row" colspan="2">Rate of change in storage</th><td>'+format(r.storage_pa)+'</td></tr>';
+  byId("diagnostics").innerHTML =
+    '<div>Mean residual<b>'+(1000*r.residual_pa).toExponential(2)+' mPa</b></div>'+
+    '<div>Largest step residual<b>'+r.max_abs_residual_ns.toExponential(2)+' N·s</b></div>';
+  byId("centered").textContent = "With linear interpolation at the top, the advective contribution would be "+
+    format(r.top_centered_pa)+" mPa. This comparison uses the same volume flux and stays outside the balance.";
+}
+
+function compare(r) {
+  const predicted = transfer(r), observed = estimate(r);
+  byId("predicted").textContent = format(predicted);
+  byId("observed").textContent = format(observed);
+  byId("gap").textContent = format(delta(predicted,observed));
+  byId("notice").textContent = observed == null
+    ? "Dashes mark missing measurements. The experimental profiles begin at 0.1 H." : "";
+  const terms = [
+    ["Top advection",r.top_advection_pa,r.observed_advection_pa],
+    ["Turbulent shear",r.top_modeled_pa,r.observed_modeled_pa],
+    ["Combined transfer",predicted,observed],
+    ["Floor shear",r.wall_pa,r.observed_wall_pa],
+    ["Pressure proxy",r.floor_pressure_pa,r.observed_floor_pressure_pa]
+  ];
+  const table = fillTable("comparison",terms.map(([label,a,b]) => [label,format(a),format(b),format(delta(a,b))]));
+  table[2].className = "emphasis";
+  fillTable("velocity",[["V · mm/s",format(r.top_v_m_s),format(r.observed_v),format(r.observed_v_continuity)]]);
+}
+
+function sensitivity(r) {
+  byId("endpoints").hidden = r.observed_v_flat == null;
+  if (r.observed_v_flat == null) {
+    byId("sensitivityNote").textContent = "Choose a height of at least 0.1 H to compare velocity measurements.";
+    return;
+  }
+  byId("sensitivityNote").textContent = "Holding U constant at its first measurement in the floor gap gives V = "+
+    format(r.observed_v_flat)+" mm/s instead of "+format(r.observed_v_continuity)+
+    " mm/s with the straight line to zero. From 0.1 H to the selected height, the measured change in V minus the change from continuity is "+
+    format(r.observed_v_slab_error)+" mm/s. This last comparison excludes the gap.";
+  byId("left").textContent = r.x0+" H";
+  byId("right").textContent = r.x1+" H";
+  const fields = [["Solver U · mm/s","u"],["Measured U · mm/s","observed_u"],
+    ["Solver V · mm/s","v"],["Measured V · mm/s","observed_v"],
+    ["Effect of U · mPa","u_effect_pa"],["Effect of V · mPa","v_effect_pa"]];
+  fillTable("split", fields.map(([name,key]) => [name,format(r["left_"+key]),format(r["right_"+key])]));
+}
+
+// Only real mesh faces are plotted. A missing observation breaks the line.
+function chart(id, points, selected, traces) {
+  const series = traces.map(get => points.map(r => ({h:r.y,v:get(r)})));
+  const values = series.flat().filter(p => p.v != null).map(p => 1000*p.v);
+  const low = Math.min(...values,0), high = Math.max(...values,0) || (low===0?1:0), range = high-low;
+  const min = low - 0.075*range, max = high + 0.075*range;
+  const x = h => 63 + 335*h, y = v => 16 + (max-v)*166/(max-min);
+  let svg = "";
+  for (let i=0; i<=4; i++) {
+    const value = high-i*range/4;
+    const pos = y(value);
+    svg += '<path d="M63 '+pos+'H398" stroke="#dae5e9"/>';
+    svg += '<text text-anchor="end" x="53" y="'+(pos+5)+'">'+value.toFixed(range<4?2:1)+'</text>';
+    const h = i/4;
+    svg += '<text x="'+x(h)+'" y="202" text-anchor="middle">'+h+'</text>';
+  }
+  svg += '<path d="M63 '+y(0)+'H398" stroke="#829cab"/>';
+  svg += '<path d="M'+x(selected.y)+' 14V184" stroke="#748d9a" stroke-dasharray="3 3"/>';
+  svg += '<text class="axis" text-anchor="middle" x="230" y="228">Height above the floor, y / H</text>';
+  series.forEach((trace,i) => {
+    const color = ["var(--a)","var(--b)","var(--c)"][i];
+    const dash = ["none","7 4","2 4"][i];
+    let path = "", marks = "", draw = false;
+    for (const p of trace) {
+      if (p.v == null) {draw=false; continue;}
+      const a=x(p.h), b=y(1000*p.v);
+      path += (draw?"L":"M")+a+" "+b;
+      draw=true;
+      const radius = p.h===selected.y ? 4.3 : 2.2;
+      marks += '<circle cx="'+a+'" cy="'+b+'" r="'+radius+'" fill="'+color+'" stroke="white" stroke-width=".8"/>';
+    }
+    svg += '<path stroke-width="2.4" stroke="'+color+'" stroke-dasharray="'+dash+'" d="'+path+'" fill="none"/>'+marks;
+  });
+  byId(id).innerHTML = svg;
+}
+
+function grid(r) {
+  const a = describe(r.run);
+  const matching = rows.filter(other => {
+    if (other.x0!==r.x0 || other.start_s!==r.start_s || other.y!==r.y) return false;
+    const b = describe(other.run);
+    return a.mode===b.mode && a.inlet===b.inlet;
+  });
+  const controls = matching.filter(v=>v.nz===r.nz && v.half_steps===r.half_steps);
+  const peers = controls.filter(v => v.downstream_h===r.downstream_h).sort((p,q) => {
+    const u=describe(p.run),v=describe(q.run);
+    return u.x-v.x || u.lower-v.lower || u.upper-v.upper;
+  });
+  byId("gridCaption").textContent = a.mode+" momentum, "+a.inlet.toLowerCase()+" inlet and outlet at "+a.outlet+" H, "+
+    r.x0+"–"+r.x1+" H downstream, "+r.start_s+"–"+r.end_s+" s at "+fraction(r.y)+
+    " H. Layer counts give the number below and above the step lip. Difference is solver minus experiment estimate.";
+  const table = fillTable("refinement", peers.map(v => {
+    const b=describe(v.run);
+    return [b.x,b.lower+" + "+b.upper,format(transfer(v)),format(delta(transfer(v),estimate(v))),format(v.top_v_m_s)];
+  }));
+  table[peers.indexOf(r)].setAttribute("aria-current","true");
+  const clocks = matching.filter(v => v.height===r.height && v.ny===r.ny && v.x_per_h===r.x_per_h
+    && v.downstream_h===r.downstream_h).sort((p,q)=>q.nz-p.nz || p.half_steps-q.half_steps);
+  byId("clocks").hidden=clocks.length<2;
+  byId("stepsNote").textContent = clocks.length<2 ?
+    "For a matched comparison, select X4 with 8 or 20 lower layers, the steeper inlet and the 14 H outlet." :
+    "The grid in X and Y, inlet and outlet stay fixed. A single plane enforces spanwise symmetry. The shorter time steps split every original interval in two.";
+  const tableSteps = fillTable("clocks",clocks.map(v=>[v.nz,v.half_steps?"12,960":"6,480",format(transfer(v)),format(v.top_v_m_s)]));
+  tableSteps[clocks.indexOf(r)].setAttribute("aria-current","true");
+  const lengths = controls.filter(v => v.height===r.height && v.ny===r.ny && v.x_per_h===r.x_per_h)
+    .sort((p,q) => p.downstream_h-q.downstream_h);
+  byId("outlet").hidden = lengths.length<2;
+  byId("extentNote").textContent = lengths.length<2
+    ? "For an outlet comparison, choose the steeper inlet with four planes, X4 and either Y8+64 or Y20+64."
+    : "Only the distance from the step to the outlet changes. Pressure is the net contribution at both ends of the selected region.";
+  const outlet = fillTable("outlet",lengths.map(v => [
+    v.downstream_h+" H", format(v.pressure_pa),format(transfer(v)),format(v.top_v_m_s)
+  ]));
+  outlet[lengths.indexOf(r)].setAttribute("aria-current","true");
+}
+
+function update() {
+  const available = rows.filter(v => v.run===run.value && v.x0===Number(region.value)
+    && v.start_s===Number(time.value)).sort((a,b) => a.y-b.y);
+  const h = height.value ? Number(height.value) : 0.5;
+  const target = available.some(v => v.y===h) ? h : 0.5;
+  choices(height, available.map(v => v.y), v => fraction(v)+" H", target);
+  const r = available.find(v => v.y===Number(height.value));
+  byId("note").textContent = h===r.y ? "" : "No face at "+fraction(h)+" H on this grid. Showing "+fraction(r.y)+" H.";
+  const spec = describe(r.run);
+  byId("mesh").textContent = spec.method+" · "+spec.mode+" momentum · "+spec.inlet+" inlet · "+spec.x+
+    " X cells per H · "+spec.lower+" layers below the lip and "+spec.upper+
+    " above · Outlet at "+spec.outlet+" H · Region from the floor to face "+r.j+" at "+fraction(r.y)+" H";
+  const band=byId("band");
+  band.setAttribute("x",52+30*r.x0);
+  band.setAttribute("width",30*(r.x1-r.x0));
+  band.setAttribute("y",100-54*r.y);
+  band.setAttribute("height",54*r.y);
+  byId("place").textContent = r.x0+"–"+r.x1+" H  ·  y = "+fraction(r.y)+" H";
+  balanceChart(r);
+  compare(r);
+  sensitivity(r);
+  chart("transfer",available,r,[transfer,estimate]);
+  chart("vertical",available,r,[v=>v.top_v_m_s,v=>v.observed_v,v=>v.observed_v_continuity]);
+  fillTable("fluxes",available.map(v => [fraction(v.y),format(transfer(v)),format(estimate(v))]));
+  fillTable("speeds",available.map(v => [fraction(v.y),format(v.top_v_m_s),format(v.observed_v),format(v.observed_v_continuity)]));
+  grid(r);
+}
+
+function fail() {
+  for (const panel of document.querySelectorAll("main>.pair,main>.panel")) panel.hidden = true;
+  byId("error").hidden = false;
+}
+try {
+  const runs = [...new Set(rows.map(r=>r.run))].sort((a,b)=>
+    configurations.get(b).nz-configurations.get(a).nz || configurations.get(a).half_steps-configurations.get(b).half_steps ||
+    describe(a).outlet-describe(b).outlet || a.localeCompare(b));
+  const groups = new Map();
+  for (const key of runs) {
+    const {method,title}=describe(key);
+    if (!groups.has(method)) {
+      const group = document.createElement("optgroup");
+      group.label=method;
+      run.append(group);
+      groups.set(method, group);
+    }
+    groups.get(method).append(new Option(title,key));
+  }
+  run.value = "limited/both_b20_a64";
+  choices(region, unique(rows.map(r=>r.x0)), x => x+"–"+rows.find(r=>r.x0===x).x1+" H", 6);
+  choices(time, unique(rows.map(r=>r.start_s)), s => s+"–"+rows.find(r=>r.start_s===s).end_s+" s", 80);
+  for (const control of [run,region,time,height]) control.onchange = () => {
+    try { update(); } catch { fail(); }
+  };
+  update();
+} catch { fail(); }
+</script>
+</body>
+</html>
