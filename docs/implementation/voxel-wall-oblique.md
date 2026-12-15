@@ -17,6 +17,27 @@ study](voxel-wall-alignment.md), which measures loss between the wall
 and the first velocity sample. Neither study supplies a physical
 reference for the [simulated bracket startup](voxel-bracket-resolution.md).
 
+## Coverage of the wet-average rule
+
+The [wet-average option](voxel-averaged-traction.md) only changes
+eligible planar columns. At 32 × 32 × 12 with an 11/16-cell shift,
+all 0.353553 m² of the loaded incline retained the ordinary rule.
+Each tip had an additional 0.0107422 m² of axial fragments in
+cells also cut by the incline. All those fragments retained the
+same sample cell, distance and shear. Matched shear RMS error on
+the inclined face was 16.49% for all three methods.
+
+On the bracket, 0.208333 m² of 0.325600 m² of loaded surface
+used the alternative rule. With the original point-sampled field,
+RMS error was 15.84% for ordinary, 9.78% for planar and 12.28% for
+wet averages. This is a coverage and operator check. The field
+uses point values throughout. The CPU and
+CUDA updates agreed on both fixtures.
+
+Run `cargo test --locked --release --features cuda,parallel --lib geometry_tests::averaged_geometry -- --include-ignored --nocapture --test-threads=1`
+on a CUDA machine, or omit `--include-ignored` and use
+`--no-default-features` for the two CPU cases.
+
 ## Results
 
 The table reports the largest error in each column over three grid
