@@ -1,6 +1,7 @@
 name: Bounded dense3D producer metadata
 on:
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read
