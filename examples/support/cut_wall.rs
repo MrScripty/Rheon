@@ -6,6 +6,8 @@ use std::{
     path::Path,
 };
 
+pub(super) const AVERAGED_METHOD: &str = "average";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WallOutput {
     Matched,
@@ -29,6 +31,16 @@ impl WallOutput {
     }
 }
 
+// Only the two tangential components can be covered. At the end of a
+// strip, one component can use a strip on just one of its two half faces.
+fn strip_stencil(fractions: [f64; 3]) -> Option<&'static str> {
+    match fractions.into_iter().sum::<f64>() {
+        0. => None,
+        2. => Some("strip"),
+        _ => Some("strip-partial"),
+    }
+}
+
 // One snapshot, streamed in patch order. A successful flush and printed
 // row count distinguish a complete export from a failed partial write.
 pub fn export_wall(
@@ -47,20 +59,32 @@ pub fn export_wall(
         }
         WallOutput::Matched => "",
     };
-    let planar = mode == WallOutput::Units && state.uses_planar_wall_traction();
+    let strips = state.wall_strip_subdivisions();
+    let averaged = mode == WallOutput::Units && state.uses_averaged_wall_traction();
+    let method_column = if averaged { ",wall_method" } else { "" };
+    let planar =
+        mode == WallOutput::Units && (state.uses_planar_wall_traction() || strips.is_some());
     let stencil_columns = if planar {
         ",sample_distance_m,wall_stencil,cut_weight"
     } else {
         ""
     };
+    let strip_columns = match strips {
+        Some(_) if mode == WallOutput::Units => {
+            ",strip_fraction_x,strip_fraction_y,strip_fraction_z,wall_strips"
+        }
+        Some(_) => ",wall_strips",
+        None => "",
+    };
     writeln!(
         file,
-        "time_s,patch,cell,x_m,y_m,z_m,nx,ny,nz,area_m2,shear_x_pa,shear_y_pa,shear_z_pa,magnitude_pa{extra}{stencil_columns}"
+        "time_s,patch,cell,x_m,y_m,z_m,nx,ny,nz,area_m2,shear_x_pa,shear_y_pa,shear_z_pa,magnitude_pa{extra}{stencil_columns}{strip_columns}{method_column}"
     )?;
     let mut rows = 0;
     let mut fitted = 0;
     let mut units = state.cut_wall_units();
     let [mut full_area, mut blend_area, mut extrapolation_area] = [0_f64; 3];
+    let [mut strip_area, mut partial_area] = [0_f64; 2];
     let mut covered = 0.;
     let mut weighted = 0.;
     let mut peak = 0_f64;
@@ -128,23 +152,42 @@ pub fn export_wall(
             }
             if planar {
                 write!(file, ",{:e},", u.sample_distance_m)?;
-                let total = match u.stencil {
-                    CutWallStencil::FullCell => {
-                        write!(file, "full,")?;
-                        &mut full_area
+                let total = if let Some(label) = strip_stencil(u.strip_fraction) {
+                    write!(file, "{label},")?;
+                    if label == "strip" {
+                        &mut strip_area
+                    } else {
+                        &mut partial_area
                     }
-                    CutWallStencil::PlanarBlend { cut_weight } => {
-                        write!(file, "blend,{cut_weight:e}")?;
-                        &mut blend_area
-                    }
-                    CutWallStencil::PlanarExtrapolation => {
-                        write!(file, "extrapolation,")?;
-                        &mut extrapolation_area
+                } else {
+                    match u.stencil {
+                        CutWallStencil::FullCell => {
+                            write!(file, "full,")?;
+                            &mut full_area
+                        }
+                        CutWallStencil::PlanarBlend { cut_weight } => {
+                            write!(file, "blend,{cut_weight:e}")?;
+                            &mut blend_area
+                        }
+                        CutWallStencil::PlanarExtrapolation => {
+                            write!(file, "extrapolation,")?;
+                            &mut extrapolation_area
+                        }
+                        CutWallStencil::PrismAperture { .. }
+                        | CutWallStencil::PrismWedge { .. } => {
+                            return Err(
+                                "the closed-mesh report cannot describe a periodic prism".into()
+                            );
+                        }
                     }
                 };
                 *total += area;
                 if !total.is_finite() {
                     return Err("wall stencil area outside binary64 range".into());
+                }
+                if strips.is_some() {
+                    let [fx, fy, fz] = u.strip_fraction;
+                    write!(file, ",{fx},{fy},{fz}")?;
                 }
             }
         } else if matches!(mode, WallOutput::Fit | WallOutput::Cubic) {
@@ -174,6 +217,12 @@ pub fn export_wall(
                 write!(file, ",false,,,,")?;
             }
         }
+        if let Some(n) = strips {
+            write!(file, ",{n}")?;
+        }
+        if averaged {
+            write!(file, ",{AVERAGED_METHOD}")?;
+        }
         writeln!(file)?;
         rows += 1;
     }
@@ -190,6 +239,11 @@ pub fn export_wall(
         if planar {
             println!(
                 "wall_stencil_full_area_m2={full_area:.8e} wall_stencil_blend_area_m2={blend_area:.8e} wall_stencil_extrapolation_area_m2={extrapolation_area:.8e}"
+            );
+        }
+        if strips.is_some() {
+            println!(
+                "wall_stencil_strip_area_m2={strip_area:.8e} wall_stencil_partial_strip_area_m2={partial_area:.8e}"
             );
         }
     } else if mode == WallOutput::Fit {
@@ -210,4 +264,25 @@ pub fn export_wall(
         state.time()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_stencil;
+
+    #[test]
+    fn full_strip_coverage_requires_both_tangents_in_every_orientation() {
+        assert_eq!(strip_stencil([0.; 3]), None);
+        for mut shares in [[1., 1., 0.], [0.5, 1., 0.], [1., 0., 0.], [0., 0.5, 0.5]] {
+            let expected = if shares == [1., 1., 0.] {
+                "strip"
+            } else {
+                "strip-partial"
+            };
+            for _ in 0..3 {
+                assert_eq!(strip_stencil(shares), Some(expected));
+                shares.rotate_left(1);
+            }
+        }
+    }
 }

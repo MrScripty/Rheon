@@ -47,6 +47,9 @@ def read_y_plus(row, vector, edge):
 def stencil_sample_distance(row, edge, distance):
     """Check the effective y+ distance and return the full-cell sample distance."""
     stencil = row["wall_stencil"]
+    averaged = "wall_method" in row
+    if averaged and row["wall_method"] != "average":
+        raise ValueError("Expected average wall method in every wall-unit row")
     try:
         sample = float(row["sample_distance_m"])
         weight = None if row["cut_weight"] == "" else float(row["cut_weight"])
@@ -57,11 +60,21 @@ def stencil_sample_distance(row, edge, distance):
     if stencil == "blend":
         if weight is None or not 0 < weight < 1:
             raise ValueError("Invalid wall stencil cut weight")
-        # The cut-cell centre can be inside the solid. Its distance then
-        # contributes zero, even when the patch lies in a translated block.
-        cut = max(0., sample - 1 / edge)
+        if averaged:
+            # The first full centre lies half a cell past the wet slab.
+            # Its thickness in cells is also the blend weight. For an
+            # aperture average use the centroid of the wet slab.
+            if abs(sample * edge - (weight + .5)) > 1e-9:
+                raise ValueError("Average blend weight disagrees with wet thickness")
+            cut = weight / (2 * edge)
+        else:
+            # The cut-cell centre can be inside the solid. Its distance
+            # then contributes zero, even in a translated block.
+            cut = max(0., sample - 1 / edge)
         effective = (1 - weight) * sample + weight * cut
     elif stencil in ("full", "extrapolation") and weight is None:
+        if averaged and stencil == "extrapolation" and abs(sample * edge - .5) > 1e-9:
+            raise ValueError("Average extrapolation needs a grid-aligned wall")
         effective = sample
     else:
         raise ValueError("Unknown wall stencil or unexpected cut weight")
@@ -91,7 +104,10 @@ def read_snapshot_with_method(path, edge, *, uniform=False):
     with path.open(encoding="utf-8", newline="") as source:
         reader = csv.DictReader(source)
         header = reader.fieldnames or []
+        averaged = "wall_method" in header
         planar = any(k in header for k in STENCIL_FIELDS)
+        if averaged and (not planar or header[-1] != "wall_method" or "wall_strips" in header):
+            raise ValueError(f"{path} has inconsistent averaged wall-unit columns")
         units = planar or any(k in header for k in UNIT_FIELDS)
         required = (*UNIT_FIELDS, *STENCIL_FIELDS) if planar else UNIT_FIELDS
         if units and (len(header) != len(set(header)) or not set(required).issubset(header)):
@@ -137,7 +153,8 @@ def read_snapshot_with_method(path, edge, *, uniform=False):
     if not math.isclose(math.fsum(a for a, _ in rows.values()), 1.4198):
         raise ValueError(f"{path} does not cover the benchmark bracket")
     spacing = math.fsum(inner_distances) / WALL_AREA if inner_distances else None
-    return (time, rows, y_plus, spacing), "planar" if planar else "full-cell"
+    method = "average" if averaged else "planar" if planar else "full-cell"
+    return (time, rows, y_plus, spacing), method
 
 
 def compare(ref, sample, edge, y_plus=None):

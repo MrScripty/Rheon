@@ -9,7 +9,7 @@ import unittest
 from bracket_resolution import check_pair, study
 from compare_bracket_walls import (
     FIELDS, OPEN, PERIODIC, STENCIL_FIELDS, UNIT_FIELDS, compare, read_history, read_snapshot,
-    read_wall,
+    read_snapshot_with_method, read_wall,
 )
 
 
@@ -149,6 +149,35 @@ class BracketWallTests(unittest.TestCase):
             self.assertIsNone(load(3, uniform=False)[3])  # Local indices on nested grids.
             with self.assertRaisesRegex(ValueError, "sample distance"):
                 load(3)
+
+    def test_average_blend_uses_the_wet_centroid(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "units.csv"
+
+            def load(distance=.058, weight=.8, method="average", stencil="blend"):
+                with path.open("w", encoding="utf-8", newline="") as out:
+                    writer = csv.writer(out)
+                    writer.writerow(["time_s", "patch", *FIELDS, *UNIT_FIELDS, *STENCIL_FIELDS,
+                                     "wall_method"])
+                    # The wet part spans [.42,.5], so its centroid is .04
+                    # from the wall. The next cell centre is .13 away.
+                    writer.writerow([1, 0, .42, .5, .5, 1, 0, 0, .1628, 0, 1, 0,
+                                     5, 4, 5, distance, 1, 2, .13, stencil, weight, method])
+                    writer.writerow([1, 1, .21, .5, .5, -1, 0, 0, 1.257, 0, 1, 0,
+                                     1, 4, 5, .06, 1, 3, .06, "full", "", "average"])
+                return read_snapshot_with_method(path, 10, uniform=True)
+
+            (_, _, _, spacing), method = load()
+            self.assertEqual(method, "average")
+            self.assertAlmostEqual(spacing, .058)
+            with self.assertRaisesRegex(ValueError, "Effective distance disagrees"):
+                load(distance=.05)  # Legacy centre distance with the same weight.
+            with self.assertRaisesRegex(ValueError, "wet thickness"):
+                load(weight=.75)
+            with self.assertRaisesRegex(ValueError, "grid-aligned wall"):
+                load(distance=.13, weight="", stencil="extrapolation")
+            with self.assertRaisesRegex(ValueError, "Expected average wall method"):
+                load(method="planar")
 
     def test_planar_columns_require_complete_consistent_stencils(self):
         with TemporaryDirectory() as directory:
