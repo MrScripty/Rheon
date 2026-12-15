@@ -6,6 +6,13 @@ the fluid, including the stability limit. On the open bracket the
 change in mean inner shear from 96³ to 128³ fell to 7.15%, but total
 impulse changed by **28.46%**. The resolution required for reliable
 engineering loads remains an open question.
+The [local wall-normal refinement study](voxel-wall-strip.md) compares
+the applied traction with a partition of the same fluid into thinner
+layers. An [experimental 3D extension](voxel-wall-strip-coupling.md)
+uses planar traction on the uncovered parts of eligible flat walls.
+The [wet aperture comparison](voxel-averaged-traction.md) keeps
+the same eligibility checks and changes the positions and moments
+used to reconstruct shear. This alternative excludes wall strips.
 
 ## Try it
 
@@ -192,6 +199,10 @@ much of the bracket error comes from inlet projection, corners,
 pressure forces or the subsequent development of the flow.
 
 ## Open bracket at 12 ms
+
+The [inlet startup comparison](voxel-inlet-startup.md) repeats both
+wall methods with a prescribed acceleration and measures the force
+during the subsequent constant-speed interval.
 
 These are [projected inlet](voxel-bracket-resolution.md) runs at
 0.1 m/s with centered momentum, 1 kg/m³ density and 0.001 Pa·s

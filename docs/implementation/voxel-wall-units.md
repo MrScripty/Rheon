@@ -76,12 +76,21 @@ distance is bounded below by zero. The CSV and Rust field
 The area summaries use the same effective spacing as the individual
 patches at the corresponding stage.
 
+For [wall strips](voxel-wall-strip-coupling.md), check the refinement
+fractions in `strip_fraction_x`, `strip_fraction_y` and
+`strip_fraction_z` in the units CSV. Two refined tangents give
+`wall_stencil=strip`. With any partial coverage the label is
+`strip-partial`. Each contributing refined column uses half the first
+sublayer thickness. The reported spacing is the greatest contributing
+distance, including the fallback when it supplies part of the force.
+The fully wet anchor can be much farther from the wall.
+
 Following the [flat plate wall-unit definitions](https://tmbwg.github.io/turbmodels/flatplate_val.html),
 compute friction velocity `uτ = sqrt(|τ| / ρ)`, kinematic viscosity
 `ν = μ / ρ` and `y+ = y uτ / ν`. Here **τ** is the instantaneous
 tangential traction evaluated with the same operator used by the
-momentum update. Pressure is excluded. Interval loads use an earlier
-velocity in the step. The optional quadratic shear fit is a separate
+momentum update. Pressure is excluded. Interval loads combine the explicit
+viscous sample and any integrated wall-strip reactions. The optional quadratic shear fit is a separate
 reconstruction.
 
 Density and dynamic viscosity use the same volume-fraction weighting
