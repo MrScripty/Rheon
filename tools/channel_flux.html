@@ -1,0 +1,489 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Channel momentum transfer · Rheon</title>
+<style>
+:root {
+  --ink:#132a3d; --sub:#4c6474; --hair:#d7e1e7; --cloud:#f1f5f7;
+  --mol:#5975bc; --sgs:#e8ad40; --adv:#64c6bc; --ref:#af3560;
+  --a:#006d76; --b:#af490e;
+  color:var(--ink); background:var(--cloud);
+  font:15px/1.5 system-ui,-apple-system,sans-serif;
+  font-variant-numeric:tabular-nums;
+}
+* {box-sizing:border-box}
+body, p, h1, h2 {margin:0}
+main, nav {max-width:1190px; margin:auto; padding:0 28px}
+header {background:#112b40; color:white}
+nav, .links, .brand, .heading, .legend, .line, .readout {display:flex; align-items:center; flex-wrap:wrap; gap:9px 18px}
+nav {min-height:60px; justify-content:space-between; padding-block:12px}
+.brand {font-size:18px; font-weight:750; gap:10px}
+.brand span {font-size:12px; font-weight:550; letter-spacing:.09em; text-transform:uppercase; color:#b7d3e2; border-left:1px solid #587184; padding-left:12px}
+a {font-size:14px; color:#ebf7fe; text-underline-offset:4px; text-decoration-color:#8ba8b9}
+a:hover {text-decoration-color:currentColor}
+.intro {padding:28px 0 22px}
+.line {justify-content:space-between; gap:8px}
+h1 {font-size:clamp(25px,3vw,34px); letter-spacing:-.035em; line-height:1.18}
+.intro p {max-width:94ch; margin-top:10px}
+.presets {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px;color:var(--sub);font-size:14px}
+.presets:empty {display:none}
+.presets button {font:inherit;color:var(--ink);background:white;border:1px solid #b6c8d2;border-radius:6px;padding:6px 10px;cursor:pointer}
+.presets button:hover,.presets button[aria-pressed="true"] {background:#12354d;border-color:#12354d;color:white}
+.tag {color:#305566; font-size:14px; font-weight:640; background:#dfeaf0; border-radius:6px; padding:5px 10px}
+p, .small, footer {color:var(--sub)}
+.pair, .setup, .history {display:grid; gap:16px; margin-bottom:16px; grid-template-columns:repeat(2,minmax(0,1fr))}
+.history {grid-template-columns:minmax(0,1.65fr) minmax(360px,1fr)}
+.card {border-radius:13px; border:1px solid var(--hair); background:white; padding:18px; min-width:0}
+.pair article {border-top:3px solid var(--series)}
+.a {--series:var(--a)}
+.b {--series:var(--b)}
+.pair label {display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:14px; color:var(--series); font-weight:700}
+select {width:100%; font:500 14px/1.4 system-ui,sans-serif; padding:9px 10px; border:1px solid #b9ccd5; border-radius:7px; color:var(--ink); background:#fafcfd; cursor:pointer}
+select:hover {border-color:#67808d}
+:is(a,select,button,input,.plot):focus-visible {outline:3px solid #448cdb; outline-offset:3px}
+h2 {font-size:18px; letter-spacing:-.02em; line-height:1.25}
+.heading {justify-content:space-between}
+.heading label {display:inline-flex; align-items:center; gap:5px; font-size:14px; cursor:pointer}
+input {accent-color:var(--a); width:16px; height:16px}
+.metrics, .breakdown {display:grid; margin:14px 0; grid-template-columns:repeat(3,1fr)}
+.metrics {border-block:1px solid var(--hair); padding:10px 0; text-align:center}
+.metrics>div+div {border-left:1px solid var(--hair)}
+dt {font-size:13px; color:var(--sub)}
+dd {margin:0; font-weight:670}
+.metrics dd {font-size:clamp(17px,2.2vw,23px); letter-spacing:-.025em}
+.breakdown {grid-template-columns:repeat(5,1fr); text-align:center; margin:0; padding:7px 0; border-radius:0 0 7px 7px; background:#f1f5f7}
+.breakdown dt::before {content:""; display:block; margin:3px auto 6px; width:28px; border-top:6px solid var(--color); border-radius:1px}
+.mol {--color:var(--mol)}
+.sgs {--color:var(--sgs)}
+.adv {--color:var(--adv)}
+.breakdown .total::before, .breakdown .ref::before {border-top:3px solid var(--ink); margin-bottom:9px}
+.breakdown .ref::before, .legend .ref::before {border-top:3px dashed var(--ref)}
+.plot {position:relative; cursor:crosshair; width:100%; border-radius:4px; touch-action:pan-y}
+.plot svg {display:block; width:100%; overflow:visible}
+.plot text {font:12px system-ui,sans-serif; fill:var(--sub)}
+.readout {margin-top:8px; padding:7px 10px; border-radius:7px; background:#f1f5f7; font-size:13px; gap:4px 14px}
+.readout span:first-child {color:var(--sub)}
+.readout b, th.a, th.b, .legend span {color:var(--series)}
+.pair .readout {justify-content:center; border-radius:7px 7px 0 0; border-bottom:1px solid var(--hair)}
+.legend {margin:12px 0 0; font-size:13px; font-weight:650; gap:6px 14px}
+.legend .ref::before {content:""; display:inline-block; width:25px; margin-right:6px; vertical-align:middle}
+.small, footer {font-size:13px; line-height:1.55}
+.subtitle {font-size:14px; margin-top:6px}
+.tip {margin:0 0 16px}
+table {width:100%; margin:11px 0; border-collapse:collapse; font-size:14px; line-height:1.4}
+td, th {padding:8px 4px; text-align:right; border-bottom:1px solid #e3eaee; overflow-wrap:anywhere}
+thead th {font-size:13px; font-weight:690; color:var(--sub)}
+th:first-child {text-align:left}
+tbody th {font-weight:500}
+tbody tr:last-child > * {border:0}
+.setup {margin:0 0 10px; gap:0 30px}
+.setup table {font-size:13px}
+.setup td {width:30%}
+footer {margin:20px auto 35px; max-width:100ch; text-align:center}
+[hidden] {display:none}
+@media(max-width:930px) {
+  .history, .setup {grid-template-columns:minmax(0,1fr)}
+  .breakdown dt {font-size:12px}
+  .card {padding:14px}
+}
+@media(max-width:780px) {
+  .pair {grid-template-columns:minmax(0,1fr)}
+  main, nav {padding-inline:12px}
+  .brand span {font-size:11px}
+  .intro {padding:20px 2px 16px}
+  .links {gap:12px}
+  .pair label {gap:9px}
+  th, td {font-size:13px; padding:8px 3px}
+}
+@media(max-width:390px) {
+  .card {padding:10px}
+  .links {gap:10px}
+  .links a {font-size:12px}
+  #historyReadout span {width:100%}
+  .breakdown dt {font-size:11px; letter-spacing:-.02em}
+  .breakdown dd {font-size:13px}
+  th, td, dt, .setup table, select {font-size:12px}
+}
+@media print {
+  body {background:white}
+  nav, main {padding:0}
+  .card {break-inside:avoid}
+  .links, .presets {display:none}
+}
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="Supporting files">
+    <div class="brand">
+      <svg aria-hidden="true" width="34" height="24" viewBox="0 0 34 24" fill="none" stroke="#79d9cd" stroke-width="2.5" stroke-linecap="round">
+        <path d="M2 6C16 6 18 2 32 2M2 14C16 14 18 10 32 10M2 22C16 22 18 18 32 18"/>
+      </svg>
+      Rheon <span>Flow validation</span>
+    </div>
+    <div class="links"><a href="profiles.html">Profiles</a><a href="summary.csv">Summary CSV</a><a href="layers.csv">Layers CSV</a><a href="method.md">Method</a></div>
+  </nav>
+</header>
+<main>
+  <div class="intro">
+    <div class="line"><h1>Channel momentum transfer</h1><span class="tag" id="reference"></span></div>
+    <p id="intro"></p>
+  </div>
+  <noscript><p class="card">Enable JavaScript for the charts or open the CSV files above.</p></noscript>
+  <p id="error" class="card" role="alert" hidden></p>
+  <div id="study" hidden>
+    <div class="presets" id="presets" role="group" aria-label="Suggested pairs"></div>
+    <section aria-label="Wall-normal transport of streamwise momentum">
+      <div class="pair">
+        <article class="card a">
+          <label>● Case A<select id="caseA"></select></label>
+          <p class="subtitle" id="configA"></p>
+          <dl class="metrics" id="metricsA"></dl>
+          <div id="stackA" class="plot" role="slider" tabindex="0" aria-label="Case A stress by wall distance" aria-describedby="tip"></div>
+          <div class="readout" id="positionA"></div>
+          <dl class="breakdown" id="valuesA"></dl>
+        </article>
+        <article class="card b">
+          <label>◆ Case B<select id="caseB"></select></label>
+          <p class="subtitle" id="configB"></p>
+          <dl class="metrics" id="metricsB"></dl>
+          <div id="stackB" class="plot" role="slider" tabindex="0" aria-label="Case B stress by wall distance" aria-describedby="tip"></div>
+          <div class="readout" id="positionB"></div>
+          <dl class="breakdown" id="valuesB"></dl>
+        </article>
+      </div>
+      <p class="small tip" id="tip">Point at a chart or focus it and use the arrow keys to inspect samples. Each case snaps to its nearest interface. The bars show molecular, modeled and resolved advective transport of X momentum. The solid line sums these stresses. The dashed line shows the DNS equilibrium stress. Both halves are averaged with positive transport toward each wall.</p>
+    </section>
+    <div class="history">
+      <section class="card">
+        <div class="heading">
+          <h2>Pressure drive</h2>
+          <label><input type="checkbox" id="startup" checked>Show startup</label>
+        </div>
+        <div class="legend">
+          <span class="a">● Case A</span><span class="b">◆ Case B</span><span class="ref">Reference · 1 Pa/m</span>
+        </div>
+        <div id="historyPlot" class="plot" role="slider" tabindex="0" aria-label="Pressure drive by block end time" aria-describedby="historyNote"></div>
+        <div class="readout" id="historyReadout"></div>
+        <p id="historyNote" class="small subtitle"></p>
+      </section>
+      <section class="card">
+        <h2>Change during sampling</h2>
+        <p class="subtitle" id="windows"></p>
+        <table aria-label="Window comparison"><thead><tr><th scope="col">Measure</th><th scope="col" class="a">A</th><th scope="col" class="b">B</th></tr></thead><tbody id="changes"></tbody></table>
+        <p class="small">Profile changes are RMS differences between halves, scaled by the DNS profile RMS. Small changes alone cannot establish statistical stationarity.</p>
+      </section>
+    </div>
+    <section class="card">
+      <h2>Resolution and reference</h2>
+      <div class="setup">
+        <table aria-label="Simulation settings"><thead><tr><th scope="col">Simulation</th><th scope="col" class="a">A</th><th scope="col" class="b">B</th></tr></thead><tbody id="grid"></tbody></table>
+        <table aria-label="Full sample measurements"><thead><tr><th scope="col">Sample means</th><th scope="col" class="a">A</th><th scope="col" class="b">B</th></tr></thead><tbody id="averages"></tbody></table>
+      </div>
+      <p class="small">Wall bias is relative to 1 Pa. U is mean streamwise speed and u′² is its resolved variance. The headline errors use relative RMS differences from DNS profiles averaged over each voxel’s height. The Profiles view samples the DNS at cell centres. The published one-point profiles cannot determine the variance after three-dimensional filtering.</p>
+    </section>
+  </div>
+  <footer>Reference · M. Lee and R. D. Moser, Journal of Fluid Mechanics 774 (2015), 395–415, DOI 10.1017/jfm.2015.268.</footer>
+</main>
+<script type="application/json" id="data">{{DATA}}</script>
+<script>
+'use strict';
+const id = name => document.getElementById(name);
+const grid = s => [s.nx,s.ny,s.nz].join(' × ');
+const model = s => s.cw == null ? 'No subgrid model' : 'WALE · Cw '+s.cw;
+const wall = s => 100*(s.wall_pa-1);
+const pct = value => value==null?'—':value.toFixed(2)+'%';
+const number = n => String(Number(n.toPrecision(6))).replace(/^-/, '−');
+function fmt(n, digits=3, signed=false) {
+  const value = n.toFixed(digits);
+  if (!Number(value)) return (0).toFixed(digits);
+  return (signed && n>0?'+':'')+value.replace(/^-/, '−');
+}
+
+function item(target, title, value, className='') {
+  const block = document.createElement('div');
+  const label = document.createElement('dt');
+  const measure = document.createElement('dd');
+  label.className = className;
+  label.textContent = title;
+  measure.textContent = value;
+  block.append(label,measure);
+  target.append(block);
+}
+
+function table(target, pair, fields) {
+  target.replaceChildren();
+  for (const [title,read] of fields) {
+    const row = target.insertRow();
+    const th = document.createElement('th');
+    th.scope = 'row';
+    th.textContent = title;
+    row.append(th);
+    for (const c of pair) row.insertCell().textContent = read(c);
+  }
+}
+
+function describe(pair) {
+  const summaries = pair.map(c=>c.summary);
+  const {start_s:start,end_s:end,bulk_ref:bulk,re_tau:re,window_s:block} = summaries[0];
+  const mid = (start+end)/2;
+  id('reference').textContent = `LM180 · Reτ ${re} · Sample ${start}–${end} s`;
+  id('intro').textContent = `Both cases hold bulk speed at ${fmt(bulk)} m/s, matching Lee and Moser’s direct numerical simulation (DNS). Compare how grid spacing changes wall stress, velocity and fluctuations.`;
+  summaries.forEach((s,i)=>{
+    const side = i?'B':'A';
+    const box = s.lx_m!=null?'Full box':'Smaller box';
+    id('config'+side).textContent = `${box} · ${model(s)} · Seed ${s.seed} · Δt ≤ ${number(1000*s.dt_limit_s)} ms`;
+    const metrics = id('metrics'+side);
+    metrics.replaceChildren();
+    item(metrics,'Wall bias',fmt(wall(s),2,true)+'%');
+    item(metrics,'U error',pct(s.u_slab_relative_pct));
+    item(metrics,'u′² error',pct(s.uu_slab_relative_pct));
+  });
+  id('historyNote').textContent = `Each point averages the preceding ${block} s. Shading marks the two halves of the sample. Use the arrow keys to inspect each block.`;
+  id('windows').textContent = `Later (${mid}–${end} s) minus earlier (${start}–${mid} s)`;
+  table(id('changes'),pair,[
+    ['Drive change, Pa/m',c=>fmt(c.drift.drive_pa_m,4,true)],
+    ['Wall change, Pa',c=>fmt(c.drift.wall_pa,4,true)],
+    ['U profile change',c=>pct(c.drift.u_relative_pct)],
+    ['u′² profile change',c=>pct(c.drift.uu_relative_pct)],
+    ['u′v′ profile change',c=>pct(c.drift.uv_relative_pct)]
+  ]);
+  table(id('grid'),summaries,[
+    ['Grid X × Y × Z',grid],
+    ['Box, m',s=>s.lx_m!=null?'8π × 2 × 3π':'4π × 2 × 2π'],
+    ['Δx⁺ / Δy⁺ / Δz⁺',s=>[(s.lx_m??4*Math.PI)/s.nx,2/s.ny,(s.lz_m??2*Math.PI)/s.nz].map(d=>fmt(d*re,1)).join(' / ')],
+    ['First cell centre y⁺',s=>fmt(re/s.ny,2)],
+    ['Pressure solver',s=>s.backend],
+    ['Steps in sample',s=>s.steps],
+    ['Initial perturbation',s=>(s.tile_seed?'Tiled':'Rolls')+' · seed '+s.seed]
+  ]);
+  table(id('averages'),summaries,[
+    ['Drive, Pa/m',s=>fmt(s.drive_pa_m,4)],
+    ['Mean wall, Pa',s=>fmt(s.wall_pa,4)],
+    ['Lower / upper wall, Pa',s=>fmt(s.low_pa)+' / '+fmt(s.high_pa)],
+    ['Bulk speed, m/s',s=>fmt(s.bulk,4)],
+    ['U error · centre',s=>pct(s.u_relative_pct)],
+    ['u′² error · centre',s=>pct(s.uu_relative_pct)],
+    ['u′v′ error · slab',s=>pct(s.uv_slab_relative_pct)]
+  ]);
+}
+
+function frame(chart, unit, xmin, xmax, low, high, inset=0) {
+  const W = Math.max(chart.clientWidth,200), H = W<400?238:265;
+  const L = 42+inset, R = W-17, T = 31, B = H-43;
+  const raw = Math.max(high-low,0.04)/5;
+  const base = 10**Math.floor(Math.log10(raw));
+  const step = [1,2,2.5,5,10].find(n=>n*base>=raw)*base;
+  const lo = Math.floor(low/step), hi = Math.max(lo+1,Math.ceil(high/step));
+  const x = v=>L+(R-L)*(v-xmin)/(xmax-xmin);
+  const y = v=>B-(B-T)*(v/step-lo)/(hi-lo);
+  const head = `<svg aria-hidden="true" viewBox="0 0 ${W} ${H}"><text x="8" y="16">${unit}</text>`;
+  let grid = '';
+  for (let i=lo;i<=hi;i++) {
+    const py = y(i*step);
+    grid += `<path d="M${L} ${py}H${R}" stroke="${i===0?'#93a9b6':'#dbe5eb'}"/>
+      <text x="${L-inset-7}" y="${py+4}" text-anchor="end">${number(i*step)}</text>`;
+  }
+  function axis(title, ticks) {
+    const labels = ticks.map(t=>`<text x="${x(t)}" y="${B+17}" text-anchor="middle">${number(t)}</text>`);
+    return labels.join('')+`<text x="${(L+R)/2}" y="${H-3}" text-anchor="middle">${title}</text>`;
+  }
+  return {head,grid,axis,W,T,B,x,y,xmin,xmax};
+}
+
+function line(points, color, dashed=false) {
+  return `<polyline points="${points.join(' ')}" stroke="${color}" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="${dashed?'6 4':'none'}" fill="none"/>`;
+}
+
+// Keep the plotted cursor, the keyboard position and the spoken value in sync.
+function install(chart, f, html, xs, report, seek) {
+  chart.innerHTML = html+`<path d="M0 ${f.T-6}V${f.B}" stroke="#1d3547" stroke-width="1.3" stroke-dasharray="3 3"/></svg>`;
+  const cursor = chart.firstElementChild.lastElementChild;
+  chart.setAttribute('aria-valuemin','1');
+  chart.setAttribute('aria-valuemax',xs.length);
+  let index = -1;
+  chart.onpointermove = chart.onpointerdown = e=>{
+    const rect = chart.getBoundingClientRect();
+    const pos = ((e.clientX-rect.left)*f.W/rect.width-f.x(f.xmin))/(f.x(f.xmax)-f.x(f.xmin));
+    seek(f.xmin+pos*(f.xmax-f.xmin));
+  };
+  chart.onkeydown = e=>{
+    const choices = {Home:0,End:xs.length-1,ArrowLeft:index-1,ArrowRight:index+1,ArrowDown:index-1,ArrowUp:index+1};
+    if (!Object.hasOwn(choices,e.key)) return;
+    e.preventDefault();
+    seek(xs[Math.max(0,Math.min(xs.length-1,choices[e.key]))]);
+  };
+  return value=>{
+    const nearest = xs.reduce((a,x,i)=>Math.abs(x-value)<Math.abs(xs[a]-value)?i:a,0);
+    if (index===nearest) return;
+    index = nearest;
+    cursor.setAttribute('transform',`translate(${f.x(xs[index])} 0)`);
+    chart.setAttribute('aria-valuenow',index+1);
+    chart.setAttribute('aria-valuetext',report(index));
+  };
+}
+
+const components = [
+  ['molecular_pa','Molecular','mol'],
+  ['modeled_pa','Modeled','sgs'],
+  ['advective_pa','Advective','adv']
+];
+const stresses = [...components,['total_pa','Total','total'],['reference_pa','DNS','ref']];
+
+function drawStacks(pair, state) {
+  // Stack positive and negative fluxes independently. The line is their signed sum.
+  let low = 0, high = 1;
+  const stacks = pair.map(c=>c.layers.map(layer=>{
+    let positive=0, negative=0;
+    return components.map(([key,,color])=>{
+      const value = layer[key];
+      const base = value>=0?positive:negative;
+      if (value>=0) positive+=value;
+      else negative+=value;
+      low = Math.min(low,negative);
+      high = Math.max(high,positive);
+      return {base,top:base+value,color};
+    });
+  }));
+  function seek(value) {
+    state.height = value;
+    for (const update of inspectors) update(value);
+  }
+  const inspectors = pair.map(({layers},i)=>{
+    const side = i?'B':'A';
+    const chart = id('stack'+side);
+    const f = frame(chart,'Stress · Pa',0,1,low,high,12);
+    const {x,y} = f;
+    let svg = f.head+f.grid+f.axis('Wall to centre · y / δ',[0,0.25,0.5,0.75,1]);
+    const width = Math.min(24,0.77*(x(1)-x(0))/(layers.length-1));
+    layers.forEach((layer,j)=>{
+      for (const {base,top,color} of stacks[i][j]) {
+        svg += `<rect x="${x(layer.y)-width/2}" width="${width}" y="${y(Math.max(base,top))}" height="${Math.abs(y(top)-y(base))}" fill="var(--${color})"/>`;
+      }
+    });
+    svg += line(layers.map(p=>[x(p.y),y(p.total_pa)]),'var(--ink)');
+    svg += line(layers.map(p=>[x(p.y),y(p.reference_pa)]),'var(--ref)',true);
+    function report(index) {
+      const layer = layers[index];
+      const title = `y / δ = ${fmt(layer.y)}  ·  y⁺ = ${fmt(layer.y_plus,2)}  ·  Pa`;
+      id('position'+side).textContent = title;
+      const list = id('values'+side);
+      list.replaceChildren();
+      for (const [key,label,color] of stresses) item(list,label,fmt(layer[key],4),color);
+      return [title,...stresses.map(([k,l])=>l+' '+fmt(layer[k],4))].join(', ');
+    }
+    return install(chart,f,svg,layers.map(p=>p.y),report,seek);
+  });
+  seek(state.height);
+}
+
+function drawHistory(pair, state) {
+  const {start_s:start,end_s:end} = pair[0].summary;
+  const mid = (start+end)/2;
+  const from = id('startup').checked?0:start;
+  const series = pair.map(c=>c.history.filter(h=>h.end_s>from && h.end_s<=end));
+  const times = series[0].map(h=>h.end_s);
+  if (series[1].length!==times.length || series[1].some((p,i)=>p.end_s!==times[i]))
+    throw new Error('Expected aligned pressure histories');
+  const chart = id('historyPlot');
+  const values = [1,...series.flat().map(h=>h.drive_pa_m)];
+  const f = frame(chart,'Pa/m',from,end,Math.min(...values)-0.002,Math.max(...values)+0.002);
+  const {x,y,T,B} = f;
+  let svg = f.head;
+  for (const [a,b,fill] of [[start,mid,'#edf4f7'],[mid,end,'#dcebf1']]) {
+    svg += `<rect x="${x(a)}" y="${T}" width="${x(b)-x(a)}" height="${B-T}" fill="${fill}"/>
+      <text x="${x((a+b)/2)}" y="16" text-anchor="middle">${a===start?'Earlier':'Later'}</text>`;
+  }
+  svg += f.grid+f.axis('Block end · s',Array.from({length:5},(_,i)=>from+i*(end-from)/4));
+  for (const i of [1,0]) {
+    const color = i?'var(--b)':'var(--a)';
+    const points = series[i].map(h=>[x(h.end_s),y(h.drive_pa_m)]);
+    svg += line(points,color);
+    const stride = Math.ceil(10*times.length/(x(end)-x(from)));
+    points.forEach(([px,py],j)=>{
+      if (j%stride) return;
+      svg += i?`<path d="M${px} ${py-4}l4 4-4 4-4-4Z" fill="${color}" stroke="white"/>`:
+        `<circle cx="${px}" cy="${py}" r="3" fill="${color}" stroke="white"/>`;
+    });
+  }
+  svg += line([[x(from),y(1)],[x(end),y(1)]],'var(--ref)',true);
+  function report(index) {
+    state.time = times[index];
+    const output = id('historyReadout');
+    const time = document.createElement('span');
+    time.textContent = 'Block end '+state.time+' s';
+    output.replaceChildren(time);
+    for (const [i,rows] of series.entries()) {
+      const value = document.createElement('b');
+      value.className = i?'b':'a';
+      value.textContent = (i?'B ':'A ')+fmt(rows[index].drive_pa_m,4)+' Pa/m';
+      output.append(value);
+    }
+    return Array.from(output.children,el=>el.textContent).join(', ');
+  }
+  const inspect = install(chart,f,svg,times,report,v=>inspect(v));
+  inspect(state.time);
+}
+
+function init() {
+  const data = JSON.parse(id('data').textContent);
+  const cases = new Map(data.map(c=>[c.name,c]));
+  if (!data.length || cases.size!==data.length || data.some(c=>
+    c.layers.length<2 || !c.history.length || c.summary.bulk_target_m_s==null ||
+    c.summary.start_s!==data[0].summary.start_s || c.summary.end_s!==data[0].summary.end_s))
+    throw new Error('Expected distinct fixed-flow runs with a common sample');
+  const presets = [
+    ['Refine X and Z','coarse','tangent'],
+    ['Refine Y','tangent','both'],
+    ['Refine all axes','both','dense'],
+    ['128³','dense','cube128'],
+    ['Change seed','both','both43'],
+    ['Add WALE','both','both_wale'],
+    ['WALE on finer grid','dense','dense_wale'],
+    ['Halve time step','both','half_dt'],
+    ['Tiled boxes','tile_small','tile_full']
+  ].filter(([,a,b])=>cases.has(a)&&cases.has(b));
+  const A = id('caseA'), B = id('caseB');
+  for (const select of [A,B]) {
+    for (const c of data) select.append(new Option(c.name+' · '+grid(c.summary),c.name));
+  }
+  const buttons = presets.map(([label,a,b])=>{
+    const button = document.createElement('button');
+    button.textContent = label;
+    button.onclick = ()=>{ A.value=a; B.value=b; render(); };
+    id('presets').append(button);
+    return button;
+  });
+  A.value = cases.has('coarse')?'coarse':data[0].name;
+  B.value = cases.has('tangent')?'tangent':(data.find(c=>c.name!==A.value)??data[0]).name;
+  const state = {height:0.125,time:data[0].summary.end_s};
+  const pair = ()=>[cases.get(A.value),cases.get(B.value)];
+  function charts() {
+    drawStacks(pair(),state);
+    drawHistory(pair(),state);
+  }
+  function render() {
+    presets.forEach(([,a,b],i)=>buttons[i].setAttribute('aria-pressed',A.value===a && B.value===b));
+    describe(pair());
+    charts();
+  }
+  A.onchange = B.onchange = render;
+  id('startup').onchange = ()=>drawHistory(pair(),state);
+  id('study').hidden = false;
+  window.addEventListener('resize',charts);
+  render();
+}
+
+try {
+  init();
+} catch {
+  id('study').hidden = true;
+  id('error').textContent = 'Unable to read the embedded results. Rebuild the report from matching fixed-flow channel histories.';
+  id('error').hidden = false;
+}
+</script>
+</body>
+</html>
