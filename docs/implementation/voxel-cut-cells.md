@@ -14,6 +14,12 @@ and solver flags. Reopening a run rebuilds the geometry without the source
 file or GPU. The reader checks the recorded phase masses and aperture-weighted
 divergence against the reconstructed geometry.
 
+For a convex extrusion that spans exactly one periodic direction, the
+[periodic prism constructor](voxel-cut-prism.md#geometry-time-and-conservation)
+excludes the two period caps from wall forces and distance queries.
+It requires a matching periodic boundary pair. This Rust API has
+separate geometry semantics and cannot be saved in the above formats.
+
 ## Run a case
 
 The example uses a sealed, one-metre cube with gravity along negative Z.
