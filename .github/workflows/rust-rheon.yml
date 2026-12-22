@@ -117,7 +117,7 @@ jobs:
     - name: Create isolated Python test environment
       run: |
         python3 -m venv "$RUNNER_TEMP/rheon-tests"
-        "$RUNNER_TEMP/rheon-tests/bin/python" -m pip install --index-url https://pypi.org/simple --only-binary=:all: Pillow==12.3.0 numpy==2.3.5
+        "$RUNNER_TEMP/rheon-tests/bin/python" -m pip install --index-url https://pypi.org/simple --only-binary=:all: Pillow==12.3.0 numpy==2.3.5 scipy==1.17.0
     - name: Check isolated Rust bootstrap contracts
       run: |
         python3 -m unittest discover -s tools -p test_setup_ci_rust.py
@@ -148,6 +148,10 @@ jobs:
         print('PASS executable completion manifest, all-step divergence and PNG dimensions')
         PY
     - name: Real comparison harness lifecycle tests
+      env:
+        # The small reference solves spin BLAS threads: 68 CPU minutes against
+        # under 2 with one thread.
+        OPENBLAS_NUM_THREADS: '1'
       run: |
         cargo build --locked --release --bin rheon
         "$RUNNER_TEMP/rheon-tests/bin/python" -m unittest discover -s tools -p 'test_*.py' -v
