@@ -316,7 +316,7 @@ impl MovingCutTank {
         let start = *body;
         let spacing = self.state().geometry().spacing();
         // Alternate the sign so repeated adjustments do not add up.
-        let sign = if self.state().generation() % 2 == 0 {
+        let sign = if self.state().generation().is_multiple_of(2) {
             1.
         } else {
             -1.
