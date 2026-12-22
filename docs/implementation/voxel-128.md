@@ -119,7 +119,7 @@ cargo test --locked --release --no-default-features --test voxel_multigrid_contr
 
 A closed convex cylinder with 256 triangles was previously above the
 rasterization limit. The [row clipping implementation](../../src/mesh_collision.rs)
-uses at most `ny × nz × (nx + triangles)` plane tests, with the original
+used at most `ny × nz × (nx + triangles)` plane tests, with the original
 128 million test ceiling and contact tolerance. The cylinder occupied
 321,536 cells. Median time to build the mask was 3.36 ms over nine release
 runs after one warmup. This excludes mesh validation and fluid stepping.

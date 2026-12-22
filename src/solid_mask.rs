@@ -3,7 +3,8 @@ use crate::voxel_material::{MAX_VOXEL_AXIS_CELLS, supports_counts};
 use crate::{Axis, CollisionMesh, GridGeometry, MeshPolicy, SolidBox};
 use std::{fmt, sync::Arc};
 
-const MAX_MESH_PLANE_TESTS: usize = 128_000_000;
+/// Admits 1,000 triangles where a body covers every row of a 1000³ grid.
+const MAX_MESH_PLANE_TESTS: usize = 2_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SolidMaskError {
@@ -131,8 +132,9 @@ impl SolidMask {
 
     /// Occupy each cell whose centre is inside or on the admitted mesh, using
     /// the contact tolerance of the convex shell. The mesh is borrowed only
-    /// during sampling. The work bound is `ny * nz * (nx + triangles)`
-    /// half-space tests, capped at 128 million.
+    /// during sampling. The work bound is `rows * (nx + triangles)` half-space
+    /// tests, capped at 2 billion. Only X rows within one cell of the mesh
+    /// bounds count.
     pub fn from_convex_mesh(
         grid: &GridGeometry,
         mesh: &CollisionMesh,
@@ -150,10 +152,17 @@ impl SolidMask {
         if (0..3).any(|d| lo[d] <= origin[d] || hi[d] >= grid.upper()[d]) {
             return Err(SolidMaskError::MeshOutsideDomain);
         }
-        let [nx, ny, nz] = counts;
+        let nx = counts[0];
+        // One extra row on each side exceeds the contact tolerance.
+        let rows = |d: usize| {
+            let index = |x: f64| ((x - origin[d]) / spacing[d]) as usize;
+            index(lo[d]).saturating_sub(1)..(index(hi[d]) + 2).min(counts[d])
+        };
+        let (ys, zs) = (rows(1), rows(2));
         // Each failed plane test removes one centre from the row permanently.
         // Each plane contributes at most one successful test to that row.
-        if (ny * nz).saturating_mul(nx + mesh.triangles().len()) > MAX_MESH_PLANE_TESTS {
+        if (ys.len() * zs.len()).saturating_mul(nx + mesh.triangles().len()) > MAX_MESH_PLANE_TESTS
+        {
             return Err(SolidMaskError::RasterizationLimit);
         }
         let center = |d: usize, i: usize| origin[d] + (i as f64 + 0.5) * spacing[d];
@@ -161,7 +170,7 @@ impl SolidMask {
         for (x, value) in xs[..nx].iter_mut().enumerate() {
             *value = center(0, x);
         }
-        let rows = (0..nz).flat_map(|z| (0..ny).map(move |y| (y, z)));
+        let rows = zs.flat_map(|z| ys.clone().map(move |y| (y, z)));
         Self::from_cells(
             grid,
             rows.flat_map(|(y, z)| {

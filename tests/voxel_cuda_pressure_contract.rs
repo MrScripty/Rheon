@@ -217,7 +217,7 @@ fn cuda_request_never_falls_back_to_cpu() {
 #[test]
 fn cuda_refuses_invalid_shapes_before_device_allocation() {
     use rheon_cuda::{Error, Workspace};
-    for shape in [[0, 8, 8], [usize::MAX, 2, 8], [256, 256, 257]] {
+    for shape in [[0, 8, 8], [usize::MAX, 2, 8], [1000, 1000, 1001]] {
         assert!(matches!(Workspace::new(shape), Err(Error::InvalidInput)));
         assert!(matches!(
             Workspace::with_multigrid(shape),
@@ -225,7 +225,7 @@ fn cuda_refuses_invalid_shapes_before_device_allocation() {
         ));
     }
     assert!(matches!(
-        Workspace::with_multigrid([4, 4, 257]),
+        Workspace::with_multigrid([4, 4, 1001]),
         Err(Error::InvalidInput)
     ));
 }

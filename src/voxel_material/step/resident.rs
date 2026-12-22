@@ -108,7 +108,7 @@ impl ResidentChannel {
             return Err(Error::InvalidSettings);
         }
         let counts = grid.counts();
-        if counts.iter().any(|n| !(4..=256).contains(n)) {
+        if !super::super::supports_counts(&grid) {
             return Err(Error::UnsupportedCounts);
         }
         if velocity.len() != 3 * grid.cell_len() {

@@ -89,7 +89,7 @@ impl LocalTransport {
         (cells, faces)
     }
 
-    // 256³ bounds both lists and their packed coordinates.
+    // The supported cell count bounds both lists and their packed coordinates.
     pub(crate) fn minimum_payload(cut: &CutCellGeometry) -> usize {
         let (nc, nf) = Self::counts(cut);
         nc * size_of::<Cell>() + nf * size_of::<Face>()

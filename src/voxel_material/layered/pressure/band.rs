@@ -44,11 +44,14 @@ impl Band {
         {
             return Err(Error::InvalidSettings);
         }
-        // Each axis is bounded by 256. Even on 32-bit targets the element
-        // count fits, but the caller must check conversion to bytes.
+        // The factor grows with the square of the shorter side, so it can
+        // exceed 32 bits. The caller checks the conversion to bytes.
         let wet = m.nx * m.ny - s.lip * s.height;
         let stride = 1 + m.nx.min(m.ny);
-        Ok(m.ny + wet + wet * stride * (m.nz / 2 + 1))
+        wet.checked_mul(stride)
+            .and_then(|n| n.checked_mul(m.nz / 2 + 1))
+            .and_then(|n| n.checked_add(m.ny + wet))
+            .ok_or(Error::CapacityOverflow)
     }
 
     pub(super) fn new(m: &Mesh, step: Ledge) -> Result<Self, Error> {

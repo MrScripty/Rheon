@@ -519,11 +519,17 @@ use the frozen inputs for a new CPU rerun. Prior CPU and CUDA archives
 and input versions retain their original tags and pressure references.
 Older readers cannot interpret the new identifiers or larger budgets.
 
-Voxel archive readers support 4–256 cells per axis within the 128 MiB record
-and 1280 MiB numerical payload ceilings. Grid counts use the same representation
-in the archive header. The largest interior box plane at that resolution is
-255 and fits in one byte. Archives above 64 cells on any axis require a
-reader that supports the expanded range.
+Voxel archive readers support 4–1000 cells per axis within the 128 MiB record
+and 1280 MiB numerical payload ceilings. The ceilings usually bind first: they
+admit elongated grids at 1000 cells but no cube near that size. Grid counts
+use the same representation in the archive header.
+
+The six solid box planes keep their single bytes in each layout, holding the
+low eight bits. When any plane exceeds 255, the configuration ends with six
+more bytes holding the high eight bits in the same order. A periodic span
+remains a pair of zeros. The reader rejects a suffix that is entirely zero,
+so each box has one encoding and archives with smaller planes are unchanged.
+Earlier readers report an unsupported grid or an invalid configuration length.
 
 ### Fixed cut-cell solids
 

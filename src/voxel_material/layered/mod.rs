@@ -41,12 +41,15 @@ type Velocity = [Vec<f64>; 3];
 fn supports_counts(grid: &GridGeometry) -> bool {
     let [nx, ny, nz] = grid.counts();
     let full = 4..=super::MAX_VOXEL_AXIS_CELLS;
-    full.contains(&nx) && full.contains(&ny) && (nz == 1 || full.contains(&nz))
+    full.contains(&nx)
+        && full.contains(&ny)
+        && (nz == 1 || full.contains(&nz))
+        && grid.cell_len() <= super::MAX_VOXEL_CELLS
 }
 
 /// Physical geometry and opening conditions. All lengths are in metres.
 /// The X and Z axes have constant spacing. Supply every Y face, including
-/// zero and the upper boundary. Each axis accepts 4 through 256 cells.
+/// zero and the upper boundary. Each axis accepts 4 through 1000 cells.
 /// For spanwise invariant flow only, set nz = 1 and dz to the full span.
 /// This retains all three velocity components with zero Z derivatives.
 /// One plane cannot resolve variation or instability along Z.

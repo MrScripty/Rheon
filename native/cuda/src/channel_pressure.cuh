@@ -115,7 +115,7 @@ struct Pressure {
 
     int init(Grid g, cudaStream_t stream, size_t limit) {
         if (forward || inverse || g.nx < 2 || g.ny < 2 || g.nz < 2
-            || g.nx > 256 || g.ny > 256 || g.nz > 256 || g.n != g.nx * g.ny * g.nz
+            || g.nx > 1000 || g.ny > 1000 || g.nz > 1000 || g.n != g.nx * g.ny * g.nz
             || !(g.dx > 0 && g.dy > 0 && g.dz > 0)) return cudaErrorInvalidValue;
         grid = g;
         queue = stream;
@@ -132,7 +132,7 @@ struct Pressure {
         if (code) return code;
         modes = (g.nx / 2 + 1) * 2 * g.ny * g.nz;
         int entries = (g.nx / 2 + 1) + (g.ny + 1) + (g.nz / 2 + 1);
-        size_t data = sizeof(double) * (2 * modes + entries);
+        size_t data = sizeof(double) * (size_t(2) * modes + entries);
         if (workspace > SIZE_MAX - data) return cudaErrorInvalidValue;
         bytes = data + workspace;
         if (bytes > limit) return -4;
@@ -142,7 +142,7 @@ struct Pressure {
             if (int e = cufftSetWorkArea(inverse, work)) return 20000 + e;
         }
         if (int e = cudaMalloc(&padded, data)) return e;
-        table = padded + 2 * modes;
+        table = padded + size_t(2) * modes;
         poisson::eigenvalues<<<poisson::blocks_for(entries), poisson::threads, 0, queue>>>(
             g, coeff, table);
         return cudaGetLastError();
