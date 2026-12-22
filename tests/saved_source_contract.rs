@@ -390,7 +390,23 @@ fn manifest_open_preserves_owner_integrity_errors_and_bounded_version_selection(
         matches!(SavedRunSet::open(&path), Err(RunSetError::Codec(_))),
         "schema-one malformed payload must not select configured fallback"
     );
-    std::fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
+    // Only voxel manifests may exceed the native and configured limit.
+    // Padding keeps the JSON valid, so the size alone decides.
+    for set in [
+        SavedRunSet::Native(native()),
+        SavedRunSet::Configured(configured()),
+    ] {
+        let large = Directory::new();
+        let path = save(&large.0, &set);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.resize(CAP + 1, b' ');
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            SavedRunSet::open(&path),
+            Err(RunSetError::Unsupported("manifest version"))
+        ));
+    }
+    std::fs::write(&path, vec![b' '; 8 * CAP + 1]).unwrap();
     assert!(matches!(
         SavedRunSet::open(&path),
         Err(RunSetError::Invalid("manifest byte limit"))
