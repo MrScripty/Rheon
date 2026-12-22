@@ -3601,7 +3601,7 @@ mod tests {
         let mut cancelled_app = App::default();
         cancelled_app.running_request = Some(retry.clone());
         cancelled_app.worker = Some(Worker::start(retry).unwrap());
-        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        wait.recv_timeout(HANG_GUARD).unwrap();
         cancelled_app.cancel();
         release.send(()).unwrap();
         wait_until(|| cancelled_app.worker.as_ref().unwrap().handle.is_finished());
@@ -3953,7 +3953,7 @@ mod tests {
         app.running_request = Some(request);
         app.history = Some(Arc::clone(&worker.history));
         app.worker = Some(worker);
-        first_step.recv_timeout(Duration::from_secs(10)).unwrap();
+        first_step.recv_timeout(HANG_GUARD).unwrap();
         let (_, frame) = app.selected_frame();
         let frame = frame.unwrap();
         assert!(frame.particle_report.is_some());
@@ -4012,7 +4012,7 @@ mod tests {
         app.history = Some(Arc::clone(&worker.history));
         app.worker = Some(worker);
         app.running_request = Some(request);
-        first_step.recv_timeout(Duration::from_secs(10)).unwrap();
+        first_step.recv_timeout(HANG_GUARD).unwrap();
         assert!(!app.worker.as_ref().unwrap().handle.is_finished());
         let (count, frame) = app.selected_frame();
         assert_eq!(count, 2);
@@ -4052,8 +4052,11 @@ mod tests {
         app.refresh_threads(0);
         assert_eq!((app.threads, app.thread_limit), (1, 1));
     }
+    /// Detects a stuck worker. An unoptimized 32³ run alone can take over 10 s
+    /// on a shared CI host, so this bounds hangs and makes no speed claim.
+    const HANG_GUARD: Duration = Duration::from_secs(120);
     fn wait_until(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + HANG_GUARD;
         while !condition() {
             assert!(Instant::now() < deadline, "worker lifecycle timed out");
             std::thread::yield_now();
@@ -4100,7 +4103,7 @@ mod tests {
         app.worker = Some(Worker::start(request).unwrap());
         let progress = Arc::clone(&app.worker.as_ref().unwrap().progress);
         first_step
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(HANG_GUARD)
             .expect("worker must reach its first accepted step");
         assert_eq!(progress.load(Ordering::Relaxed), 1);
         assert!(!app.worker.as_ref().unwrap().handle.is_finished());
