@@ -369,7 +369,7 @@ for tested uses, limits on load predictions and the remaining validation work.
 
 ## Documentation
 
-[Examples](examples/) · [Material model](docs/material-fluids.md) · [Collision meshes](docs/collision-meshes.md) · [Research book](docs/research-book/README.md) · [Roadmap](docs/research-book/implementation/requirements-roadmap.md) · [Implementation reference](docs/implementation-reference.md) · [Screenshot details](docs/native-app-review/material-preview-a552d0a/README.md)
+[Examples](examples/README.md) · [Material model](docs/material-fluids.md) · [Collision meshes](docs/collision-meshes.md) · [Research book](docs/research-book/README.md) · [Roadmap](docs/research-book/implementation/requirements-roadmap.md) · [Implementation reference](docs/implementation-reference.md) · [Screenshot details](docs/native-app-review/material-preview-a552d0a/README.md)
 
 [Voxel models and validation](src/voxel_material/README.md) ·
 [Compressible gas models and validation](docs/api/compressible.md)
