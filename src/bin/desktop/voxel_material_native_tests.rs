@@ -167,6 +167,34 @@ fn wetting_controls_enable_solid_faces_and_skip_periodic_faces() {
 }
 
 #[test]
+fn phase_switch_changes_the_frozen_method_independently_of_momentum() {
+    let mut app = app();
+    let ctx = context();
+    let paint = |app: &mut App, events| {
+        frame(&ctx, events, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.contents_setup_ui(ui));
+        })
+    };
+    for (label, geometric) in [
+        ("Sharp interface · PLIC", true),
+        ("Donor cell · VOF", false),
+    ] {
+        let controls = paint(&mut app, vec![]);
+        let button = button_center(&controls, label);
+        paint(&mut app, pointer(button, true));
+        paint(&mut app, pointer(button, false));
+        assert_eq!(app.voxel_geometric_interface, geometric);
+        let request = app.capture_contents_request().unwrap();
+        let voxel = request.voxel.unwrap();
+        assert_eq!(voxel.spec().geometric_interface(), geometric);
+        assert_eq!(
+            voxel.spec().momentum_transport(),
+            rheon::voxel_material::MomentumTransport::DonorCell
+        );
+    }
+}
+
+#[test]
 fn limited_momentum_can_be_selected_in_voxel_contents_setup() {
     use rheon::voxel_material::MomentumTransport;
     let mut app = app();

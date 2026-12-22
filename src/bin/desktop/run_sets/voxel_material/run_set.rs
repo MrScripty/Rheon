@@ -173,6 +173,7 @@ pub fn bound_run(
     let state = sim.state();
     if state.generation() != 0
         || state.time() != 0.0
+        || sim.phase_transport() != spec.phase_transport()
         || state.geometry() != doc.geometry()
         || (spec.starts_at_rest()
             && [rheon::Axis::X, rheon::Axis::Y, rheon::Axis::Z]
@@ -282,6 +283,7 @@ fn require_metadata(run: &RecordingRun, spec: &FrozenInput) -> Result<(), RunSet
         || metadata.wall_contact_angles != spec.wall_contact_angles()
         || metadata.no_slip_walls != spec.no_slip_walls()
         || metadata.momentum_transport != spec.momentum_transport()
+        || metadata.phase_transport != spec.phase_transport()
         || metadata.thermal.map(thermal_bits)
             != spec.thermal().map(|setup| thermal_bits(setup.config()))
         || metadata.solid_box.map(|solid| {

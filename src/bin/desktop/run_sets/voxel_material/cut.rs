@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct CutRecipe {
     placed_mesh_base64: String,
-    local_transport: bool,
+    pub(super) local_transport: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

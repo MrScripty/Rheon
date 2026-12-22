@@ -222,6 +222,19 @@ pub(super) struct VoxelSolidControls {
     scale: f64,
     translation: [f64; 3],
     status: Option<String>,
+    interface_estimate: std::cell::RefCell<Option<InterfaceEstimate>>,
+}
+
+// The setup panel asks for the same exact storage estimate several times
+// per frame. Masks and cut solids are immutable. Keep shared handles only
+// while the corresponding geometry is selected. Frozen inputs and workers
+// compute their own budgets independently.
+struct InterfaceEstimate {
+    mask: Option<SolidMask>,
+    cut: Option<rheon::CutCellGeometry>,
+    periodic: [bool; 3],
+    open: OpenBoundaries,
+    bytes: usize,
 }
 
 impl Default for VoxelSolidControls {
@@ -235,11 +248,64 @@ impl Default for VoxelSolidControls {
             scale: 1.0,
             translation: [0.0; 3],
             status: None,
+            interface_estimate: Default::default(),
         }
     }
 }
 
 impl VoxelSolidControls {
+    pub(super) fn clear_interface_estimate(&mut self) {
+        self.interface_estimate.get_mut().take();
+    }
+
+    fn interface_bytes(
+        &self,
+        grid: &GridGeometry,
+        periodic: [bool; 3],
+        open: OpenBoundaries,
+    ) -> Result<usize, String> {
+        let planes = self.solid(grid, periodic)?;
+        let mask = self.mask.as_ref();
+        let cut = self.cut.as_ref().map(CutModel::geometry);
+        let mut estimate = self.interface_estimate.borrow_mut();
+        if let Some(saved) = estimate.as_ref()
+            && planes.is_none()
+            && saved.periodic == periodic
+            && saved.open == open
+            && mask == saved.mask.as_ref()
+            && mask.is_none_or(|m| m.geometry() == grid)
+            && match (cut, &saved.cut) {
+                (Some(c), Some(old)) => {
+                    // The grid lives in the same Arc as the immutable cut arrays.
+                    std::ptr::eq(c.geometry(), old.geometry()) && c.geometry() == grid
+                }
+                (None, None) => true,
+                _ => false,
+            }
+        {
+            return Ok(saved.bytes);
+        }
+        let bytes = run_sets::voxel_material::with_interface_payload(
+            0,
+            grid,
+            periodic,
+            open,
+            planes,
+            mask,
+            self.cut.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+        // Plain tanks and boxes already have constant-time estimates.
+        *estimate = (mask.is_some() || cut.is_some()).then(|| InterfaceEstimate {
+            mask: mask.cloned(),
+            cut: cut.cloned(),
+            periodic,
+            open,
+            bytes,
+        });
+        Ok(bytes)
+    }
+
     pub(super) fn solid(
         &self,
         grid: &GridGeometry,
@@ -275,6 +341,7 @@ impl VoxelSolidControls {
                 .to_owned()
         })?;
         let (lo, hi) = solid.bounds();
+        self.clear_interface_estimate();
         self.planes = Some([lo, hi]);
         self.mask = None;
         self.cut = None;
@@ -286,6 +353,7 @@ impl VoxelSolidControls {
         let solid = CollisionMesh::new(mesh.vertices, mesh.triangles, MeshPolicy::ConvexSolid)
             .map_err(|e| e.to_string())?;
         let mask = SolidMask::from_convex_mesh(grid, &solid).map_err(|e| e.to_string())?;
+        self.clear_interface_estimate();
         self.mask = Some(mask);
         self.cut = None;
         self.planes = None;
@@ -301,6 +369,7 @@ impl VoxelSolidControls {
             CollisionMesh::new(mesh.vertices, mesh.triangles, MeshPolicy::TwoSidedSurface)
                 .map_err(|e| e.to_string())?;
         let cut = CutModel::new(grid, &surface)?;
+        self.clear_interface_estimate();
         self.cut = Some(cut);
         self.planes = None;
         self.mask = None;
@@ -316,6 +385,7 @@ impl VoxelSolidControls {
                     self.planes = Some([counts.map(|n| n / 3), counts.map(|n| n - n / 3)]);
                 }
             } else if ui.button("Remove solid").clicked() {
+                self.clear_interface_estimate();
                 self.planes = None;
                 self.mask = None;
                 self.cut=None;
@@ -505,7 +575,7 @@ fn edit_solid_motion(ui: &mut crate::egui::Ui, motion: &mut SolidMotion, periodi
             )
         }
     };
-    ui.small("Translation uses periodic axes and requires every other face to be a wall.");
+    ui.small("Translation follows periodic axes. Choose PLIC to open faces on the other axes. Inflow velocities use the moving frame.");
     for (d, (axis, wraps)) in ["X", "Y", "Z"].into_iter().zip(periodic).enumerate() {
         let active = if let Some(axes) = axes.as_deref_mut() {
             let enabled = axes[d];
@@ -714,11 +784,65 @@ impl App {
         }
         Ok(run)
     }
+    pub(super) fn geometric_interface_admission(&self) -> Result<(), &'static str> {
+        run_sets::voxel_material::validate_geometric_interface(
+            self.voxel_momentum_transport,
+            self.voxel_thermal.is_some(),
+            self.scene
+                .contents
+                .liquid_pair
+                .is_some_and(|p| p.diffusivity_m2_s.is_some()),
+            self.voxel_solid
+                .cut
+                .as_ref()
+                .is_some_and(|c| c.local_transport),
+        )
+    }
+
+    fn phase_transport_ui(&mut self, ui: &mut crate::egui::Ui) {
+        ui.label("Phase transport");
+        ui.horizontal_wrapped(|ui|{
+            ui.radio_value(&mut self.voxel_geometric_interface,true,"Sharp interface · PLIC")
+                .on_hover_text("Reconstruct a plane in each surface cell and move water through the open part of each face.");
+            ui.radio_value(&mut self.voxel_geometric_interface,false,"Donor cell · VOF")
+                .on_hover_text("Each outgoing flow carries the cell's average composition.");
+        });
+        if self.voxel_geometric_interface {
+            match self.geometric_interface_admission() {
+                Ok(()) => {
+                    ui.small("Reconstructs the surface in partially filled cells. Momentum uses donor cells with local updates near thin layers.");
+                }
+                Err(message) => {
+                    ui.colored_label(ui.visuals().warn_fg_color, message);
+                    if self.voxel_momentum_transport != MomentumTransport::DonorCell
+                        && ui.button("Use donor-cell momentum").clicked()
+                    {
+                        self.voxel_momentum_transport = MomentumTransport::DonorCell;
+                    }
+                    if let Some(cut) = self.voxel_solid.cut.as_mut().filter(|c| c.local_transport)
+                        && ui.button("Turn off cut-cell substeps").clicked()
+                    {
+                        cut.local_transport = false;
+                    }
+                }
+            }
+        } else if self.geometric_interface_admission().is_ok() {
+            ui.small("Donor cells can spread a moving surface across many cells. Choose PLIC for a sharper waterline.");
+        }
+    }
+
     fn voxel_estimate(&self, grid: &GridGeometry) -> Result<VoxelEstimate, String> {
         let mask = self.voxel_solid.mask.as_ref();
         let thermal = self.voxel_thermal.is_some();
         let motion = self.voxel_solid.motion;
         let cut = self.voxel_solid.cut.as_ref();
+        let interface = if self.voxel_geometric_interface {
+            self.geometric_interface_admission()?;
+            self.voxel_solid
+                .interface_bytes(grid, self.voxel_periodic_axes, self.voxel_open)?
+        } else {
+            0
+        };
         if self.voxel_momentum_transport == MomentumTransport::Incremental
             && (motion != SolidMotion::Fixed || !self.voxel_open.is_empty())
         {
@@ -742,7 +866,7 @@ impl App {
                 self.voxel_momentum_transport,
             )?;
         }
-        let minimum = |backend| {
+        let base = |backend| {
             if let Some(c) = cut {
                 return c
                     .numerical_bytes(grid, thermal, self.voxel_momentum_transport, backend)
@@ -758,6 +882,11 @@ impl App {
                 backend,
             )
             .map_err(|e| e.to_string())
+        };
+        let minimum = |backend| {
+            base(backend)?
+                .checked_add(interface)
+                .ok_or_else(|| "Voxel numerical budget overflow".to_owned())
         };
         // New manifests reserve headroom for a pressure-only rerun. This keeps
         // the captured memory policy identical when comparing backends.
@@ -899,6 +1028,7 @@ impl App {
                 };
                 ui.small(format!("For large grids with strong density contrasts, try {}.", pressure_backend_label(suggested)));
             }
+            self.phase_transport_ui(ui);
             let momentum_label = |mode| match mode {
                 MomentumTransport::DonorCell => "Donor cell",
                 MomentumTransport::LimitedLinear => "Limited linear",
@@ -1122,14 +1252,18 @@ impl App {
                     .into(),
             );
         }
-        self.voxel_solid
-            .motion
-            .validate(
-                solid.is_some() || mask.is_some(),
+        let has_body = solid.is_some() || mask.is_some();
+        let motion = self.voxel_solid.motion;
+        if self.voxel_geometric_interface {
+            motion.validate_in_frame(has_body, self.voxel_periodic_axes)
+        } else {
+            motion.validate(
+                has_body,
                 self.voxel_periodic_axes,
                 !self.voxel_open.is_empty(),
             )
-            .map_err(|e| e.to_string())?;
+        }
+        .map_err(|e| e.to_string())?;
         editor.document().validate().map_err(|e| e.to_string())?;
         self.voxel_estimate(editor.document().geometry())?
             .recording
@@ -1173,6 +1307,7 @@ impl App {
                 wall_contact_angles: self.voxel_wall_contact_angles,
                 no_slip_walls: self.voxel_no_slip_walls,
                 momentum_transport: self.voxel_momentum_transport,
+                geometric_interface: self.voxel_geometric_interface,
                 thermal: self.voxel_thermal,
                 solid_box: self
                     .voxel_solid

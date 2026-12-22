@@ -5,6 +5,7 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Example {
+    DamBreak,
     Bracket,
     PeriodicBracket,
     Octahedron,
@@ -13,17 +14,20 @@ pub(crate) enum Example {
 impl Example {
     pub(super) fn named(name: &str) -> Result<Self, String> {
         match name {
+            "dam-break" => Ok(Self::DamBreak),
             "bracket" => Ok(Self::Bracket),
             "periodic-bracket" => Ok(Self::PeriodicBracket),
             "octahedron" => Ok(Self::Octahedron),
             "translation" => Ok(Self::Translation),
-            _ => {
-                Err("Choose --example bracket, periodic-bracket, octahedron or translation".into())
-            }
+            _ => Err(
+                "Choose --example dam-break, bracket, periodic-bracket, octahedron or translation"
+                    .into(),
+            ),
         }
     }
     pub(super) fn label(self) -> &'static str {
         match self {
+            Self::DamBreak => "Dam break · sharp water surface",
             Self::Bracket => "Cut-cell bracket",
             Self::PeriodicBracket => "Periodic bracket · incremental pressure",
             Self::Octahedron => "Voxelized octahedron",
@@ -32,6 +36,7 @@ impl Example {
     }
     pub(super) fn bytes(self) -> &'static [u8] {
         match self {
+            Self::DamBreak => include_bytes!("../../../examples/scenes/dam-break-plic.json"),
             Self::Bracket => include_bytes!("../../../examples/scenes/cut-bracket.json"),
             Self::PeriodicBracket => {
                 include_bytes!("../../../examples/scenes/periodic-bracket.json")
@@ -117,6 +122,7 @@ impl App {
                     }
                     ui.menu_button("Examples", |ui| {
                         for case in [
+                            Example::DamBreak,
                             Example::Bracket,
                             Example::PeriodicBracket,
                             Example::Octahedron,
@@ -145,6 +151,13 @@ impl App {
                 } else if enabled && self.scene.contents.editor.is_none() {
                     ui.separator();
                     ui.label("Try an example");
+                    if ui
+                        .button("Dam break")
+                        .on_hover_text("Release water around a suspended baffle using PLIC.")
+                        .clicked()
+                    {
+                        request = Some(DraftFileAction::Example(Example::DamBreak));
+                    }
                     if ui
                         .add(
                             egui::Button::new(RichText::new("Open bracket").strong())
