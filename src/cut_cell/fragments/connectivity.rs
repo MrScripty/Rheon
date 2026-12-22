@@ -5,6 +5,7 @@ use super::{Axis, Bounds, Error, Point, ROUND, Result, Split, shell::Section};
 use crate::cut_cell::WetPlane;
 use std::array;
 
+pub(super) mod groups;
 mod select;
 #[cfg(test)]
 mod tests;

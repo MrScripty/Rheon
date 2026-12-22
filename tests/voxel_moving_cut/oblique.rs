@@ -77,7 +77,6 @@ fn oblique_bracket_keeps_transverse_flow_from_draining_the_normal_slab() {
         })
         .unwrap();
         let mut changes = [0; 2];
-        let mut retries = 0;
         for k in 1..=8 {
             let sample = k as f64 * DT;
             // At 89 degrees, one corner cell closes completely before
@@ -88,12 +87,9 @@ fn oblique_bracket_keeps_transverse_flow_from_draining_the_normal_slab() {
                     .step_up_to(sample - tank.state().time(), |_| wall, |_| false)
                     .unwrap();
                 assert!(r.time <= sample + 1e-14 && r.dt > 0.);
-                if r.retries > 0 {
-                    assert_eq!((angle, k, r.retries), (89., 2, 1));
-                    assert!((r.time - 0.075).abs() < 1e-14);
-                    assert_eq!(tank.last_report().unwrap().retries, r.retries);
-                    retries += r.retries;
-                }
+                // The 89° pose once needed a retry, before a pocket could
+                // consist of several boxes.
+                assert_eq!(r.retries, 0, "{angle}° step {k}");
                 wall.pivot_m = U.map(|u| 0.5 + r.time * u);
                 changes[0] += r.transport.new_fluid_cells;
                 changes[1] += r.transport.new_dry_cells;
@@ -143,7 +139,6 @@ fn oblique_bracket_keeps_transverse_flow_from_draining_the_normal_slab() {
             }
             assert!((tank.state().time() - sample).abs() < 1e-14);
         }
-        assert_eq!(retries, usize::from(angle == 89.));
         assert!(changes.into_iter().all(|n| n > 0));
     }
 }

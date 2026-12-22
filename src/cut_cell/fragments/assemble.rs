@@ -124,7 +124,9 @@ impl FragmentGeometry {
         let mut middle = [[0.; 3]; MAX_BOXES];
         for (index, &bounds) in partition.boxes[..partition.count].iter().enumerate() {
             let part = partition.part(index);
-            column.check_part(bounds, cell)?;
+            if partition.proven(index) {
+                column.check_part(bounds, cell)?;
+            }
             let volume = column.volume(bounds)?;
             let size = volume.value * full;
             middle[index] = volume.center();
@@ -184,12 +186,20 @@ impl FragmentGeometry {
                 {
                     return Err(Error::UnresolvedCell { cell });
                 }
-                let distance_m = pose.scale.h[d]
+                let mut distance_m = pose.scale.h[d]
                     * if both {
                         middle[high][d] - middle[low][d]
                     } else {
                         (partition.boxes[high].hi[d] - partition.boxes[low].lo[d]) * 0.5
                     };
+                if partition.count > partition.parts && both {
+                    // The fluid of a whole pocket accelerates through this
+                    // opening, not only the small boxes next to it.
+                    let span = (0..3).fold(0f64, |s, k| {
+                        s.hypot(pose.scale.h[k] * (centers[parts[1]][k] - centers[parts[0]][k]))
+                    });
+                    distance_m = distance_m.max(span);
+                }
                 if !distance_m.is_normal() || distance_m <= 0. {
                     return Err(Error::InsufficientPrecision);
                 }

@@ -2,8 +2,8 @@
 //! moves through the dry core of an upright prism is the only exception.
 mod crossing;
 use super::{
-    Axis, Bounds, Budget, CutCellGeometry, Error, FragmentLayout, MAX_PARTS, ROUND, Result, Scale,
-    Source, Split, connectivity, piece::Piece, shell::Section,
+    Axis, Bounds, Budget, CutCellGeometry, Error, FragmentLayout, ROUND, Result, Scale, Source,
+    Split, connectivity, piece::Piece, shell::Section,
 };
 use crate::cut_cell::{coordinate, swept::BodyMotion};
 pub(super) use crossing::Passage;
@@ -14,6 +14,9 @@ pub(super) use crossing::Passage;
 pub(super) struct Partition {
     pub boxes: [Bounds; MAX_BOXES],
     part: [u8; MAX_BOXES],
+    /// One bit per box without a connectivity proof. Such a box has
+    /// reached the smallest size at a sharp edge.
+    unproven: u64,
     /// Number of boxes in use.
     pub count: usize,
     /// Number of pockets, at most `MAX_PARTS`.
@@ -21,7 +24,7 @@ pub(super) struct Partition {
 }
 
 /// Bound the storage of one divided voxel and the work of its patches.
-pub(super) const MAX_BOXES: usize = MAX_PARTS;
+pub(super) const MAX_BOXES: usize = 48;
 
 impl Partition {
     fn halves(axis: Axis, at: f64) -> Self {
@@ -36,9 +39,24 @@ impl Partition {
         Self {
             boxes,
             part: std::array::from_fn(|i| i as u8),
+            unproven: 0,
             count,
             parts: count,
         }
+    }
+
+    /// Boxes to be assigned to pockets.
+    pub(super) fn boxes(boxes: [Bounds; MAX_BOXES], count: usize) -> Self {
+        Self::separate(boxes, count)
+    }
+
+    pub(super) fn assign(&mut self, index: usize, part: usize, proven: bool) {
+        self.part[index] = part as u8;
+        self.unproven |= u64::from(!proven) << index;
+    }
+
+    pub(super) fn proven(&self, index: usize) -> bool {
+        self.unproven >> index & 1 == 0
     }
 
     pub(super) fn part(&self, index: usize) -> usize {
@@ -227,14 +245,31 @@ impl Separator {
         budget: &mut Budget,
     ) -> Result<()> {
         let cell = self.cell;
-        let (boxes, count) = match poses {
-            [p] => connectivity::partition(&[section(p, cell)?], cell)?,
-            [a, b] => connectivity::interval(&[section(a, cell)?, section(b, cell)?], cell, path)?,
+        let partition = match poses {
+            [p] => divide(&[section(p, cell)?], cell, None)?,
+            [a, b] => divide(&[section(a, cell)?, section(b, cell)?], cell, path)?,
             _ => return Err(Error::UnresolvedCell { cell }),
         };
         self.strip = None;
         self.fixed = Some(Position::Adaptive(adaptive.len()));
-        budget.push(adaptive, Partition::separate(boxes, count))
+        budget.push(adaptive, partition)
+    }
+}
+
+/// Prefer one box per pocket. It has the fewest patches to integrate.
+fn divide(sections: &[Section<'_>], cell: usize, path: Option<&Passage>) -> Result<Partition> {
+    let simple = match path {
+        None if sections.len() == 1 => connectivity::partition(sections, cell),
+        _ => connectivity::interval(sections, cell, path),
+    };
+    match simple {
+        Ok((boxes, count)) => {
+            let mut all = [Bounds::CELL; MAX_BOXES];
+            all[..count].copy_from_slice(&boxes[..count]);
+            Ok(Partition::separate(all, count))
+        }
+        Err(Error::UnresolvedCell { .. }) => connectivity::groups::choose(sections, cell, path),
+        Err(err) => Err(err),
     }
 }
 
