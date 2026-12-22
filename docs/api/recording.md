@@ -581,12 +581,22 @@ draft 10 and frozen input 23. The backend selects host or CUDA bulk
 updates. The header also stores the actual execution flags for library
 runs that request CUDA pressure without bulk updates.
 
+Geometric interface substeps use `RVM22:` for full cells and
+`RVM23:` for fixed cut geometry. The headers are 525 and 558 bytes
+respectively. Byte 523 is transport code 4. The three-byte
+`interface_transport` or `cut_transport` field stores that code in bits
+5–7 of the first byte. The remaining bytes give the phase count and
+maximum local momentum count. Both are zero at construction. An accepted
+step has one phase update and 1–64 momentum updates. The desktop uses
+drafts 11 and 12 with frozen inputs 24 and 25. Moving world-grid cut
+topology uses a separate [field export](../implementation/voxel-geometric-transport.md#moving-mesh-and-open-flow).
+
 Every cut constructor and accepted snapshot carries three additional fields.
 
 | Field | Storage | Contents |
 | --- | --- | --- |
 | `cut_mesh` | `u8` | Complete mesh in the RCM1 format below. |
-| `cut_transport` | 3 × `u8` | Operator flags from byte 557, with the pressure code in bits 3–4 and momentum in bits 5–6 (0 donor, 1 limited, 2 centered for RVM19, 3 incremental for RVM21). The next two bytes give phase and momentum update counts. Both are zero at construction, then one for ordinary transport or 1–8 for local transport. |
+| `cut_transport` | 3 × `u8` | Operator flags from byte 557, with the pressure code in bits 3–4 and transport in bits 5–7 (0 donor, 1 limited, 2 centered for RVM19, 3 incremental for RVM21, 4 geometric for RVM23). The next two bytes give phase and momentum update counts. Both are zero at construction, then one for ordinary transport or 1–8 for local transport. RVM23 uses the counts above. |
 | `phase_mass` | 2 × `f64`, kg | Masses of A and B from the recorded fractions, constituent densities and fluid volumes. |
 
 `voxel_cut_mesh_bytes` emits the four ASCII bytes `RCM1`, a policy byte

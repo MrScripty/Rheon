@@ -7,10 +7,11 @@ use crate::{
     periodic::lower_plane,
     solid_mask::SolidView,
     voxel_material::{
-        BinaryDiffusion, ForceTorque, Inflow, MaterialPair, MaterialProperties, MomentumTransport,
-        NoSlipWalls, OpenBoundaries, OpenExchange, OpenFace, OpenHeat, PressureBackend, SolidFrame,
-        SolidLoad, SolidMotion, ThermalConfig, TranslationReport, VoxelConstituents,
-        VoxelMaterialConfig, VoxelMaterialSimulation, VoxelMaterialStepReport, WallContactAngles,
+        BinaryDiffusion, ForceTorque, GeometricTank, Inflow, MaterialPair, MaterialProperties,
+        MomentumTransport, NoSlipWalls, OpenBoundaries, OpenExchange, OpenFace, OpenHeat,
+        PhaseTransport, PressureBackend, SolidFrame, SolidLoad, SolidMotion, ThermalConfig,
+        TranslationReport, VoxelConstituents, VoxelMaterialConfig, VoxelMaterialError,
+        VoxelMaterialSimulation, VoxelMaterialStepReport, WallContactAngles,
     },
 };
 pub use cut::{
@@ -60,6 +61,14 @@ pub const VOXEL_MATERIAL_CENTERED_CUT_SOLVER: &str =
     "rheon-voxel-two-material-mac-v19/centered-ssprk3-cut-cells-v1";
 pub const VOXEL_MATERIAL_INCREMENTAL_CUT_SOLVER: &str =
     "rheon-voxel-two-material-mac-v21/incremental-pressure-ssprk3-cut-cells-v1";
+/// Geometric phase flux with local interface momentum updates on a Cartesian grid.
+pub const VOXEL_MATERIAL_PLIC_SOLVER: &str =
+    "rheon-voxel-two-material-mac-v22/plic-interface-substeps-v1";
+/// Geometric phase flux and a fixed embedded solid reconstructed from one shell.
+pub const VOXEL_MATERIAL_PLIC_CUT_SOLVER: &str =
+    "rheon-voxel-two-material-mac-v23/plic-interface-substeps-cut-cells-v1";
+const PLIC_PREFIX: &str = "RVM22:";
+const PLIC_CUT_PREFIX: &str = "RVM23:";
 const INCREMENTAL_CUT_PREFIX: &str = "RVM21:";
 const PREFIX: &str = "RVM1:";
 const PERIODIC_PREFIX: &str = "RVM2:";
@@ -82,8 +91,14 @@ const INCREMENTAL_PREFIX: &str = "RVM20:";
 const CENTERED_PREFIX: &str = "RVM18:";
 const CENTERED_CUT_PREFIX: &str = "RVM19:";
 
-fn transport_tag(method: MomentumTransport) -> u8 {
-    match method {
+// The three-bit transport code is shared by the configuration and the
+// publication. Tags 0..=3 always imply donor-cell phase transport.
+const PLIC_TAG: u8 = 4;
+fn transport_tag(phase: PhaseTransport, momentum: MomentumTransport) -> u8 {
+    if phase == PhaseTransport::PlicWithInterfaceSubsteps {
+        return PLIC_TAG;
+    }
+    match momentum {
         MomentumTransport::DonorCell => 0,
         MomentumTransport::LimitedLinear => 1,
         MomentumTransport::Centered => 2,
@@ -152,11 +167,13 @@ pub struct VoxelMaterialMetadata {
     pub pressure_backend: PressureBackend,
     pub wall_contact_angles: WallContactAngles,
     pub no_slip_walls: NoSlipWalls,
+    /// RVM22 and RVM23 retain geometric interface transport. RVM1–21 use donor cells.
+    pub phase_transport: PhaseTransport,
     pub momentum_transport: MomentumTransport,
     pub thermal: Option<ThermalConfig>,
     pub solid_box: Option<SolidBox>,
     pub solid_mask_sha256: Option<[u8; 32]>,
-    /// RVM17, RVM19 and RVM21 bind the complete source mesh in every publication.
+    /// RVM17, RVM19, RVM21 and RVM23 bind the source mesh in every publication.
     pub cut_mesh_sha256: Option<[u8; 32]>,
     pub local_transport: bool,
     pub cuda_viscosity: bool,
@@ -177,11 +194,50 @@ impl VoxelMaterialMetadata {
         fraction_field(self.constituents)
     }
 
+    // Mask and cut headers carry only a digest. Charge their wall storage
+    // when the selected publication has supplied the verified geometry.
+    fn with_transport_payload(
+        &self,
+        minimum: usize,
+        grid: &GridGeometry,
+        mask: Option<&SolidMask>,
+        cut: Option<&CutCellGeometry>,
+    ) -> Result<usize, VoxelMaterialError> {
+        let extra = if self.phase_transport == PhaseTransport::PlicWithInterfaceSubsteps
+            && self.cut_mesh_sha256.is_some() == cut.is_some()
+            && self.solid_mask_sha256.is_some() == mask.is_some()
+        {
+            GeometricTank::interface_substeps_geometry_payload(
+                grid,
+                self.periodic_axes,
+                self.open_boundaries,
+                self.solid_box,
+                mask,
+                cut,
+            )?
+        } else {
+            self.momentum_transport.additional_payload(grid)?
+        };
+        minimum
+            .checked_add(extra)
+            .ok_or(VoxelMaterialError::CapacityOverflow)
+    }
+
     fn validate(&self, grid: &GridGeometry) -> Result<(), RecordingError> {
         if !crate::voxel_material::supports_counts(grid) {
             return Err(RecordingError::Unsupported("voxel recording profile"));
         }
         let cut = self.cut_mesh_sha256.is_some();
+        if self.phase_transport == PhaseTransport::PlicWithInterfaceSubsteps
+            && (self.momentum_transport != MomentumTransport::DonorCell
+                || self.thermal.is_some()
+                || self.constituents.miscible_diffusivity().is_some()
+                || self.local_transport
+                || self.cuda_viscosity
+                || self.cuda_momentum)
+        {
+            return Err(RecordingError::Invalid("voxel PLIC model"));
+        }
         if self.momentum_transport == MomentumTransport::Incremental
             && (self.solid_motion != SolidMotion::Fixed || !self.open_boundaries.is_empty())
         {
@@ -215,11 +271,6 @@ impl VoxelMaterialMetadata {
             self.solid_motion,
             self.pressure_backend,
         )
-        .and_then(|minimum| {
-            minimum
-                .checked_add(self.momentum_transport.additional_payload(grid)?)
-                .ok_or(crate::voxel_material::VoxelMaterialError::CapacityOverflow)
-        })
         .map_err(|_| RecordingError::Invalid("voxel physical settings"))?;
         self.wall_contact_angles
             .validate(self.periodic_axes, self.surface_tension_n_m)
@@ -243,13 +294,17 @@ impl VoxelMaterialMetadata {
                     .validate_wall_settings(self.wall_contact_angles, self.thermal)
             })
             .map_err(|_| RecordingError::Invalid("voxel open boundaries"))?;
-        self.solid_motion
-            .validate(
-                self.solid_box.is_some() || self.solid_mask_sha256.is_some() || cut,
-                self.periodic_axes,
-                !self.open_boundaries.is_empty(),
-            )
-            .map_err(|_| RecordingError::Invalid("voxel solid motion"))?;
+        let solid = self.solid_box.is_some() || self.solid_mask_sha256.is_some() || cut;
+        if self.phase_transport == PhaseTransport::PlicWithInterfaceSubsteps {
+            // RVM22 records both the body frame and the transverse openings.
+            // The validated openings cannot lie on a periodic motion axis.
+            self.solid_motion
+                .validate_in_frame(solid, self.periodic_axes)
+        } else {
+            self.solid_motion
+                .validate(solid, self.periodic_axes, !self.open_boundaries.is_empty())
+        }
+        .map_err(|_| RecordingError::Invalid("voxel solid motion"))?;
         if !config.gravity.iter().all(|v| v.is_finite())
             || ![
                 config.pressure.relative_residual,
@@ -262,6 +317,13 @@ impl VoxelMaterialMetadata {
             || config.memory_limit < minimum
             || config.memory_limit > Self::MAX_NUMERICAL_BYTES
         {
+            return Err(RecordingError::Unsupported("voxel recording profile"));
+        }
+        // Only scan wall cells after the base solver fits the declared budget.
+        let total = self
+            .with_transport_payload(minimum, grid, None, None)
+            .map_err(|_| RecordingError::Invalid("voxel physical settings"))?;
+        if config.memory_limit < total {
             return Err(RecordingError::Unsupported("voxel recording profile"));
         }
         Ok(())
@@ -364,10 +426,13 @@ impl VoxelMaterialMetadata {
         let cuda = self.pressure_backend.is_cuda();
         let multigrid = self.pressure_backend.is_multigrid();
         let no_slip = !self.no_slip_walls.is_empty();
+        let plic = self.phase_transport == PhaseTransport::PlicWithInterfaceSubsteps;
+        let transport = transport_tag(self.phase_transport, self.momentum_transport);
         let limited = self.momentum_transport == MomentumTransport::LimitedLinear;
         let incremental = self.momentum_transport == MomentumTransport::Incremental;
         let centered = incremental || self.momentum_transport == MomentumTransport::Centered;
         let (prefix, length) = if self.cut_mesh_sha256.is_some()
+            || plic
             || span.is_some()
             || limited
             || centered
@@ -400,6 +465,7 @@ impl VoxelMaterialMetadata {
                 bytes[TWO_LIQUID_BYTES + 1..SOLID_MASK_BYTES].copy_from_slice(&sha256);
             }
             if self.cut_mesh_sha256.is_some()
+                || plic
                 || multigrid
                 || span.is_some()
                 || limited
@@ -415,7 +481,7 @@ impl VoxelMaterialMetadata {
                     .enumerate()
                     .fold(0, |bits, (i, enabled)| bits | (u8::from(enabled) << i));
                 if let Some(digest) = self.cut_mesh_sha256 {
-                    bytes[MASK_AND_WALL_BYTES] = transport_tag(self.momentum_transport);
+                    bytes[MASK_AND_WALL_BYTES] = transport;
                     bytes[MULTIGRID_BYTES..CUT_BYTES - 1].copy_from_slice(&digest);
                     bytes[CUT_BYTES - 1] = cut::flags(
                         self.local_transport,
@@ -423,7 +489,9 @@ impl VoxelMaterialMetadata {
                         self.cuda_momentum,
                     );
                     (
-                        if incremental {
+                        if plic {
+                            PLIC_CUT_PREFIX
+                        } else if incremental {
                             INCREMENTAL_CUT_PREFIX
                         } else if centered {
                             CENTERED_CUT_PREFIX
@@ -432,10 +500,12 @@ impl VoxelMaterialMetadata {
                         },
                         CUT_BYTES,
                     )
-                } else if multigrid || centered {
-                    bytes[MASK_AND_WALL_BYTES] = transport_tag(self.momentum_transport);
+                } else if multigrid || centered || plic {
+                    bytes[MASK_AND_WALL_BYTES] = transport;
                     bytes[SPANNING_BOX_BYTES] = u8::from(span.is_some());
-                    let prefix = if incremental {
+                    let prefix = if plic {
+                        PLIC_PREFIX
+                    } else if incremental {
                         INCREMENTAL_PREFIX
                     } else if centered {
                         CENTERED_PREFIX
@@ -446,7 +516,7 @@ impl VoxelMaterialMetadata {
                     };
                     (prefix, MULTIGRID_BYTES)
                 } else if span.is_some() {
-                    bytes[MASK_AND_WALL_BYTES] = transport_tag(self.momentum_transport);
+                    bytes[MASK_AND_WALL_BYTES] = transport;
                     (SPANNING_BOX_PREFIX, SPANNING_BOX_BYTES)
                 } else if limited {
                     (LIMITED_MOMENTUM_PREFIX, MASK_AND_WALL_BYTES)
@@ -509,6 +579,8 @@ impl VoxelMaterialMetadata {
             VOXEL_MATERIAL_CUT_CELL_SOLVER => (CUT_PREFIX, CUT_BYTES),
             VOXEL_MATERIAL_INCREMENTAL_SOLVER => (INCREMENTAL_PREFIX, MULTIGRID_BYTES),
             VOXEL_MATERIAL_INCREMENTAL_CUT_SOLVER => (INCREMENTAL_CUT_PREFIX, CUT_BYTES),
+            VOXEL_MATERIAL_PLIC_SOLVER => (PLIC_PREFIX, MULTIGRID_BYTES),
+            VOXEL_MATERIAL_PLIC_CUT_SOLVER => (PLIC_CUT_PREFIX, CUT_BYTES),
             VOXEL_MATERIAL_CENTERED_SOLVER => (CENTERED_PREFIX, MULTIGRID_BYTES),
             VOXEL_MATERIAL_CENTERED_CUT_SOLVER => (CENTERED_CUT_PREFIX, CUT_BYTES),
             _ => return Err(RecordingError::Unsupported("voxel recording method")),
@@ -534,6 +606,14 @@ impl VoxelMaterialMetadata {
         }
         let cut_mesh_sha256 = (length == CUT_BYTES)
             .then(|| bytes[MULTIGRID_BYTES..CUT_BYTES - 1].try_into().unwrap());
+        let phase_transport = if matches!(prefix, PLIC_PREFIX | PLIC_CUT_PREFIX) {
+            if bytes[MASK_AND_WALL_BYTES] != PLIC_TAG {
+                return Err(RecordingError::Invalid("voxel PLIC transport encoding"));
+            }
+            PhaseTransport::PlicWithInterfaceSubsteps
+        } else {
+            PhaseTransport::DonorCell
+        };
         let mode = bytes[CUT_BYTES - 1];
         if mode > 7 {
             return Err(RecordingError::Invalid("voxel cut transport encoding"));
@@ -573,6 +653,8 @@ impl VoxelMaterialMetadata {
                 VOXEL_MATERIAL_CUT_CELL_SOLVER
                 | VOXEL_MATERIAL_INCREMENTAL_SOLVER
                 | VOXEL_MATERIAL_INCREMENTAL_CUT_SOLVER
+                | VOXEL_MATERIAL_PLIC_SOLVER
+                | VOXEL_MATERIAL_PLIC_CUT_SOLVER
                 | VOXEL_MATERIAL_CENTERED_SOLVER
                 | VOXEL_MATERIAL_CENTERED_CUT_SOLVER,
                 tag,
@@ -657,7 +739,14 @@ impl VoxelMaterialMetadata {
             });
             let solid = SolidBox::new_with_periodic_axes(grid, lo, hi, periodic_axes)
                 .map_err(|_| RecordingError::Invalid("voxel spanning box bounds"))?;
-            if solid.spanning_axis().is_none() {
+            let axis = solid
+                .spanning_axis()
+                .ok_or(RecordingError::Invalid("voxel spanning box bounds"))?;
+            // PLIC always represents the periodic span by a zero pair, even
+            // where the upper plane would fit in one byte.
+            if phase_transport == PhaseTransport::PlicWithInterfaceSubsteps
+                && bytes[THERMAL_BYTES + 3 + axis.index()] != 0
+            {
                 return Err(RecordingError::Invalid("voxel spanning box bounds"));
             }
             Some(solid)
@@ -774,7 +863,11 @@ impl VoxelMaterialMetadata {
             pressure_backend,
             wall_contact_angles,
             no_slip_walls,
+            phase_transport,
             momentum_transport: match (run.solver.as_str(), bytes[MASK_AND_WALL_BYTES]) {
+                (VOXEL_MATERIAL_PLIC_SOLVER | VOXEL_MATERIAL_PLIC_CUT_SOLVER, PLIC_TAG) => {
+                    MomentumTransport::DonorCell
+                }
                 (VOXEL_MATERIAL_INCREMENTAL_SOLVER | VOXEL_MATERIAL_INCREMENTAL_CUT_SOLVER, 3) => {
                     MomentumTransport::Incremental
                 }
@@ -885,6 +978,8 @@ pub fn is_voxel_material_solver(solver: &str) -> bool {
             | VOXEL_MATERIAL_CUT_CELL_SOLVER
             | VOXEL_MATERIAL_INCREMENTAL_SOLVER
             | VOXEL_MATERIAL_INCREMENTAL_CUT_SOLVER
+            | VOXEL_MATERIAL_PLIC_SOLVER
+            | VOXEL_MATERIAL_PLIC_CUT_SOLVER
             | VOXEL_MATERIAL_CENTERED_SOLVER
             | VOXEL_MATERIAL_CENTERED_CUT_SOLVER
     )
@@ -903,16 +998,37 @@ pub fn voxel_material_metadata(
 }
 
 fn require_recordable_geometry(sim: &VoxelMaterialSimulation) -> Result<(), RecordingError> {
+    if sim.tracks_gas() {
+        return Err(RecordingError::Unsupported("voxel gas tag"));
+    }
+    match sim.phase_transport() {
+        PhaseTransport::DonorCell => {}
+        PhaseTransport::PlicWithInterfaceSubsteps => {
+            if sim.has_external_forcing()
+                || sim.momentum_transport() != MomentumTransport::DonorCell
+                || sim.thermal_config().is_some()
+                || sim.constituents().miscible_diffusivity().is_some()
+                || sim.uses_local_transport()
+                || sim.uses_cuda_viscosity()
+                || sim.uses_cuda_momentum()
+                || sim.state().profiled_inlet().is_some()
+                || sim.state().backward_step_cells().is_some()
+                || sim.state().refinement_axes().contains(&true)
+                || (sim.state().cut_cell_geometry().is_some()
+                    && sim.solid_motion() != SolidMotion::Fixed)
+            {
+                return Err(RecordingError::Unsupported("voxel PLIC adapter"));
+            }
+        }
+        PhaseTransport::Plic | PhaseTransport::LimitedLinear(_) => {
+            return Err(RecordingError::Unsupported("voxel phase transport"));
+        }
+    }
     if sim.state().floor_block_bounds().is_some() {
         return Err(RecordingError::Unsupported("floor block"));
     }
-    // Existing RVM cut profiles reconstruct a fully interior closed mesh.
-    if sim
-        .state()
-        .cut_cell_geometry()
-        .is_some_and(|cut| cut.spanning_axis().is_some())
-    {
-        return Err(RecordingError::Unsupported("periodic cut prism"));
+    if let Some(geometry) = sim.state().cut_cell_geometry() {
+        cut::require_recordable_cut(geometry)?;
     }
     if sim.state().developed_pressure_axis().is_some() {
         return Err(RecordingError::Unsupported("developed pressure ends"));
@@ -963,6 +1079,7 @@ pub fn voxel_material_run(
         pressure_backend: sim.pressure_backend(),
         wall_contact_angles: sim.wall_contact_angles(),
         no_slip_walls: sim.state().no_slip_walls(),
+        phase_transport: sim.phase_transport(),
         momentum_transport: sim.momentum_transport(),
         thermal: sim.thermal_config(),
         solid_box: sim.state().solid_box(),
@@ -980,7 +1097,13 @@ pub fn voxel_material_run(
     metadata.validate(grid)?;
     let run = RecordingRun {
         identity,
-        solver: if metadata.momentum_transport == MomentumTransport::Incremental {
+        solver: if metadata.phase_transport == PhaseTransport::PlicWithInterfaceSubsteps {
+            if metadata.cut_mesh_sha256.is_some() {
+                VOXEL_MATERIAL_PLIC_CUT_SOLVER
+            } else {
+                VOXEL_MATERIAL_PLIC_SOLVER
+            }
+        } else if metadata.momentum_transport == MomentumTransport::Incremental {
             if metadata.cut_mesh_sha256.is_some() {
                 VOXEL_MATERIAL_INCREMENTAL_CUT_SOLVER
             } else {
@@ -1155,6 +1278,8 @@ pub fn voxel_material_publication(
     let initial = state.generation() == 0 && state.time() == 0.0;
     let report = sim.last_report();
     let cut = state.cut_cell_geometry();
+    let interface =
+        cut.is_none() && sim.phase_transport() == PhaseTransport::PlicWithInterfaceSubsteps;
     let has_solid = cut.is_some() || mask.is_some() || state.solid_box().is_some();
     let open = !state.open_boundaries().is_empty();
     let motion = sim.solid_motion();
@@ -1167,7 +1292,13 @@ pub fn voxel_material_publication(
     let controls = if initial {
         "constructor; no accepted interval".into()
     } else {
-        let method = if sim.momentum_transport() == MomentumTransport::Incremental {
+        let method = if sim.phase_transport() == PhaseTransport::PlicWithInterfaceSubsteps {
+            if cut.is_some() {
+                "plic-interface-substeps-cut-cells-v1"
+            } else {
+                "plic-interface-substeps-v1"
+            }
+        } else if sim.momentum_transport() == MomentumTransport::Incremental {
             if cut.is_some() {
                 "incremental-pressure-ssprk3-cut-cells-v1"
             } else {
@@ -1253,6 +1384,7 @@ pub fn voxel_material_publication(
             4 + usize::from(!initial)
                 + usize::from(temperature.is_some())
                 + usize::from(mask.is_some())
+                + usize::from(interface)
                 + cut::FIELD_COUNT * usize::from(cut.is_some())
                 + 2 * usize::from(!initial && has_solid)
                 + motion_fields(motion, !initial)
@@ -1285,6 +1417,8 @@ pub fn voxel_material_publication(
     )?);
     if let Some(geometry) = cut {
         cut::publish(&mut fields, sim, geometry, stage)?;
+    } else if interface {
+        fields.push(cut::transport_field(sim, stage)?);
     }
     if let Some(mask) = mask {
         let data = pack_solid(mask)?;
@@ -1528,6 +1662,8 @@ pub struct RecordedVoxelMaterial {
     pub dt: Option<f64>,
     pub liquid_fraction: Vec<f64>,
     pub temperature_kelvin: Option<Vec<f64>>,
+    /// Face-normal speeds in the grid frame. For a translating grid, add
+    /// the endpoint frame speed to recover the corresponding inertial speed.
     pub velocity: [Vec<f64>; 3],
     pub interval_pressure: Option<(f64, Vec<f64>)>,
     pub interval_solid_load: Option<SolidLoad>,
@@ -1536,17 +1672,28 @@ pub struct RecordedVoxelMaterial {
     pub cut_cell_geometry: Option<CutCellGeometry>,
     /// Independently checked against the reconstructed fluid volume in every cell.
     pub cut_phase_masses_kg: Option<[f64; 2]>,
-    /// Accepted phase and momentum substeps. None for constructors and older versions.
+    /// Accepted phase and momentum substeps on a fixed cut mesh.
     pub cut_transport_substeps: Option<[u8; 2]>,
+    /// Accepted phase and momentum substeps on an RVM22 Cartesian grid.
+    pub interface_transport_substeps: Option<[u8; 2]>,
     pub solid_frame: Option<SolidFrame>,
     pub interval_translation: Option<TranslationReport>,
 }
 
 pub struct RecordedOpenTransport {
+    /// Interval volumes cross the grid faces. Convective momentum uses
+    /// the inertial velocity at interval start, including frame motion.
     pub exchange: [[OpenExchange; 2]; 3],
     pub heat: Option<[[OpenHeat; 2]; 3]>,
 }
 impl RecordedVoxelMaterial {
+    /// Phase and maximum momentum update counts for a recorded interval.
+    /// Constructors and profiles without transport evidence return `None`.
+    pub fn transport_substeps(&self) -> Option<[u8; 2]> {
+        self.cut_transport_substeps
+            .or(self.interface_transport_substeps)
+    }
+
     pub fn is_solid_cell(&self, cell: [usize; 3]) -> bool {
         self.metadata
             .solid_box
@@ -1590,6 +1737,13 @@ impl RecordedVoxelMaterial {
         } else {
             None
         };
+        let interface = cut_data.is_none()
+            && metadata.phase_transport == PhaseTransport::PlicWithInterfaceSubsteps;
+        let interface_transport_substeps = if interface {
+            cut::substeps(step, metadata)?
+        } else {
+            None
+        };
         let has_solid = metadata.solid_box.is_some() || mask_digest.is_some() || cut_data.is_some();
         let open = !metadata.open_boundaries.is_empty();
         let motion = metadata.solid_motion;
@@ -1605,6 +1759,7 @@ impl RecordedVoxelMaterial {
             != 4 + usize::from(!initial)
                 + usize::from(thermal)
                 + usize::from(mask_digest.is_some())
+                + usize::from(interface)
                 + cut::FIELD_COUNT * usize::from(cut_data.is_some())
                 + 2 * usize::from(!initial && has_solid)
                 + motion_fields(motion, !initial)
@@ -1639,11 +1794,7 @@ impl RecordedVoxelMaterial {
                 motion,
                 metadata.pressure_backend,
             )
-            .and_then(|minimum| {
-                minimum
-                    .checked_add(metadata.momentum_transport.additional_payload(&grid)?)
-                    .ok_or(crate::voxel_material::VoxelMaterialError::CapacityOverflow)
-            })
+            .and_then(|minimum| metadata.with_transport_payload(minimum, &grid, Some(mask), None))
             .map_err(|_| RecordingError::Invalid("voxel solid occupancy budget"))?;
             if metadata.config.memory_limit < minimum {
                 return Err(RecordingError::Invalid("voxel solid occupancy budget"));
@@ -1897,6 +2048,7 @@ impl RecordedVoxelMaterial {
             cut_cell_geometry,
             cut_phase_masses_kg,
             cut_transport_substeps,
+            interface_transport_substeps,
             solid_frame,
             interval_translation,
         };

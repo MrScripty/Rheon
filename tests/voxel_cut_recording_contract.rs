@@ -28,6 +28,36 @@ fn mesh() -> CollisionMesh {
     CollisionMesh::new(vertices, faces, MeshPolicy::TwoSidedSurface).unwrap()
 }
 
+#[test]
+fn a_single_shell_record_cannot_publish_or_replay_an_assembly() {
+    let grid = GridGeometry::new([16, 8, 8], [0.125; 3], [0.; 3]).unwrap();
+    let first = mesh();
+    let second = CollisionMesh::new(
+        first
+            .vertices()
+            .iter()
+            .map(|&[x, y, z]| [1. + x, y, z])
+            .collect(),
+        first.triangles().to_vec(),
+        first.policy(),
+    )
+    .unwrap();
+    let cut = CutCellGeometry::from_closed_bodies(&grid, &[&first, &second], LIMIT).unwrap();
+    assert!(matches!(
+        voxel_material_publication_bytes_with_cut_cells(&cut, false, false, true),
+        Err(RecordingError::Unsupported("multiple cut bodies"))
+    ));
+
+    // A low-level surface encoding can carry arbitrary triangles. The
+    // single-shell reconstruction contract must still reject this payload.
+    let bytes = voxel_cut_mesh_bytes(cut.source_mesh()).unwrap();
+    let decoded = decode_voxel_cut_mesh(&bytes).unwrap();
+    assert_eq!(
+        CutCellGeometry::from_closed_mesh(&grid, &decoded, LIMIT),
+        Err(CutCellError::InvalidShell)
+    );
+}
+
 fn simulation(
     backend: PressureBackend,
     local: bool,
