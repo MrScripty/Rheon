@@ -1,13 +1,13 @@
 //! Keep the current Rheon material timestep authoritative for every frame.
 use super::{
-    Result,
+    Result, paddle,
     scene::{Blade, Scene, block_bounds, coordinate},
 };
 use rheon::{
     Axis, GridGeometry, PressureSettings,
     voxel_material::{
-        GeometricTank, Inflow, MaterialPair, OpenFace, OscillatingInlet, PressureBackend,
-        VoxelMaterialConfig, VoxelMaterialError, VoxelMaterialPhysics,
+        GeometricTank, Inflow, MaterialPair, MovingCutTank, OpenFace, OscillatingInlet,
+        PressureBackend, VoxelMaterialConfig, VoxelMaterialError, VoxelMaterialPhysics,
         VoxelMaterialSimulation as Simulation, VoxelMaterialState as State,
         VoxelMaterialStepReport as Step,
     },
@@ -16,7 +16,8 @@ use rheon::{
 enum Flow {
     Dam(Box<GeometricTank>),
     Piston(Box<OscillatingInlet>),
-    Paddle(Box<GeometricTank>, [Vec<f64>; 3]),
+    ForcedPaddle(Box<GeometricTank>, [Vec<f64>; 3]),
+    Paddle(Box<MovingCutTank>),
 }
 
 pub(super) const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
@@ -75,7 +76,11 @@ impl Run {
             gravity: [0., -9.81, 0.],
         };
         let pair = MaterialPair::water_air();
-        let fraction = scene.fraction(&grid);
+        let fraction = if scene == Scene::Paddle {
+            Vec::new()
+        } else {
+            scene.fraction(&grid)
+        };
         if let Some(stroke) = scene.stroke() {
             config.gravity = [0.; 3];
             let air = Inflow {
@@ -97,9 +102,13 @@ impl Run {
                 }),
             ];
         }
-        let flow = if scene == (Scene::Dam { block: true }) {
+        let flow = if scene == Scene::Paddle {
+            config.pressure.relative_residual = 1e-12;
+            config.pressure.absolute_residual = 1e-16;
+            Flow::Paddle(Box::new(paddle::build(grid, config, backend)?))
+        } else if scene == (Scene::Dam { block: true }) {
             let (lo, hi) = block_bounds(grid.counts());
-            Flow::Dam(Box::new(GeometricTank::new(
+            Flow::Dam(Box::new(GeometricTank::with_interface_substeps(
                 Simulation::new_with_floor_block(grid, pair, &fraction, config, backend, lo, hi)?,
             )?))
         } else {
@@ -107,12 +116,16 @@ impl Run {
                 grid, pair, &fraction, config, physics, backend,
             )?;
             match scene {
-                Scene::Paddle => {
+                Scene::ForcedPaddle => {
                     let a = AXES.map(|axis| vec![0.; sim.state().geometry().face_len(axis)]);
-                    Flow::Paddle(Box::new(GeometricTank::new(sim)?), a)
+                    Flow::ForcedPaddle(Box::new(GeometricTank::with_interface_substeps(sim)?), a)
                 }
-                Scene::Dam { .. } => Flow::Dam(Box::new(GeometricTank::new(sim)?)),
-                _ => Flow::Piston(Box::new(OscillatingInlet::with_limited_phase(sim, 1.)?)),
+                Scene::Dam { .. } => {
+                    Flow::Dam(Box::new(GeometricTank::with_interface_substeps(sim)?))
+                }
+                _ => Flow::Piston(Box::new(OscillatingInlet::with_interface_substeps(
+                    sim, 1.,
+                )?)),
             }
         };
         let mut run = Self {
@@ -140,7 +153,8 @@ impl Run {
         match &self.flow {
             Flow::Dam(sim) => sim.state(),
             Flow::Piston(sim) => sim.state(),
-            Flow::Paddle(sim, _) => sim.state(),
+            Flow::ForcedPaddle(sim, _) => sim.state(),
+            Flow::Paddle(sim) => sim.state(),
         }
     }
 
@@ -148,6 +162,14 @@ impl Run {
     /// voxel contributes its geometric overlap with the remaining chamber.
     pub(super) fn water(&self) -> f64 {
         let state = self.state();
+        if let Some(cut) = state.cut_cell_geometry() {
+            return state
+                .liquid_fraction()
+                .iter()
+                .zip(cut.fluid_volumes())
+                .map(|(f, v)| f * v)
+                .sum();
+        }
         let grid = state.geometry();
         let nx = grid.counts()[0];
         let left = self.scene.piston(state.time()).unwrap_or(0.) / grid.spacing()[0];
@@ -160,13 +182,44 @@ impl Run {
             * grid.cell_volume()
     }
 
+    pub(super) fn mixed_water(&self, mut total: f64) -> f64 {
+        // A voxel-average of a pure gas pocket and a pure water pocket
+        // on opposite sides of the blade would be falsely counted as mixed.
+        if let Flow::Paddle(tank) = &self.flow {
+            let mixed = |f: f64| if f > 0.01 && f < 0.99 { f } else { 0. };
+            for part in tank.fragments() {
+                let mean = tank.state().liquid_fraction()[part.cell];
+                total += part.volume_m3 * (mixed(part.liquid_fraction) - mixed(mean));
+            }
+        }
+        total.max(0.)
+    }
+
     pub(super) fn advance(&mut self) -> Result<()> {
+        if let Flow::Paddle(tank) = &mut self.flow {
+            // The higher resolution worker publishes one accepted
+            // interval to keep each command responsive. A retry always
+            // resamples the angle at the shorter interval.
+            let target = tank.state().time() + 1. / 60.;
+            for _ in 0..128 {
+                let dt = (target - tank.state().time()).min(1. / 240.);
+                let (r, _) = paddle::advance(tank, self.swing, dt)?;
+                self.divergence = r
+                    .sweep_projection
+                    .actual_divergence_max
+                    .max(r.projection.actual_divergence_max);
+                if self.density == 60 || target - r.time <= 32. * f64::EPSILON * target.max(1.) {
+                    return Ok(());
+                }
+            }
+            return Err("blade substep budget exhausted".into());
+        }
         // Publish at most one frame per command. Large custom tanks use
         // one accepted step so the browser stays responsive.
         let dense = self.state().geometry().cell_len() >= 72 * 36 * 24;
         let target = self.state().time() + 1. / 60.;
         let cap = match self.scene {
-            Scene::Paddle => 1. / 240.,
+            Scene::Paddle | Scene::ForcedPaddle => 1. / 240.,
             Scene::Dam { .. } => 1. / 180.,
             _ => 0.12 / f64::from(self.density),
         };
@@ -203,7 +256,8 @@ impl Run {
             let result = match &mut self.flow {
                 Flow::Dam(sim) => sim.step(dt, |_| false),
                 Flow::Piston(sim) => sim.step(dt, |_| false),
-                Flow::Paddle(sim, a) => paddle_step(sim, a, self.swing, dt),
+                Flow::ForcedPaddle(sim, a) => paddle_step(sim, a, self.swing, dt),
+                Flow::Paddle(_) => return Err("solid paddle requires rigid motion".into()),
             };
             match result {
                 Ok(report) => return Ok(report),

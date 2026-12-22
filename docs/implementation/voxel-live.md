@@ -43,7 +43,7 @@ The server reports missing and incompatible workers. It never invokes
 Cargo in response to a browser request.
 
 Start with the smallest grid. Reload an older tab to get the new controls
-and a fresh worker. The dam and paddle should say **PLIC** in **Diagnostics**.
+and a fresh worker. The dam, piston and paddle should say **PLIC** in **Diagnostics**.
 For the dam, choose **Camera → Top** to see water pass on both sides of
 the block. **Water past x** counts the water currently beyond the block.
 It can decrease as a reflected wave returns.
@@ -82,8 +82,11 @@ components or infer validated loads.
 [GeometricTank](../../src/voxel_material/step/forced.rs) selects a
 [geometric volume-of-fluid update](../../src/voxel_material/transport/geometric.rs).
 Piecewise linear interface calculation (PLIC) fits a plane to the
-water fraction in each mixed cell. Adjacent fluid cells set its normal.
-Blocked neighbors contribute no samples. Where the normal is undefined,
+water fraction in each mixed cell. Adjacent fluid cells supply the
+initial normal. Blocked neighbors contribute no samples. Where the
+neighbors cannot resolve a thin layer at a closed face, the solver
+[tracks the plane orientation](voxel-geometric-transport.md#thin-layers-on-solid-ledges)
+under local stretching. Where the normal is undefined,
 the face takes the cell average. Elsewhere the fraction on each outgoing
 face is the water content of the slab swept through it during this step.
 
@@ -99,10 +102,12 @@ The original volume, mass, divergence and stability checks still apply.
 No renormalization, clipping of the accepted fractions or removal of
 dilute water enters the update.
 
-This path accepts fresh, sealed, nonperiodic, isothermal tanks with
-host donor momentum and an optional stationary floor block. It excludes
-cut cells, surface tension, diffusion and open boundaries. The rest of
-the material solver retains its existing transport schemes.
+The [geometric transport API](voxel-geometric-transport.md) also supports
+obstacle masks, cut meshes, periodic pairs, open faces and translation.
+Pressure faces require an additional bound for the half-cell momentum
+volume. The live demos leave surface tension disabled. The numerical
+API supports [surface tension on full cells](voxel-geometric-transport.md#initial-shape-and-surface-tension).
+Heat transfer and diffusion remain outside this path.
 
 ### Dam break
 
@@ -212,14 +217,11 @@ The initial liquid front has a small depth-dependent perturbation.
 [OscillatingInlet](../../src/voxel_material/step/ramp.rs) projects
 the exact mean prescribed speed for transport, then imposes the
 endpoint speed for the accepted velocity. Retries sample the revised
-interval. The demo uses its opt-in compressive minmod trace along
-the duct. The same limited fraction supplies the liquid flux to both
-neighbors and the corresponding mass flux to momentum. The trace
-change cannot exceed the smaller phase fraction in the donor. The
-0.5 bound on each of the summed incoming and outgoing Courant numbers
-limits the combined change to the available volume. Inlet, outlet
-and transverse faces retain donor transport. This option excludes
-thermal and miscible transport.
+interval. The demo selects `with_geometric_phase`. On either stroke
+the incoming face uses the reservoir fraction. The outgoing face uses
+the adjacent cell's reconstructed water content in the swept volume.
+Momentum uses the same water flux. The older `with_limited_phase`
+entry point remains available for comparison.
 
 The piston is a display boundary inside this flow. The chamber
 integral uses fractional voxel overlap at its position. Discharge
@@ -229,12 +231,12 @@ sum of chamber water and discharge. It therefore captures leakage
 across the moving display boundary as well as numerical error.
 
 The web demo holds the end of the first full cycle. **Replay** starts
-a new run. In a test of the 24 × 6 × 8 spill case, the first cycle
-discharged 13.36 L and the balance error was below 10⁻¹² m³. At
-48 × 12 × 16 the first cycle discharged 13.33 L. Driving the 24-cell
-worker directly for ten uninterrupted cycles let the mixed front
-reach the buffer and produced a 41.4 L balance error. Repeated cycles
-need an impermeable moving boundary and conservative swept volumes.
+a new run. The 24 × 6 × 8 and 48 × 12 × 16 spill tests each discharged
+13.333 L in one cycle with PLIC. Both balance errors were below 10⁻¹² m³.
+Mixed water at the end of the cycle fell from 1.944 L to 0.208 L with
+refinement. These figures cover one cycle. The displayed piston has
+no impermeable moving wall to prevent water crossing into the buffer
+over repeated cycles.
 
 ### Paddle
 

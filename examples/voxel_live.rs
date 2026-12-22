@@ -1,6 +1,8 @@
 //! Native JSON-lines worker for Surrogate Lab. See docs/implementation/voxel-live.md.
 #[path = "voxel_live/flow.rs"]
 mod flow;
+#[path = "voxel_live/paddle.rs"]
+mod paddle;
 #[path = "voxel_live/scene.rs"]
 mod scene;
 #[path = "voxel_live/section.rs"]
@@ -27,8 +29,9 @@ impl Run {
             "engine":"rheon","scenario":self.scene.name(),
             "solver":match self.scene {
                 Scene::Dam{..}=>"Rheon · Water/Air PLIC",
-                Scene::Paddle=>"Rheon · forced blade PLIC",
-                _=>"Rheon · oscillating flow",
+                Scene::Paddle=>"Rheon · solid blade PLIC",
+                Scene::ForcedPaddle=>"Rheon · forced blade PLIC",
+                _=>"Rheon · oscillating flow PLIC",
             },
             "grid":grid.counts(),"extent_m":grid.upper(),
             "voxel_size_m":grid.spacing()[0],"voxels_per_m":self.density,
@@ -78,13 +81,18 @@ impl Run {
                 Scene::Dam { .. } => state
                     .floor_block_bounds()
                     .is_some_and(|(lo, hi)| (0..3).all(|d| cell[d] >= lo[d] && cell[d] < hi[d])),
-                Scene::Paddle => blade.covers(p),
+                Scene::Paddle | Scene::ForcedPaddle => blade.covers(p),
                 _ => piston.is_some_and(|x| p[0] < x),
             };
             if *f > 0.01 && *f < 0.99 {
-                let weight = piston.map_or(1., |x| {
-                    ((cell[0] + 1) as f64 - x / grid.spacing()[0]).clamp(0., 1.)
-                });
+                let weight = piston.map_or_else(
+                    || {
+                        state
+                            .cut_cell_geometry()
+                            .map_or(1., |g| g.fluid_volumes()[i] / grid.cell_volume())
+                    },
+                    |x| ((cell[0] + 1) as f64 - x / grid.spacing()[0]).clamp(0., 1.),
+                );
                 mixed += *f * weight;
             }
             if i % nx >= end {
@@ -96,8 +104,9 @@ impl Run {
             }
         }
         let water = self.water();
+        let mixed_m3 = self.mixed_water(mixed * grid.cell_volume());
         let mut stats = json!({
-            "t_s":t,"water_m3":water,"mixed_water_m3":mixed*grid.cell_volume(),
+            "t_s":t,"water_m3":water,"mixed_water_m3":mixed_m3,
             "max_spanwise_speed_m_s":state.velocity(rheon::Axis::Z).iter().fold(0_f64,|a,v|a.max(v.abs())),
             "max_divergence_s_inv":self.divergence,
             "volume_error_m3":(water+self.discharged-self.initial_water).abs(),

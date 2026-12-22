@@ -1,0 +1,226 @@
+--- a/interactions/capture.rs
++++ b/interactions/capture.rs
+@@ -11,9 +11,19 @@
+
+ fn main() -> Result<(), Box<dyn std::error::Error>> {
+     let args: Vec<_> = std::env::args().collect();
+-    let [_, kind, x, y, z, density, input, path] = args.as_slice() else {
+-        return Err("kind nx ny nz cells_per_metre initial_bytes output".into());
++    let (args, fractional) = match args.as_slice() {
++        [args @ .., mode] if args.len() == 8 && mode == "--liquid-f64" => (args, true),
++        args => (args, false),
+     };
++    let [_, kind, x, y, z, density, input, path] = args else {
++        return Err("kind nx ny nz cells_per_metre initial_bytes output [--liquid-f64]".into());
++    };
++    if !matches!(
++        kind.as_str(),
++        "blade" | "stationary" | "sink" | "plugged" | "air-bell" | "cascade" | "u-tube" | "mask"
++    ) {
++        return Err("unknown interaction (use mask for a fixed, closed custom tank)".into());
++    }
+     let grid = GridGeometry::at_cell_density(
+         [x.parse()?, y.parse()?, z.parse()?],
+         density.parse()?,
+@@ -22,12 +32,37 @@
+     let [nx, ny, _] = grid.counts();
+     let h = grid.spacing()[0];
+     let cells = grid.cell_len();
++    let size = cells
++        .checked_mul(if fractional { 9 } else { 2 })
++        .ok_or("input size overflow")?;
+     let bytes = std::fs::read(input)?;
+-    if bytes.len() != cells * 2 || bytes.iter().any(|&v| v > 1) {
+-        return Err("expected binary phase and solid lattices".into());
++    if bytes.len() != size {
++        return Err("input size does not match the requested grid and encoding".into());
+     }
+     let (mask, water) = bytes.split_at(cells);
+-    let fraction = water.iter().map(|&a| f64::from(a)).collect::<Vec<_>>();
++    if mask.iter().any(|&v| v > 1) {
++        return Err("expected a binary solid mask".into());
++    }
++    let fraction = if fractional {
++        let mut values = Vec::with_capacity(cells);
++        for (&blocked, chunk) in mask.iter().zip(water.chunks_exact(8)) {
++            let v = f64::from_le_bytes(chunk.try_into()?);
++            if !(0.0..=1.0).contains(&v) || (blocked == 1 && v != 0.) {
++                return Err("invalid liquid fraction or water inside solid".into());
++            }
++            values.push(v);
++        }
++        values
++    } else {
++        if water
++            .iter()
++            .zip(mask)
++            .any(|(&v, &b)| v > 1 || (b == 1 && v != 0))
++        {
++            return Err("expected binary water with dry solids".into());
++        }
++        water.iter().map(|&a| f64::from(a)).collect::<Vec<_>>()
++    };
+     let solid = mask
+         .iter()
+         .enumerate()
+@@ -46,7 +81,10 @@
+     };
+     let backend = PressureBackend::Multigrid;
+     let pair = MaterialPair::water_air();
+-    let mut sim = if kind == "blade" || kind == "stationary" {
++    let sim = if kind == "blade" || kind == "stationary" {
++        if solid.is_empty() {
++            return Err("missing solid blade".into());
++        }
+         let lo = [0, 1, 2].map(|a| solid.iter().map(|p| p[a]).min().unwrap());
+         let hi = [0, 1, 2].map(|a| solid.iter().map(|p| p[a] + 1).max().unwrap());
+         if (0..3).map(|a| hi[a] - lo[a]).product::<usize>() != solid.len() {
+@@ -80,6 +118,7 @@
+         }
+         Sim::new_with_solid_mask(grid, pair, &fraction, cfg, physics, backend, &bed)?
+     };
++    let mut sim = rheon::voxel_material::GeometricTank::with_interface_substeps(sim)?;
+     let mut file = BufWriter::new(std::fs::File::create_new(path)?);
+     file.write_all(mask)?;
+     let mut impulse = 0.;
+@@ -100,7 +139,8 @@
+                         let flux = &report.transport.open_exchange[1][0];
+                         discharge += flux.volume_out_m3[0] - flux.volume_in_m3[0];
+                         if let Some(t) = report.solid_load {
+-                            impulse += (t.pressure.force_n[0] + t.viscosity.force_n[0]).abs() * dt;
++                            impulse +=
++                                (t.pressure.force_n[0] + t.viscosity.force_n[0]).abs() * report.dt;
+                         }
+                         break;
+                     }
+--- a/breadth/capture.rs
++++ b/breadth/capture.rs
+@@ -11,7 +11,7 @@
+ const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
+
+ enum Tank {
+-    Bed(Box<Sim>),
++    Bed(Box<GeometricTank>),
+     Block(Box<GeometricTank>),
+ }
+ impl Tank {
+@@ -86,12 +86,23 @@
+     )?;
+     let [nx, ny, nz] = grid.counts();
+     let frequency: f64 = freq.parse()?;
++    if !frequency.is_finite()
++        || !matches!(
++            kind.as_str(),
++            "dam" | "paddle" | "pour" | "creek" | "drain" | "plume" | "collision" | "slosh"
++        )
++    {
++        return Err("unknown family or invalid frequency".into());
++    }
+     let cells = grid.cell_len();
+     let bytes = std::fs::read(input)?;
+-    if bytes.len() != cells * 2 || bytes.iter().any(|&v| v > 1) {
++    if Some(bytes.len()) != cells.checked_mul(2) || bytes.iter().any(|&v| v > 1) {
+         return Err("expected binary phase and solid lattices".into());
+     }
+     let (mask, water) = bytes.split_at(cells);
++    if mask.iter().zip(water).any(|(&b, &w)| b == 1 && w != 0) {
++        return Err("water inside solid".into());
++    }
+     let fraction = water.iter().map(|&a| f64::from(a)).collect::<Vec<_>>();
+     let solid = mask
+         .iter()
+@@ -103,6 +114,9 @@
+     let hi = [0, 1, 2].map(|a| solid.iter().map(|p| p[a] + 1).max().unwrap_or(0));
+     if solid.is_empty() || nz < 4 {
+         return Err("missing solid or span".into());
++    }
++    if (kind == "drain" && lo[1] == 0) || (kind == "paddle" && lo[1] > 0) {
++        return Err("drain requires a raised mask and paddle requires a floor block".into());
+     }
+     let cfg = VoxelMaterialConfig {
+         pressure: PressureSettings {
+@@ -130,16 +144,16 @@
+     }
+     let mut tank = if lo[1] > 0 {
+         let rocks = SolidMask::from_cells(&grid, solid)?;
+-        Tank::Bed(Box::new(Sim::new_with_solid_mask(
+-            grid, pair, &fraction, cfg, physics, backend, &rocks,
++        Tank::Bed(Box::new(GeometricTank::with_interface_substeps(
++            Sim::new_with_solid_mask(grid, pair, &fraction, cfg, physics, backend, &rocks)?,
+         )?))
+     } else {
+         if (0..3).map(|a| hi[a] - lo[a]).product::<usize>() != solid.len() {
+             return Err("floor geometry must be a box".into());
+         }
+-        Tank::Block(Box::new(GeometricTank::new(Sim::new_with_floor_block(
+-            grid, pair, &fraction, cfg, backend, lo, hi,
+-        )?)?))
++        Tank::Block(Box::new(GeometricTank::with_interface_substeps(
++            Sim::new_with_floor_block(grid, pair, &fraction, cfg, backend, lo, hi)?,
++        )?))
+     };
+     let mut file = BufWriter::new(std::fs::File::create_new(path)?);
+     file.write_all(mask)?;
+--- a/drift/capture.rs
++++ b/drift/capture.rs
+@@ -10,7 +10,7 @@
+ const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
+
+ enum Tank {
+-    Bed(Box<Sim>),
++    Bed(Box<GeometricTank>),
+     Block(Box<GeometricTank>),
+ }
+ impl Tank {
+@@ -134,19 +134,21 @@
+     let mut blade = (kind == "paddle").then(|| AXES.map(|a| vec![0.; grid.face_len(a)]));
+     let mut tank = if kind == "creek" {
+         let rocks = SolidMask::from_cells(&grid, solid)?;
+-        Tank::Bed(Box::new(Sim::new_with_solid_mask(
+-            grid,
+-            pair,
+-            &fraction,
+-            cfg,
+-            Default::default(),
+-            backend,
+-            &rocks,
++        Tank::Bed(Box::new(GeometricTank::with_interface_substeps(
++            Sim::new_with_solid_mask(
++                grid,
++                pair,
++                &fraction,
++                cfg,
++                Default::default(),
++                backend,
++                &rocks,
++            )?,
+         )?))
+     } else {
+-        Tank::Block(Box::new(GeometricTank::new(Sim::new_with_floor_block(
+-            grid, pair, &fraction, cfg, backend, lo, hi,
+-        )?)?))
++        Tank::Block(Box::new(GeometricTank::with_interface_substeps(
++            Sim::new_with_floor_block(grid, pair, &fraction, cfg, backend, lo, hi)?,
++        )?))
+     };
+     let mut file = BufWriter::new(std::fs::File::create_new(path)?);
+     file.write_all(&mask)?;
+--- a/drift/drain.rs
++++ b/drift/drain.rs
+@@ -45,7 +45,7 @@
+         pressure_pa: 0.,
+         inflow: air,
+     }); 2];
+-    let mut sim = Sim::new_with_solid_mask(
++    let sim = Sim::new_with_solid_mask(
+         grid,
+         MaterialPair::water_air(),
+         &fraction,
+@@ -54,6 +54,7 @@
+         PressureBackend::Multigrid,
+         &solid,
+     )?;
++    let mut sim = rheon::voxel_material::GeometricTank::with_interface_substeps(sim)?;
+     let mut out = BufWriter::new(std::fs::File::create_new(
+         std::env::args().nth(1).ok_or("name the output")?,
+     )?);

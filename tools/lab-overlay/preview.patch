@@ -1,0 +1,95 @@
+--- a/surrogate/playground/static/moving-solids.html
++++ b/surrogate/playground/static/moving-solids.html
+@@ -3,17 +3,14 @@
+ <head>
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width, initial-scale=1">
+-  <title>Live fluid experiments</title>
++  <title>Rheon · Live 3D preview</title>
+   <link rel="stylesheet" href="/static/style.css">
+   <link rel="stylesheet" href="/static/moving-solids.css">
+   <script type="module" src="/static/moving-solids.mjs"></script>
+ </head>
+ <body>
+   <header class="top">
+-    <h1>Live fluid experiments</h1>
+-    <a href="/liquid">Liquid playground</a>
+-    <a href="/static/dam-break.html">Dam break recording</a>
+-    <a href="/static/dam-release.html">Rheon velocity replay</a>
++    <h1>Rheon · Live 3D preview</h1>
+   </header>
+   <main class="solids-layout">
+     <section class="solids-panel" aria-label="Simulation settings">
+@@ -21,18 +18,17 @@
+         <fieldset>
+           <legend>Simulation</legend>
+           <div class="row solver-row"><label for="engine">Solver</label>
+-            <select id="engine" aria-describedby="solver-help">
+-              <option value="lab">Surrogate Lab</option>
+-              <option value="rheon">Rheon · latest local build</option>
++            <select id="engine" aria-describedby="solver-help" disabled>
++              <option value="rheon">Rheon · local preview</option>
+             </select>
+           </div>
+-          <p id="solver-help">Changing solver restarts the scene.</p>
++          <p id="solver-help">The pinned Lab results are separate.</p>
+           <div class="row scene-row"><label for="scene">Scene</label>
+             <select id="scene" aria-describedby="model-note">
+               <option value="spill-return">Piston · spill and return</option>
+               <option value="retained-water">Piston · retained water</option>
+               <option value="air-only">Piston · air only</option>
+-              <option value="paddle">Rotating paddle</option>
++              <option value="paddle" selected>Rotating paddle</option>
+               <option value="dam-block">Dam break · fixed block</option>
+               <option value="dam-empty">Dam break · empty tank</option>
+             </select>
+--- a/surrogate/playground/static/moving-solids.mjs
++++ b/surrogate/playground/static/moving-solids.mjs
+@@ -96,8 +96,7 @@
+     labSettings = null;
+   }
+   const modelInfo = rheon ? '3D water and air · multigrid. ' : '';
+-  const motionInfo = rheon && kind !== 'dam' ? 'Motion is approximate. ' : '';
+-  get('solver-help').textContent = modelInfo + motionInfo + 'Changing solver restarts the scene.';
++  get('solver-help').textContent = modelInfo + 'The pinned Lab results are separate.';
+   get('dimension-row').hidden = rheon;
+   if (kind === 'dam' && dimension.value === 'grid3d') dimension.value = '3d';
+   dimension.options[2].hidden = kind === 'dam';
+--- a/surrogate/playground/server.py
++++ b/surrogate/playground/server.py
+@@ -163,9 +163,7 @@
+
+
+ def handler_for(playground, quiet=True):
+-    from .moving_solids import simulate as moving_solids
+-
+-    routes = {'/api/moving-solids': moving_solids}
++    routes = {}
+     if playground is not None:
+         routes.update({'/api/backend': playground.switch, '/api/reset': playground.reset, '/api/forces': playground.forces,
+                        '/api/tracer': playground.tracer, '/api/control': playground.control})
+@@ -195,14 +193,8 @@
+         def do_GET(self):
+             url = urlparse(self.path)
+             try:
+-                if url.path in ('/', '/index.html'):
+-                    return self._static('liquid.html' if playground is None else 'index.html')
+-                if url.path in ('/liquid', '/liquid/'):
+-                    return self._static('liquid.html')
+-                if url.path.rstrip('/') in ('/moving-solids', '/dam-break'):
++                if url.path.rstrip('/') in ('', '/index.html', '/moving-solids', '/dam-break'):
+                     return self._static('moving-solids.html')
+-                if url.path == '/dam-break-recording':
+-                    return self._static('dam-break.html')
+                 if url.path.startswith('/static/'):
+                     return self._static(url.path[len('/static/'):])
+                 if playground is not None and url.path == '/api/capabilities':
+@@ -239,6 +231,8 @@
+                 body = json.loads(self.rfile.read(length) or b'{}')
+                 if not isinstance(body, dict):
+                     raise ValueError('The request body is a JSON object.')
++                if body.get('action') == 'start' and body.get('solver') != 'rheon':
++                    raise ValueError('Choose the local Rheon preview.')
+                 result = route(body)
+                 try:
+                     self._send(200, result)

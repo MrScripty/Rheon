@@ -64,8 +64,64 @@ fn dam_mask_and_water_are_independent_of_rendering() {
 }
 
 #[test]
-fn the_paddle_drives_a_transverse_velocity_before_the_render_mask_moves() {
+fn live_paddle_uses_a_cut_solid_and_reports_only_available_water() {
+    for n in [24, 48] {
+        let mut run = recipe(&format!(
+            "grid3d-paddle {n} {} {n} {} 90",
+            3 * n / 8,
+            5 * n / 4
+        ));
+        let start = run.sample().unwrap();
+        assert_eq!(start["model"]["solver"], "Rheon · solid blade PLIC");
+        assert_eq!(start["model"]["scenario"], "grid3d-paddle");
+        let geometry = run.state().cut_cell_geometry().unwrap();
+        assert!((geometry.solid_volume_m3() - 0.0014).abs() < 1e-14);
+        let initial = geometry.solid_centroid_m();
+        assert!((run.water() - 0.06005).abs() < 1e-12);
+        assert!(
+            start["frame"]["alpha"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == -1.)
+        );
+        if !cfg!(debug_assertions) || n == 24 {
+            run.advance().unwrap();
+            let moved = run.state().cut_cell_geometry().unwrap().solid_centroid_m();
+            assert!(moved[2] > initial[2]);
+            let frame = run.sample().unwrap();
+            assert!(frame["model"].is_null());
+            let d = &frame["diagnostics"];
+            assert!((d["water_m3"].as_f64().unwrap() - 0.06005).abs() < 1e-12);
+            assert!(d["volume_error_m3"].as_f64().unwrap() < 1e-12);
+            assert!(d["max_divergence_s_inv"].as_f64().unwrap() <= 1e-7);
+        }
+    }
+}
+
+#[test]
+#[ignore = "one complete live cycle with a resolved solid, run in release"]
+fn the_solid_paddle_preserves_inventory_through_a_full_return() {
     let mut run = recipe("grid3d-paddle 24 9 24 30 90");
+    for i in 1..=60 {
+        run.advance().unwrap();
+        assert!((run.state().time() - i as f64 / 60.).abs() < 1e-12);
+        assert!((run.water() - 0.06005).abs() < 1e-12);
+        let frame = run.sample().unwrap();
+        let f = frame["frame"]["alpha"].as_array().unwrap();
+        assert!(f.iter().filter(|x| x.as_f64().unwrap() >= 0.99).count() > 800);
+        assert!(
+            f.iter()
+                .filter(|x| (0.0..=0.01).contains(&x.as_f64().unwrap()))
+                .count()
+                > 2600
+        );
+    }
+}
+
+#[test]
+fn the_forced_paddle_drives_a_transverse_velocity_before_the_render_mask_moves() {
+    let mut run = recipe("grid3d-paddle-forced 24 9 24 30 90");
     let start = run.sample().unwrap();
     run.advance().unwrap();
     let end = run.sample().unwrap();
@@ -126,8 +182,8 @@ fn the_dam_front_remains_concentrated_after_passing_the_block() {
     debug_assertions,
     ignore = "run the live tank regressions with --release"
 )]
-fn the_paddle_retains_distinct_liquid_and_gas_after_two_cycles() {
-    let mut run = recipe("grid3d-paddle 24 9 24 30 90");
+fn the_forced_paddle_retains_distinct_liquid_and_gas_after_two_cycles() {
+    let mut run = recipe("grid3d-paddle-forced 24 9 24 30 90");
     assert_eq!(run.model()["solver"], "Rheon · forced blade PLIC");
     for _ in 0..120 {
         run.advance().unwrap();
