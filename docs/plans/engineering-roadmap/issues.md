@@ -1,5 +1,32 @@
 # Open engineering questions
 
+## Why does the submerged cup capture less gas on a finer grid?
+
+The [water and air study](../../implementation/voxel-geometric-transport.md)
+found 30.38 L inside the cup at 12 cells/m and 14.64 L at 24 cells/m
+at 0.5 s. Halving the time step caps preserved the discrepancy.
+The fine grid placed 10.24 L more below the rim and 5.49 L more
+outside. Removing the cup still left a 10.08 L difference in the
+same region at 0.4 s despite similar centroid heights.
+
+At 36 cells/m the original cup inventory returned to 21.02 L. The
+[sphere controls](../../implementation/voxel-rising-gas.md) reduced
+the range across all grids from 15.73 to 5.03 L. Surface tension had
+a much smaller effect. The gas above the initial surface and the
+submerged charge share one fraction field, so simple totals by
+height lose the identity of the charge as it rises. Separate a timing
+shift from a change in final captured gas using a conserved tag.
+Gas compression and contact angles on immersed solids remain open.
+
+## How sensitive is drainage to the wall shape?
+
+Carrying the orientation of a stretched wall layer fixed a trapped
+corner wedge in the analytic test and removed most of the 2.068 L
+residual in the stepped bowl. The late film still varies with time
+step size. The polygonal control has a thicker exterior flare and a
+different initial volume. Match geometry and resolve small apertures
+before using it to assess spatial accuracy or discharge timing.
+
 ## What the first comparisons established
 
 - The [matched clock study](../../implementation/voxel-wall-refinement.md#matched-timestep-study)
@@ -371,7 +398,9 @@
    [quadratic law](../../implementation/voxel-quadratic-stress.md)
    corrects the sign of the normal difference near the measured
    peak but predicts only 6.87 mPa of 12.02 mPa shear there. It has
-   passed a spatial work check on fixed fields. Stability and energy
-   exchange after advancing the coupled flow remain untested.
+   passed a spatial work check on fixed fields. The
+   [coupled study](../../implementation/voxel-coupled-stress.md)
+   closes the kinetic budget in all ten pairs but increases U RMS
+   error in every final window. The stress gradient mismatch remains.
    Broadband inlet fluctuations, span and sampling convergence,
    layers ending inside the fluid and coupling to cut walls remain open.
