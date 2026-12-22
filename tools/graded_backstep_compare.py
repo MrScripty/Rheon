@@ -112,6 +112,22 @@ def centres(c):
     return y
 
 
+def wall_snapshot(walls, c, step, time):
+    """Read one complete row of panels in increasing X at the expected step."""
+    fields = {"p_low": [], "p_high": [], "shear_low": []}
+    for i in range(c.nx):
+        row = record(walls, WALLS)
+        x, low, high, shear, _ = numbers(row[3:])
+        if (int(row[0]), float(row[1]), int(row[2])) != (step, time, i) or abs(
+            x - c.x(i)
+        ) > 1e-12:
+            raise ValueError(f"Invalid wall at i={i}, t={time}")
+        fields["p_low"].append(low)
+        fields["p_high"].append(high)
+        fields["shear_low"].append(shear)
+    return fields
+
+
 def snapshots(c, y):
     """Read the two tables together, checking every position and clock."""
     with (
@@ -122,7 +138,7 @@ def snapshots(c, y):
         previous = 0
         for time in range(1, c.samples + 1):
             step = None
-            fields = {"p_low": [], "p_high": [], "shear_low": []}
+            fields = {}
             for x in STATIONS:
                 fields["u", x], fields["v", x] = [], []
                 for j, centre in enumerate(y):
@@ -141,16 +157,7 @@ def snapshots(c, y):
                         raise ValueError(f"Invalid profile at x={x}, j={j}, t={time}")
                     fields["u", x].append(u)
                     fields["v", x].append(v)
-            for i in range(c.nx):
-                row = record(walls, WALLS)
-                x, low, high, shear, _ = numbers(row[3:])
-                if (int(row[0]), float(row[1]), int(row[2])) != (step, time, i) or abs(
-                    x - c.x(i)
-                ) > 1e-12:
-                    raise ValueError(f"Invalid wall at i={i}, t={time}")
-                fields["p_low"].append(low)
-                fields["p_high"].append(high)
-                fields["shear_low"].append(shear)
+            fields.update(wall_snapshot(walls, c, step, time))
             yield step, time, fields
             previous = step
         if next(profiles, None) is not None or next(walls, None) is not None:

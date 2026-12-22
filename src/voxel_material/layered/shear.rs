@@ -11,8 +11,8 @@ pub struct XyShear {
     pub du_dy_s: f64,
     /// X derivative of V at the start of the interval (1/s).
     pub dv_dx_s: f64,
-    /// Harmonic edge viscosity after any realizability limit, minus the
-    /// molecular viscosity (m²/s). The extra quadratic stress is separate.
+    /// Effective turbulent viscosity after the cell and edge limits
+    /// (m²/s). The extra quadratic stress is separate.
     pub nu_t_m2_s: f64,
     /// Molecular part of the applied shear stress (Pa).
     pub molecular_pa: f64,
@@ -152,7 +152,7 @@ impl Recorder {
         m: &Mesh,
         p: [usize; 3],
         [du, dv]: [f64; 2],
-        mu: f64,
+        nu_t: f64,
         correction: f64,
         stress: f64,
     ) -> Result<(), Error> {
@@ -162,9 +162,7 @@ impl Recorder {
         let q = &mut self.next[index];
         q.du_dy_s = du;
         q.dv_dx_s = dv;
-        // A harmonic mean of identical molecular values can round below
-        // nu. The inferred eddy contribution cannot be negative.
-        q.nu_t_m2_s = (mu - m.nu).max(0.);
+        q.nu_t_m2_s = nu_t;
         q.molecular_pa = finite(m.rho * (m.nu * (du + dv)))?;
         q.modeled_pa = finite(m.rho * (q.nu_t_m2_s * (du + dv) + correction))?;
         q.total_pa = finite(m.rho * stress)?;

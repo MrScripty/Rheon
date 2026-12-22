@@ -14,6 +14,7 @@ import sys
 
 import graded_backstep_compare as graded
 import graded_balance as balance
+import graded_growth_compare as growth
 import graded_transport_compare as transport
 
 HEADER = (
@@ -26,6 +27,8 @@ HEADER = (
     "end_work_j,strain_production,k_production,omega_production"
 )
 KEYS = HEADER.split(",")
+EDGE_FIELDS = ("limited_yz", "limited_xz", "limited_xy")
+EDGE_HEADER = ",".join([*KEYS, *EDGE_FIELDS])
 RESIDUALS = [name for name in KEYS if name.endswith("residual_j")]
 POSITIVE = (
     "initial_j",
@@ -43,7 +46,7 @@ POSITIVE = (
 )
 
 
-def read(raw):
+def read(raw, edge_counts=False):
     if raw[3] != "qcr2000":
         raise ValueError("Expected qcr2000 work history")
     values = [
@@ -52,9 +55,16 @@ def read(raw):
         raw[3],
         int(raw[4]),
         int(raw[5]),
-        *graded.numbers(raw[6:]),
+        *graded.numbers(raw[6 : len(KEYS)]),
     ]
-    return dict(zip(KEYS, values, strict=True))
+    row = dict(zip(KEYS, values, strict=True))
+    if edge_counts:
+        for name, value in zip(EDGE_FIELDS, raw[len(KEYS) :], strict=True):
+            n = int(value)
+            if not 0 <= n <= row["cells"]:
+                raise ValueError("Invalid limited shear row count")
+            row[name] = n
+    return row
 
 
 def audit(r, cells, mass, work_residual):
@@ -124,13 +134,29 @@ def check(directory):
         (directory / "budgets.csv").open(newline="") as clock,
         (directory / "transport.csv").open(newline="") as flux,
     ):
-        work = graded.table(power, HEADER)
+        # Retain the original cell-limited study format. Do not infer
+        # zero limited edges when that diagnostic was never recorded.
+        work = csv.reader(power, strict=True)
+        columns = next(work, None)
+        edge_counts = columns == EDGE_HEADER.split(",")
+        if not edge_counts and columns != KEYS:
+            raise ValueError("Unexpected coupled.csv header")
+        header = EDGE_HEADER if edge_counts else HEADER
         budgets, residuals = tee(graded.table(clock, transport.BUDGET))
         transfers = graded.table(flux, transport.TRANSPORT)
         start = graded.record(transfers, transport.TRANSPORT)
-        if start[2] not in ("donor", "limited"):
-            raise ValueError("Unexpected initial transport record")
-        transport.transport(iter([start]), start[2], 0, 0)
+        case = graded.Case(directory=directory, **mesh)
+        amplitude = growth.inlet_amplitude(case)
+        if amplitude:
+            # A stationary spanwise inlet changes the initial U field even
+            # without an added V,W disturbance. Check it against the actual
+            # layer geometry and inlet mode before accepting a nonzero RMS.
+            expected = growth.check_flux(case, rate, amplitude)
+            growth.initial_state(case, iter([start]), expected)
+        else:
+            if start[2] not in ("donor", "limited"):
+                raise ValueError("Unexpected initial transport record")
+            transport.transport(iter([start]), start[2], 0, 0)
         for time in range(1, mesh["samples"] + 1):
             row = graded.record(transfers, transport.TRANSPORT)
             stop = int(row[0])
@@ -143,7 +169,7 @@ def check(directory):
             t = time - 1
             for step, dt in enumerate(interval.durations, first + 1):
                 t += dt
-                r = read(graded.record(work, HEADER))
+                r = read(graded.record(work, header), edge_counts)
                 if (r["step"], r["time"], r["dt"]) != (step, t, dt):
                     raise ValueError("Mismatched coupled and budget clocks")
                 if history and r["initial_j"] != history[-1]["final_j"]:
@@ -172,6 +198,11 @@ def summary(rows):
         min_scale=min(r["min_scale"] for r in rows),
         max_limited=max(r["limited_cells"] for r in rows),
         limited_intervals=sum(r["limited_cells"] > 0 for r in rows),
+        **(
+            {key: sum(r[key] for r in rows) for key in EDGE_FIELDS}
+            if EDGE_FIELDS[0] in rows[0]
+            else {}
+        ),
         max_frozen_loss_j=max(abs(r["frozen_loss_j"]) for r in rows),
         max_residual_j=max(abs(r["residual_j"]) for r in rows),
         max_stage_residual_j=max(abs(r[k]) for r in rows for k in RESIDUALS[:-1]),

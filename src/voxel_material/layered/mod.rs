@@ -603,7 +603,7 @@ impl LayeredSstSimulation {
         let applied = stress::apply(
             m,
             stress::Interval {
-                old: &old.velocity,
+                old,
                 dt,
                 donor_courant: advection.courant,
                 corrections,
@@ -661,6 +661,7 @@ impl LayeredSstSimulation {
                 energy,
                 cells: limits.cells,
                 limited_cells: limits.limited,
+                limited_edges: applied.limited_edges,
                 min_scale: limits.minimum,
                 frozen_loss_j: applied.frozen_j,
                 absolute_work_j: applied.absolute_j,

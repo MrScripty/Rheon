@@ -15,6 +15,8 @@ with no obstacles in these experiments. A separate constructor now
 supports a [backward-facing step](voxel-layered-step.md). Both
 complement the [uniform open solver](voxel-sst-layers.md).
 Only the Y widths vary. Each layer spans the full X and Z extent.
+The [coupled stress study](voxel-coupled-stress.md) compares linear
+SST with the opt-in quadratic stress law on the step.
 This study leaves the CAD solver, CUDA kernels and desktop unchanged.
 The follow-up [open-top experiment](voxel-pressure-top.md) measures
 the effect of replacing the lid with a pressure opening and provides

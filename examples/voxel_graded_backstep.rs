@@ -15,6 +15,10 @@
 //! --growth samples the separated shear layer at ten experimental stations.
 //! growth_profiles.csv and growth_shear.csv only include fluid rows at the lip.
 //! Multi-plane growth runs include individual velocities in growth_span.csv.
+//! --growth [--stresses] --regions writes growth_regions.csv on every accepted
+//! interval. Floor-to-face balances span consecutive stations from 1 to 6 H
+//! and their union. The tops are the nearest interior faces at 0.4, 0.5, 1
+//! and 1.5 H, giving ties to the lower face and reporting duplicates once.
 //! --inlet-mode A applies the stationary spanwise normal velocity factor
 //! 1 + A cos(2 pi k / NZ) to both the inlet and initial U at each height.
 //! --inlet-vortex V_M_S HZ prescribes a periodic crossflow from a streamfunction.
@@ -64,7 +68,7 @@ use std::{
     path::PathBuf,
 };
 
-const USAGE: &str = "voxel_graded_backstep INLET.csv NEW_DIR X_PER_H DOWNSTREAM_H DT_MAX SAMPLES NZ SPAN_H [donor|limited [DISTURBANCE_M_S]] [--limited-scalars-x] [--balance [--stations]] [--growth [--stresses]] [--qcr2000] [--inlet-mode A] [--inlet-vortex V_M_S HZ] [--clock PATH]";
+const USAGE: &str = "voxel_graded_backstep INLET.csv NEW_DIR X_PER_H DOWNSTREAM_H DT_MAX SAMPLES NZ SPAN_H [donor|limited [DISTURBANCE_M_S]] [--limited-scalars-x] [--balance [--stations]] [--growth [--stresses] [--regions]] [--qcr2000] [--inlet-mode A] [--inlet-vortex V_M_S HZ] [--clock PATH]";
 const LIMITED_X: &str = "--limited-scalars-x";
 const BALANCE: &str = "--balance";
 const STATION_FLAG: &str = "--stations";
@@ -72,6 +76,7 @@ const VORTEX: &str = "--inlet-vortex";
 const INLET_MODE: &str = "--inlet-mode";
 const QCR: &str = "--qcr2000";
 const STRESSES: &str = "--stresses";
+const REGION_FLAG: &str = "--regions";
 const GROWTH_FLAG: &str = "--growth";
 const GROWTH: [f64; 10] = [0., 1., 1.5, 2., 2.5, 3., 4., 5., 5.5, 6.];
 const NU: f64 = 1. / 36000.;
@@ -105,6 +110,7 @@ struct Options {
     balance: Balance,
     growth: bool,
     stresses: bool,
+    growth_regions: bool,
     coupled: bool,
     inlet_amplitude: f64,
     vortex: Option<vortex::Vortex>,
@@ -139,6 +145,7 @@ impl Options {
         };
         let growth = args.next_if_eq(GROWTH_FLAG).is_some();
         let stresses = growth && args.next_if_eq(STRESSES).is_some();
+        let growth_regions = growth && args.next_if_eq(REGION_FLAG).is_some();
         let coupled = args.next_if_eq(QCR).is_some();
         let inlet_amplitude = if args.next_if_eq(INLET_MODE).is_some() {
             let a = args.next().ok_or(USAGE)?.parse::<f64>()?;
@@ -171,6 +178,7 @@ impl Options {
                                 | STATION_FLAG
                                 | GROWTH_FLAG
                                 | STRESSES
+                                | REGION_FLAG
                                 | QCR
                                 | INLET_MODE
                                 | VORTEX
@@ -191,6 +199,7 @@ impl Options {
             balance,
             growth,
             stresses,
+            growth_regions,
             coupled,
             inlet_amplitude,
             vortex,
@@ -329,6 +338,7 @@ struct Tables<W> {
 #[cfg_attr(test, derive(Debug, Default, PartialEq))]
 struct GrowthTables<W> {
     stresses: Option<point_stress::Tables<W>>,
+    regions: Option<W>,
     span: Option<W>,
     profiles: W,
     shear: W,
@@ -505,7 +515,7 @@ impl Case {
             planes.dedup();
         }
         flow.enable_xy_shear(&planes)?;
-        if self.options.balance != Balance::Off {
+        if self.options.balance != Balance::Off || self.options.growth_regions {
             self.enable_balance(&mut flow)?;
         }
         if self.options.disturbance > 0. {
@@ -601,6 +611,11 @@ impl Case {
                 .transpose()?,
             growth: if self.options.growth {
                 Some(GrowthTables {
+                    regions: self
+                        .options
+                        .growth_regions
+                        .then(|| output("growth_regions.csv"))
+                        .transpose()?,
                     stresses: self
                         .options
                         .stresses
@@ -659,6 +674,7 @@ impl Case {
             || self.options.growth != growth.is_some()
             || self.options.vortex.is_some() != vortex.is_some()
             || self.options.stresses != growth.as_ref().is_some_and(|g| g.stresses.is_some())
+            || self.options.growth_regions != growth.as_ref().is_some_and(|g| g.regions.is_some())
             || growth
                 .as_ref()
                 .is_some_and(|g| g.span.is_some() != (self.nz > 1))
@@ -682,6 +698,9 @@ impl Case {
             writeln!(extra.shear, "{}", shear::HEADER)?;
         }
         if let Some(out) = growth {
+            if let Some(regions) = &mut out.regions {
+                writeln!(regions, "{}", balance::HEADER)?;
+            }
             if let Some(stresses) = &mut out.stresses {
                 writeln!(stresses.points, "{}", point_stress::HEADER)?;
                 writeln!(stresses.balance, "{}", point_stress::FORCES)?;
@@ -742,10 +761,20 @@ impl Case {
                     drive.write(step, time, dt, out)?;
                 }
                 if let Some(out) = balance {
-                    self.balance(flow, step, time, dt, &balance::REGIONS, out)?;
+                    self.balance(flow, step, time, dt, self.regions(&balance::REGIONS), out)?;
                 }
                 if let Some(extra) = stations {
-                    self.balance(flow, step, time, dt, &balance::SECTIONS, &mut extra.balance)?;
+                    self.balance(
+                        flow,
+                        step,
+                        time,
+                        dt,
+                        self.regions(&balance::SECTIONS),
+                        &mut extra.balance,
+                    )?;
+                }
+                if let Some(out) = growth.as_mut().and_then(|g| g.regions.as_mut()) {
+                    self.balance(flow, step, time, dt, self.growth_regions(), out)?;
                 }
                 if time == end {
                     if sample == self.samples
@@ -763,6 +792,9 @@ impl Case {
                         extra.shear.flush()?;
                     }
                     if let Some(out) = growth {
+                        if let Some(regions) = &mut out.regions {
+                            regions.flush()?;
+                        }
                         if let Some(file) = &mut out.stresses {
                             self.point_stresses(flow, step, time, &mut file.points)?;
                             point_stress::forces(flow, step, time, &mut file.balance)?;
@@ -1085,6 +1117,7 @@ mod tests {
             balance: Balance::Off,
             growth: false,
             stresses: false,
+            growth_regions: false,
             coupled: false,
             inlet_amplitude: 0.,
             vortex: None,
@@ -1105,6 +1138,7 @@ mod tests {
                 balance: Balance::Off,
                 growth: false,
                 stresses: false,
+                growth_regions: false,
                 coupled: false,
                 inlet_amplitude: 0.,
                 vortex: None,
@@ -1179,6 +1213,7 @@ mod tests {
                 balance: Balance::Off,
                 growth: false,
                 stresses: false,
+                growth_regions: false,
                 coupled: false,
                 inlet_amplitude: 0.,
                 vortex: None,

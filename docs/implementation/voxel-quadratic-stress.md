@@ -5,8 +5,9 @@ underpredicts the shear.** On the baseline grid, the joint error fell
 from 64.7% to 37.3% over seven measured profiles. At four step heights
 downstream, the shear at the measured peak reached only 6.87 mPa of
 12.02 mPa. Both predictions use the same velocity, k and ω fields
-from the [linear SST runs](voxel-shear-growth.md). The flow itself
-has yet to be evolved with the new stresses.
+from the [linear SST runs](voxel-shear-growth.md). The subsequent
+[coupled study](voxel-coupled-stress.md) advances the flow with the
+new stresses.
 
 ## What was compared
 
@@ -160,7 +161,7 @@ No later baseline sample required limiting. These rounded upper bounds
 check a spatial identity. The [layered update](voxel-layered.md) still
 uses its existing implicit Y solve and mixed shear at edges. An explicit
 step with a work-free force can add kinetic energy proportional to the
-square of the time step. Before coupling, check the time-discrete work
+square of the time step. The coupled study checks time-discrete work
 including the pressure correction, wall reactions and the production
 used by k and ω. The present study establishes neither improved
 reattachment nor accurate forces on CAD walls.

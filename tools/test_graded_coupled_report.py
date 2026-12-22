@@ -49,9 +49,37 @@ def tables(run):
     return summaries, stations, points
 
 
+def differences(run):
+    for start, end in report.WINDOWS:
+        for y in (0.38027744860413104, 0.5):
+            for a, b in report.SEGMENTS:
+                yield dict(
+                    case=run.name,
+                    mode=run.mode,
+                    x_per_h=run.x,
+                    height=run.height,
+                    nz=run.nz,
+                    clock_sha256=report.study.clock_digest(run.half),
+                    start_s=start,
+                    end_s=end,
+                    x0=a,
+                    x1=b,
+                    y=y,
+                    delta_pressure_pa=-0.002,
+                    delta_advective_pa=end / 100000,
+                    delta_normal_pa=0.000001 * y,
+                    delta_top_advection_pa=-a * 0.0001,
+                    delta_top_modeled_pa=0.0003,
+                    delta_top_molecular_pa=-0.00000015,
+                    delta_wall_pa=0.000025,
+                    delta_storage_pa=0.0001,
+                )
+
+
 class Viewer(unittest.TestCase):
     def setUp(self):
-        self.data = tables(report.study.Scenario("limited", 4, 20))
+        self.run = report.study.Scenario("limited", 4, 20)
+        self.data = tables(self.run)
 
     def test_unordered_complete_cases_keep_signed_data_and_nulls(self):
         other = tables(report.study.Scenario("donor", 8, 20, True))
@@ -69,6 +97,7 @@ class Viewer(unittest.TestCase):
         self.assertEqual(limited["case"], "limited_x4_y20")
         self.assertEqual([w["end"] for w in limited["windows"]], [40, 80, 120])
         window = limited["windows"][-1]
+        self.assertNotIn("regions", window)
         self.assertIsNone(window["summary"]["linear"]["reattachment"])
         self.assertEqual(window["summary"]["qcr2000"]["reattachment"], 6.7)
         stations = window["stations"]
@@ -80,6 +109,44 @@ class Viewer(unittest.TestCase):
         self.assertEqual(knot["measured"]["v"], -6)
         self.assertEqual(knot["linear"]["modeled_pa"], 0.005)
         self.assertEqual(knot["qcr2000"]["modeled_pa"], 0.006)
+
+    def test_region_differences_join_by_case_window_and_actual_height(self):
+        span = tables(report.study.Scenario("limited", 4, 20, nz=4, amplitude=2))
+        tables_ = [a + b for a, b in zip(self.data, span, strict=True)]
+        html = report.render(*tables_, regional=reversed(list(differences(self.run))))
+        content = html.split('<script type="application/json" id="data">')[1].split(
+            "</script>"
+        )[0]
+        plane, driven = json.loads(content)["cases"]
+        for window in driven["windows"]:
+            self.assertNotIn("regions", window)
+        for window in plane["windows"]:
+            low, middle = window["regions"]
+            self.assertEqual(low["y"], 0.38027744860413104)
+            self.assertEqual(middle["y"], 0.5)
+            whole = middle["segments"][-1]
+            self.assertEqual((whole["x0"], whole["x1"]), (1, 6))
+            self.assertEqual(whole["pressure_pa"], -0.002)
+            self.assertEqual(whole["advective_pa"], window["end"] / 100000)
+            self.assertEqual(whole["normal_pa"], 0.0000005)
+            self.assertEqual(middle["segments"][5]["top_advection_pa"], -0.0004)
+            self.assertEqual(whole["top_modeled_pa"], 0.0003)
+            self.assertEqual(whole["top_molecular_pa"], -0.00000015)
+            self.assertEqual(whole["wall_pa"], 0.000025)
+            self.assertEqual(whole["storage_pa"], 0.0001)
+
+    def test_incomplete_or_ambiguous_regions_fail_before_output(self):
+        rows_ = list(differences(self.run))
+        for bad, message in (
+            (rows_[:-1], "Incomplete regional comparison"),
+            (rows_ + rows_[:1], "Duplicate region"),
+            (rows_[len(report.SEGMENTS) :], "Inconsistent regional heights"),
+        ):
+            with (
+                self.subTest(message=message),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                report.render(*self.data, regional=bad)
 
     def test_self_contained_html_and_verifiable_script(self):
         html = report.render(*self.data)

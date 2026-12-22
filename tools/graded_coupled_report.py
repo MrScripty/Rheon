@@ -7,6 +7,7 @@ from pathlib import Path
 
 import backstep_growth as growth
 import backstep_reference
+from graded_coupled_regions import SEGMENTS
 from graded_growth_report import number
 import graded_growth_study as study
 
@@ -23,6 +24,16 @@ SUMMARY = (
 ERRORS = ("u_rmse", "v_rmse", "shear_rmse_pa")
 MEASUREMENT = ("measured_u", "measured_v", "measured_shear_pa")
 PREDICTION = ("u", "v", "modeled_pa")
+MOMENTUM = (
+    "pressure_pa",
+    "advective_pa",
+    "normal_pa",
+    "top_advection_pa",
+    "top_modeled_pa",
+    "top_molecular_pa",
+    "wall_pa",
+    "storage_pa",
+)
 
 
 def label(run):
@@ -43,27 +54,58 @@ def label(run):
     return " · ".join(settings)
 
 
+def window_key(row, runs):
+    name = row.get("case")
+    if not isinstance(name, str) or name not in runs:
+        raise ValueError("Unexpected case")
+    run = runs[name]
+    if (
+        row.get("mode") != run.mode
+        or number(row, "x_per_h") != run.x
+        or number(row, "height") != run.height
+        or number(row, "nz") != run.nz
+        or row.get("clock_sha256") != study.clock_digest(run.half)
+    ):
+        raise ValueError(f"Unexpected settings or clock for {name}")
+    return name, number(row, "start_s"), number(row, "end_s")
+
+
 def index(rows, dimensions, runs):
     result = {}
     for row in rows:
-        name, law = row.get("case"), row.get("law")
-        if not isinstance(name, str) or name not in runs or law not in LAWS:
+        law = row.get("law")
+        if law not in LAWS:
             raise ValueError("Unexpected case or stress law")
-        run = runs[name]
-        if (
-            row.get("mode") != run.mode
-            or number(row, "x_per_h") != run.x
-            or number(row, "height") != run.height
-            or number(row, "nz") != run.nz
-            or row.get("clock_sha256") != study.clock_digest(run.half)
-        ):
-            raise ValueError(f"Unexpected settings or clock for {name}")
-        key = (name, number(row, "start_s"), number(row, "end_s"))
+        key = window_key(row, runs)
         key += tuple(number(row, k) for k in dimensions)
         if law in result.setdefault(key, {}):
             raise ValueError(f"Duplicate {law} data at {key}")
         result[key][law] = row
     return result
+
+
+def regional_windows(rows, runs):
+    """Keep each paired difference at its actual face height, including the union."""
+    grouped = {}
+    for row in rows:
+        key = window_key(row, runs)
+        if runs[key[0]].nz != 1:
+            raise ValueError(f"Unexpected multi-plane region at {key}")
+        y = number(row, "y")
+        segment = number(row, "x0"), number(row, "x1")
+        parts = grouped.setdefault(key, {}).setdefault(y, {})
+        if segment in parts:
+            raise ValueError(f"Duplicate region at {key}, {y}, {segment}")
+        parts[segment] = dict(
+            x0=segment[0],
+            x1=segment[1],
+            **{k: number(row, f"delta_{k}") for k in MOMENTUM},
+        )
+    for key, levels in grouped.items():
+        for y, parts in levels.items():
+            if set(parts) != set(SEGMENTS):
+                raise ValueError(f"Incomplete regional comparison at {key}, {y}")
+    return grouped
 
 
 def take(table, key, fields):
@@ -76,12 +118,13 @@ def take(table, key, fields):
     }
 
 
-def collect(summaries, stations, points):
+def collect(summaries, stations, points, regional=()):
     """Join by physical coordinate. Supply one shared measurement per knot."""
     runs = {run.name: run for run in study.scenarios()}
     totals = index(summaries, (), runs)
     scores = index(stations, ("x",), runs)
     samples = index(points, ("x", "y"), runs)
+    budgets = regional_windows(regional, runs)
     names = {key[0] for key in totals}
     if not names:
         raise ValueError("No coupled cases to display")
@@ -89,6 +132,7 @@ def collect(summaries, stations, points):
     cases = []
     for name in sorted(names):
         windows = []
+        levels = None
         for start, end in WINDOWS:
             key = name, start, end
             summary = take(totals, key, SUMMARY)
@@ -107,12 +151,22 @@ def collect(summaries, stations, points):
                             raise ValueError(f"Conflicting measurements at {(x, y)}")
                     profile.append(dict(y=y, measured=measured, **pair))
                 sections.append(dict(x=x, errors=errors, points=profile))
-            windows.append(
-                dict(start=start, end=end, summary=summary, stations=sections)
-            )
+            window = dict(start=start, end=end, summary=summary, stations=sections)
+            heights = budgets.pop(key, {})
+            if levels is not None and levels != heights.keys():
+                raise ValueError(f"Inconsistent regional heights at {key}")
+            levels = heights.keys()
+            if heights:
+                window["regions"] = [
+                    dict(y=y, segments=[heights[y][s] for s in SEGMENTS])
+                    for y in sorted(heights)
+                ]
+            windows.append(window)
         cases.append(dict(case=name, label=label(runs[name]), windows=windows))
     if totals or scores or samples:
         raise ValueError("Unexpected window, station or profile location")
+    if budgets:
+        raise ValueError("Unexpected regional case or window")
     return dict(
         cases=cases,
         measured=backstep_reference.REATTACHMENT,
@@ -120,11 +174,13 @@ def collect(summaries, stations, points):
     )
 
 
-def render(summaries, stations, points):
+def render(summaries, stations, points, regional=()):
     """Return a self-contained HTML comparison without writing files."""
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
     data = json.dumps(
-        collect(summaries, stations, points), allow_nan=False, separators=(",", ":")
+        collect(summaries, stations, points, regional),
+        allow_nan=False,
+        separators=(",", ":"),
     )
     safe = data.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e")
     script = template.split("<script>", 1)[1].split("</script>", 1)[0]

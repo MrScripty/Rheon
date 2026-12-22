@@ -1,7 +1,7 @@
 //! Work of the actual quadratic update, one row per accepted interval.
 use super::{Flow, LayeredReport, Result, Write};
 
-pub(super) const HEADER: &str = "step,time,dt,law,cells,limited_cells,min_scale,frozen_loss_j,absolute_work_j,initial_j,final_j,change_j,advection_j,predictor_inlet_j,predictor_divergence_j,predictor_increment_j,stress_inlet_j,correction_loss_j,stress_explicit_j,stress_implicit_loss_j,projection_inlet_j,projection_divergence_j,projection_loss_j,advection_residual_j,predictor_residual_j,stress_residual_j,projection_residual_j,residual_j,bulk_loss_j,molecular_bulk_loss_j,wall_loss_j,end_work_j,strain_production,k_production,omega_production";
+pub(super) const HEADER: &str = "step,time,dt,law,cells,limited_cells,min_scale,frozen_loss_j,absolute_work_j,initial_j,final_j,change_j,advection_j,predictor_inlet_j,predictor_divergence_j,predictor_increment_j,stress_inlet_j,correction_loss_j,stress_explicit_j,stress_implicit_loss_j,projection_inlet_j,projection_divergence_j,projection_loss_j,advection_residual_j,predictor_residual_j,stress_residual_j,projection_residual_j,residual_j,bulk_loss_j,molecular_bulk_loss_j,wall_loss_j,end_work_j,strain_production,k_production,omega_production,limited_yz,limited_xz,limited_xy";
 
 pub(super) fn write(
     out: &mut impl Write,
@@ -55,7 +55,8 @@ pub(super) fn write(
         }
         write!(out, ",{value}")?;
     }
-    writeln!(out)?;
+    let [yz, xz, xy] = q.limited_edges;
+    writeln!(out, ",{yz},{xz},{xy}")?;
     Ok(())
 }
 

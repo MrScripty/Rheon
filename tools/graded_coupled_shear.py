@@ -1,4 +1,4 @@
-"""Split the change in applied shear error into three signed contributions.
+"""Split the change in applied shear error into four signed contributions.
 
 One plane only. Form products on the native edges before averaging or
 interpolation. The decomposition is symmetric between the two runs. It
@@ -78,6 +78,16 @@ def average(linear, coupled, run):
             raise ValueError("Unexpected shear rows")
 
 
+def check_change(row):
+    change = row["coupled_rmse_pa"] - row["linear_rmse_pa"]
+    parts = math.fsum(row[k] for k in PARTS)
+    if not all(
+        math.isclose(v, change, rel_tol=1e-11, abs_tol=1e-14)
+        for v in (parts, row["change_pa"])
+    ):
+        raise ValueError("Applied shear error contributions do not close")
+
+
 def contributions(group):
     # ||b||-||a|| = (b+a)·(b-a)/(||b||+||a||). Divide by sqrt(n)
     # for RMS. Preserve signs so the four contributions add to the change.
@@ -89,17 +99,15 @@ def contributions(group):
     for key, column in zip(PARTS, zip(*parts, strict=True), strict=True):
         dot = math.fsum((lo + hi) * v for lo, hi, v in zip(a, b, column, strict=True))
         terms[key] = dot / denom if denom else 0.0
-    if not math.isclose(
-        math.fsum(terms.values()), new - old, rel_tol=1e-11, abs_tol=1e-14
-    ):
-        raise ValueError("Shear error contributions do not close")
-    return dict(
+    result = dict(
         count=len(group),
         linear_rmse_pa=old,
         coupled_rmse_pa=new,
         **terms,
         change_pa=new - old,
     )
+    check_change(result)
+    return result
 
 
 def decompose(linear, coupled, run, base, trial):

@@ -2,8 +2,9 @@
 //! mixed stress on an edge supplies both components and SST production.
 //! Tangential velocities use implicit Y diffusion. Apply the resulting
 //! shear to V before the implicit normal solve.
+mod bounded;
 use super::{
-    Cell, Error, Mesh, Velocity, checked,
+    Cell, Error, Fields, Mesh, Velocity, checked,
     coupled::{self, Correction},
     energy::Audit,
     finite,
@@ -62,6 +63,7 @@ pub(super) struct Outcome {
     pub frozen_j: f64,
     pub absolute_j: f64,
     pub split_j: f64,
+    pub limited_edges: [usize; 3],
 }
 
 #[derive(Default)]
@@ -73,6 +75,7 @@ struct Budget {
     wall_loss: Total,
     end_work: Total,
     exchange: Exchange,
+    limited_edges: [usize; 3],
 }
 
 impl Budget {
@@ -102,6 +105,7 @@ impl Budget {
             frozen_j: extra(self.exchange.frozen)?,
             absolute_j: extra(self.exchange.absolute)?,
             split_j: extra(self.exchange.split)?,
+            limited_edges: self.limited_edges,
         })
     }
 
@@ -136,6 +140,7 @@ struct Edge {
     mu: f64,
     cross: f64,
     correction: f64,
+    bound: f64,
 }
 
 impl Edge {
@@ -175,20 +180,34 @@ impl Edge {
             mu,
             cross,
             correction: 0.,
+            bound: f64::INFINITY,
         }
     }
 
-    fn record(self, m: &Mesh, cells: &mut [Cell], budget: &mut Budget, s: f64, volume: f64) {
+    fn record(
+        self,
+        m: &Mesh,
+        cells: &mut [Cell],
+        budget: &mut Budget,
+        s: f64,
+        volume: f64,
+        missing: usize,
+    ) -> Result<(f64, f64), Error> {
+        let applied = self.applied(m.nu, s)?;
+        budget.limited_edges[missing] += usize::from(applied.limited);
         let loss = volume * s * s;
-        budget.bulk.add(self.mu * loss);
+        budget.bulk.add(applied.viscosity * loss);
         budget.molecular.add(m.nu * loss);
         // Each incident cell supplies one quarter of its own volume.
         // A repeated pair on a half-edge is counted with half weight.
         let share = if self.section.is_some() { 0.125 } else { 0.25 };
         for i in self.cells {
             let c = &mut cells[i];
-            c.strain2 += share * self.mu / (m.nu + c.nu_t) * s * s;
+            // Attenuate only the modeled work. The harmonic shares sum
+            // to (mu - nu) before this factor, even on a graded row.
+            c.strain2 += share * self.mu / (m.nu + c.nu_t) * s * s * applied.retained;
         }
+        Ok((applied.stress, applied.eddy))
     }
 
     fn transfer(
@@ -216,6 +235,7 @@ impl Edge {
 struct Update<'a> {
     m: &'a Mesh,
     old: &'a Velocity,
+    energy: &'a [f64],
     v: &'a mut Velocity,
     cells: &'a mut [Cell],
     budget: Budget,
@@ -229,12 +249,13 @@ impl Update<'_> {
     fn edge(&self, p: [usize; 3], t: usize, b: usize) -> Edge {
         let mut edge = Edge::new(self.m, self.cells, self.old, p, t, b);
         if let Some(data) = self.corrections {
-            edge.correction = coupled::edge(self.m, data, edge.cells, 3 - t - b);
+            (edge.correction, edge.bound) =
+                coupled::edge(self.m, data, self.energy, edge.cells, 3 - t - b);
         }
         edge
     }
 
-    fn horizontal(&mut self, j: usize, k: usize) {
+    fn horizontal(&mut self, j: usize, k: usize) -> Result<(), Error> {
         let m = self.m;
         let h = m.h[j];
         for i in 0..m.nx {
@@ -287,20 +308,19 @@ impl Update<'_> {
             let [l, r] =
                 [(k + m.nz - 1) % m.nz, k].map(|z| m.grid.face_unchecked(Axis::X, [i, j, z]));
             let s = (self.old[0][r] - self.old[0][l]) / m.dz + e.cross;
-            let stress = e.mu * s + e.correction;
             let width = if e.section.is_some() {
                 0.5 * m.dx
             } else {
                 m.dx
             };
             let volume = width * m.dz * h;
+            let (stress, _) = e.record(m, self.cells, &mut self.budget, s, volume, 1)?;
             if self.corrections.is_some() {
                 self.budget.exchange.add(e.correction, volume, s, s);
                 if i == 0 {
                     self.budget.exchange.inlet.add(volume * stress * s);
                 }
             }
-            e.record(m, self.cells, &mut self.budget, s, volume);
             if i != 0 && l != r {
                 self.v[0][l] += self.dt * stress / m.dz;
                 self.v[0][r] -= self.dt * stress / m.dz;
@@ -314,6 +334,7 @@ impl Update<'_> {
                 &mut self.budget,
             );
         }
+        Ok(())
     }
 
     fn tangent(&mut self, t: usize, i: usize, k: usize, line: &mut Line) -> Result<(), Error> {
@@ -355,6 +376,9 @@ impl Update<'_> {
         if !fixed {
             if coupled {
                 line.solve(floor, m.ny)?;
+                if self.corrections.is_some() {
+                    line.limit_shear(m, floor)?;
+                }
             }
             for j in floor..m.ny {
                 self.v[t][face(j)] = if coupled {
@@ -394,8 +418,8 @@ impl Update<'_> {
                 let d = m.spacing_y(j);
                 let du = (self.v[t][face(j)] - self.v[t][face(j - 1)]) / d;
                 let s = du + edge.cross;
-                edge.record(m, self.cells, &mut self.budget, s, area * d);
-                let stress = edge.mu * s + edge.correction;
+                let (stress, eddy) =
+                    edge.record(m, self.cells, &mut self.budget, s, area * d, 2 - t)?;
                 if self.corrections.is_some() {
                     let old = (self.old[t][face(j)] - self.old[t][face(j - 1)]) / d + edge.cross;
                     self.budget.exchange.add(edge.correction, area * d, old, s);
@@ -409,7 +433,7 @@ impl Update<'_> {
                             m,
                             [i, j, k],
                             [du, edge.cross],
-                            edge.mu,
+                            eddy,
                             edge.correction,
                             stress,
                         )?;
@@ -533,7 +557,7 @@ impl Line {
 }
 
 pub(super) struct Interval<'a, 'w> {
-    pub old: &'a Velocity,
+    pub old: &'a Fields,
     pub dt: f64,
     pub donor_courant: f64,
     pub corrections: Option<&'a [Correction]>,
@@ -570,7 +594,8 @@ pub(super) fn apply(
     }
     let mut step = Update {
         m,
-        old,
+        old: &old.velocity,
+        energy: &old.q[0],
         v: output.velocity,
         shear: output.shear,
         balance: output.balance,
@@ -592,7 +617,7 @@ pub(super) fn apply(
             if cancelled() {
                 return Err(Error::Cancelled);
             }
-            step.horizontal(j, k);
+            step.horizontal(j, k)?;
         }
     }
     if let Some(a) = &mut audit {

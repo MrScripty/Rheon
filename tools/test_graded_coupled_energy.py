@@ -55,6 +55,37 @@ class WorkChecks(unittest.TestCase):
         )
         return energy.check(self.run)
 
+    def test_spanwise_inlet_at_rest_requires_its_predicted_axial_variance(self):
+        from test_graded_growth_compare import LIP, NY, history
+
+        history(self.run, planes=4, modulation=0.02)
+        for row in self.rows:
+            row["cells"] = 4 * (36 * NY - 8 * LIP)
+        self.assertEqual(len(self.check(self.rows)), 6)
+        path = self.run / "transport.csv"
+        with path.open(newline="") as stream:
+            header, *data = csv.reader(stream)
+        # A zero RMS is internally consistent but contradicts the inlet.
+        data[0][-4:] = ["0"] * 4
+        write(path, ",".join(header), data)
+        with self.assertRaisesRegex(ValueError, "initial transport"):
+            self.check(self.rows)
+
+    def test_edge_counts_require_known_layout_and_valid_row_counts(self):
+        self.assertNotIn("limited_xy", energy.summary(self.check(self.rows)))
+        for counts in ((4, 2, 1), (-1, 0, 0), (1, 2.5, 3), (0, 0, 1000000), (0, 1)):
+            write(
+                self.run / "coupled.csv",
+                energy.EDGE_HEADER,
+                ([r[k] for k in energy.KEYS] + list(counts) for r in self.rows),
+            )
+            if counts == (4, 2, 1):
+                result = energy.summary(energy.check(self.run))
+                self.assertEqual([result[k] for k in energy.EDGE_FIELDS], [24, 12, 6])
+            else:
+                with self.assertRaises(ValueError):
+                    energy.check(self.run)
+
     def test_signed_work_and_limiter(self):
         summary = energy.summary(self.check(self.rows))
         self.assertEqual(summary["steps"], 6)

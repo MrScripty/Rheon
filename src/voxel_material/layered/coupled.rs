@@ -16,6 +16,9 @@ pub struct QuadraticReport {
     pub cells: usize,
     /// Cells with a reduced turbulent viscosity for stress and production.
     pub limited_cells: usize,
+    /// Mixed stress rows limited by the edge energy bound. Indexed by
+    /// missing axis in YZ, XZ, XY order. Each periodic row counts once.
+    pub limited_edges: [usize; 3],
     /// Smallest retained fraction of the turbulent deviator.
     pub min_scale: f64,
     /// Signed work removed by the commutator on old MAC velocities.
@@ -170,14 +173,25 @@ impl Correction {
 
 // The edge receives a quarter of each cell volume. At an end the two
 // repeated index pairs each receive an eighth. Normalize by edge volume.
-pub(super) fn edge(m: &Mesh, data: &[Correction], ids: [usize; 4], missing: usize) -> f64 {
-    let [a, b, c, d] = ids.map(|i| data[i].shear[missing]);
-    if missing == 1 {
-        return 0.25 * (a + b + c + d);
-    }
-    let height = |i: usize| m.h[(i / m.nx) % m.ny];
-    let (lo, hi) = (height(ids[0]), height(ids[2]));
-    0.5 * (lo * (a + b) + hi * (c + d)) / (lo + hi)
+pub(super) fn edge(
+    m: &Mesh,
+    data: &[Correction],
+    energy: &[f64],
+    ids: [usize; 4],
+    missing: usize,
+) -> (f64, f64) {
+    let average = |[a, b, c, d]: [f64; 4]| {
+        if missing == 1 {
+            return 0.25 * (a + b + c + d);
+        }
+        let height = |i: usize| m.h[(i / m.nx) % m.ny];
+        let (lo, hi) = (height(ids[0]), height(ids[2]));
+        0.5 * (lo * (a + b) + hi * (c + d)) / (lo + hi)
+    };
+    (
+        average(ids.map(|i| data[i].shear[missing])),
+        average(ids.map(|i| energy[i])),
+    )
 }
 
 pub(super) struct Limits {

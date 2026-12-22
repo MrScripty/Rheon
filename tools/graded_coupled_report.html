@@ -70,7 +70,22 @@ tbody th {font-weight:500}
 summary {cursor:pointer; font-size:14px; font-weight:670}
 .scroll {overflow:auto}
 #profileTable th {white-space:nowrap}
-#profileTable th:first-child {position:sticky; left:0; background:#f0f5f6; padding-left:7px}
+.scroll th:first-child {position:sticky; left:0; background:#f0f5f6; padding-left:7px; white-space:nowrap}
+#regionHeight {min-width:150px}
+#regionStatus {margin-top:12px; font-weight:650; font-size:14px}
+#regionTable {table-layout:fixed; min-width:950px; text-align:center}
+#regionTable th {vertical-align:bottom}
+#regionTable th:first-child {width:72px}
+#regionTable td,#regionTable th:last-child {padding-inline:6px}
+#regionTable tbody tr:last-child > * {font-weight:700; border-top:2px solid #aabdca}
+#regionTable td {background:linear-gradient(#aabdca,#aabdca) center bottom 3px/1px 8px no-repeat}
+#regionTable td::after {content:""; display:block; height:3px; margin:4px 0 0 50%;
+  width:var(--bar); background:#307599}
+#regionTable td.negative::after {transform:translateX(-100%); background:#8b557a}
+#regionHint {display:none}
+@media screen and (max-width:1043px) {
+  #regionHint {display:block; font-size:13px; color:var(--muted)}
+}
 footer {padding-bottom:22px}
 footer p+p {margin-top:5px}
 @media(max-width:980px) {
@@ -104,6 +119,8 @@ footer p+p {margin-top:5px}
   .wrap {width:100%}
   header,header p,body,.brand span {background:white; color:var(--ink)}
   .card,figure {break-inside:avoid}
+  #regionTable {min-width:0; font-size:9px}
+  #regionTable td,#regionTable th {padding-inline:1px}
   button {display:none}
 }
 </style>
@@ -189,8 +206,38 @@ footer p+p {margin-top:5px}
       </table>
     </div>
   </details>
+  <section id="regions" class="card" aria-labelledby="regionTitle" hidden>
+    <div class="heading">
+      <h2 id="regionTitle">Streamwise momentum by region</h2>
+      <label>Top face (y/H)<select id="regionHeight"></select></label>
+    </div>
+    <p>Each region extends from the floor to the selected face. Values show QCR2000 minus linear.
+      A positive contribution adds more downstream momentum or removes less.</p>
+    <p id="regionStatus" role="status"></p>
+    <p id="regionHint">Scroll across for all eight columns.</p>
+    <div class="scroll" role="region" aria-label="Momentum differences by downstream interval" tabindex="0">
+      <table id="regionTable" aria-labelledby="regionStatus" aria-describedby="regionNote">
+        <thead><tr>
+          <th scope="col">x/H</th>
+          <th scope="col" data-term="pressure_pa">Modified<br>pressure</th>
+          <th scope="col" data-term="advective_pa">End<br>advection</th>
+          <th scope="col" data-term="normal_pa">Normal<br>stress</th>
+          <th scope="col" data-term="top_advection_pa">Top<br>advection</th>
+          <th scope="col" data-term="top_modeled_pa">Top modeled<br>shear</th>
+          <th scope="col" data-term="top_molecular_pa">Top molecular<br>shear</th>
+          <th scope="col" data-term="wall_pa">Floor<br>shear</th>
+          <th scope="col" data-term="storage_pa">Storage<br>rate</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p class="note" id="regionNote">The first three terms combine the upstream and downstream faces.
+      The seven contributions sum to the storage rate before rounding.
+      Each impulse is divided by the region’s top area and the window duration.
+      The last row covers the full interval. Bars share one scale, left for negative and right for positive.</p>
+  </section>
   <footer>
-    <p>Each law advances the entire flow on identical time steps. Means use the 40 whole seconds after the start of the window, including its end. The layer counts give the number below and above the lip.</p>
+    <p>Each law advances the entire flow on identical time steps. Profile means use the 40 whole seconds after the start of the window, including its end. The layer counts give the number below and above the lip.</p>
     <p>Velocity and shear errors pool 179 measured locations. Shear compares the applied turbulent stress with −ρ⟨u′v′⟩ and excludes molecular stress. Both wall pressure coefficients use the floor tap 11 H downstream as the datum.</p>
     <p>H = 1 m · Reference speed = 1 m/s · Density = 1 kg/m³ · 1 mPa = 0.001 Pa. This benchmark does not establish the accuracy of loads on CAD parts.</p>
   </footer>
@@ -307,6 +354,28 @@ function table(id, rows) {
     });
   }
 }
+function regionalBudget(w) {
+  const control = el("regionHeight"), panel = el("regions");
+  panel.hidden = !w.regions;
+  if (panel.hidden) return;
+  const selected = Number(control.value);
+  const height = y => Number(y.toFixed(6));
+  control.replaceChildren(...w.regions.map(r => new Option(height(r.y), r.y)));
+  const region = w.regions.find(r => r.y === selected) || w.regions.find(r => r.y === 0.5) || w.regions[0];
+  control.value = region.y;
+  el("regionStatus").textContent = "Difference (mPa) · y/H = "+height(region.y)+" · "+w.start+"–"+w.end+" s";
+  const grid = el("regionTable");
+  const keys = Array.from(grid.querySelectorAll("[data-term]"), th => th.dataset.term);
+  const rows = region.segments.map(s => keys.map(key => 1000*s[key]));
+  const peak = Math.max(...rows.flat().map(Math.abs));
+  const signed = n => (n > 0 ? "+" : "") + (n && Math.abs(n) < .001 ? n.toExponential(1) : n.toFixed(3));
+  table("regionTable", region.segments.map((s,i) => [s.x0+"–"+s.x1, ...rows[i].map(signed)]));
+  rows.forEach((values,i) => values.forEach((value,j) => {
+    const cell = grid.tBodies[0].rows[i].cells[j+1];
+    cell.style.setProperty("--bar",(peak ? 50*Math.abs(value)/peak : 0)+"%");
+    cell.classList.toggle("negative",value < 0);
+  }));
+}
 function draw() {
   const run = data.cases.find(c => c.case===el("case").value);
   el("settings").textContent = run.label;
@@ -325,17 +394,19 @@ function draw() {
   table("profileTable", station.points.map(p=>[p.y,...plots.flatMap(([,key,,,scale]) =>
     ["measured",...laws].map(law=>(scale*p[law][key]).toFixed(5))
   )]));
+  regionalBudget(w);
 }
 function reset() {
   el("case").value = initial.case;
   el("window").value = "80-120";
   el("station").value = "4";
+  el("regionHeight").value = "0.5";
   draw();
 }
 for (const c of data.cases) el("case").add(new Option(c.label,c.case));
 for (const w of initial.windows) el("window").add(new Option(w.start+"–"+w.end+" s",w.start+"-"+w.end));
 for (const s of initial.windows[0].stations) el("station").add(new Option(s.x===0?"Step lip":s.x+" H downstream",s.x));
-for (const id of ["case","window","station"]) el(id).addEventListener("change",draw);
+for (const id of ["case","window","station","regionHeight"]) el(id).addEventListener("change",draw);
 el("reset").addEventListener("click",reset);
 reset();
 </script>
