@@ -276,7 +276,14 @@ impl WallStrips {
                     |x, y| viscous_value(x * y),
                 )?;
             }
-            totals.add(s, wall, a, force, Some(distance));
+            totals.add(
+                s,
+                wall,
+                s.liquid_fraction[wall.cell],
+                a,
+                force,
+                Some(distance),
+            );
         }
         report.cut_wall_shear = totals.report();
         Ok(())

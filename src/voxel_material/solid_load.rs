@@ -119,12 +119,21 @@ fn pressure_slopes(
     Ok(())
 }
 
+// Mean pressure and its first central moment per unit wall area.
 pub(super) fn cut_pressure(
     state: &VoxelMaterialState,
     geometry: &crate::CutCellGeometry,
     wall: &crate::CutCellWall,
 ) -> Result<(f64, [f64; 3]), VoxelMaterialError> {
-    pressure_at(&state.pressure, geometry, wall)
+    let (mut pressure, gradient) = pressure_at(&state.pressure, geometry, wall)?;
+    let mut moment = [0.; 3];
+    for (entry, row) in moment.iter_mut().zip(wall.covariance_m2()) {
+        *entry = super::sum_checked(row.into_iter().zip(gradient).map(|(a, g)| multiply(a, g)))?;
+    }
+    if let Some(layer) = state.pressure_layer {
+        layer.wall(state, wall, &mut pressure, &mut moment)?;
+    }
+    Ok((pressure, moment))
 }
 
 fn pressure_at(
@@ -225,19 +234,17 @@ pub(crate) fn solid_load(
     };
     let grid = &state.grid;
     let center_m = solid.center(grid);
+    let mut world_center = center_m;
+    if let Some(frame) = state.solid_frame() {
+        for (coordinate, shift) in world_center.iter_mut().zip(frame.translation_m) {
+            *coordinate = checked(*coordinate + shift)?;
+        }
+    }
     let mut pressure = ForceTorque::default();
     if let Some(geometry) = state.cut_cell_geometry() {
         for wall in geometry.walls() {
-            let (p, gradient) = cut_pressure(state, geometry, wall)?;
+            let (p, moment) = cut_pressure(state, geometry, wall)?;
             let arm = std::array::from_fn(|d| wall.centroid_m[d] - center_m[d]);
-            // The centroid integrates linear pressure exactly for force.
-            // Moment also includes the quadratic term
-            // -(covariance * grad p) x (area * normal).
-            let mut moment = [0.0; 3];
-            for (entry, row) in moment.iter_mut().zip(wall.covariance_m2()) {
-                *entry =
-                    super::sum_checked(row.into_iter().zip(gradient).map(|(a, g)| multiply(a, g)))?;
-            }
             for axis in Axis::ALL {
                 let d = axis.index();
                 pressure.apply(axis, multiply(-p, wall.area_vector_m2[d])?, arm)?;
@@ -250,7 +257,7 @@ pub(crate) fn solid_load(
             }
         }
         return Ok(Some(SolidLoad {
-            center_m,
+            center_m: world_center,
             pressure,
             viscosity,
         }));
@@ -269,12 +276,6 @@ pub(crate) fn solid_load(
             std::array::from_fn(|a| position[a] - center_m[a]),
         )
     })?;
-    let mut world_center = center_m;
-    if let Some(frame) = state.solid_frame() {
-        for (coordinate, shift) in world_center.iter_mut().zip(frame.translation_m) {
-            *coordinate = checked(*coordinate + shift)?;
-        }
-    }
     Ok(Some(SolidLoad {
         center_m: world_center,
         pressure,

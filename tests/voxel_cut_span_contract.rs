@@ -3,9 +3,10 @@
 use rheon::{
     Axis, CollisionMesh, CutCellGeometry, GridGeometry, MeshPolicy, PressureSettings,
     voxel_material::{
-        Inflow, MaterialPair, MaterialProjectionWorkspace, MaterialProperties, MomentumTransport,
-        OpenBoundaries, OpenFace, PressureBackend, RefinedCutCells, VoxelMaterialConfig,
-        VoxelMaterialError, VoxelMaterialPhysics, VoxelMaterialSimulation as Simulation,
+        GeometricTank, Inflow, MaterialPair, MaterialProjectionWorkspace, MaterialProperties,
+        MomentumTransport, OpenBoundaries, OpenFace, PressureBackend, RefinedCutCells,
+        VoxelMaterialConfig, VoxelMaterialError, VoxelMaterialPhysics,
+        VoxelMaterialSimulation as Simulation,
     },
 };
 
@@ -52,6 +53,57 @@ fn prism(flow: usize) -> CutCellGeometry {
     }
     let mesh = CollisionMesh::new(vertices, faces, MeshPolicy::ConvexSolid).unwrap();
     CutCellGeometry::from_periodic_prism(&grid, &mesh, AXES[(flow + 2) % 3], LIMIT).unwrap()
+}
+
+#[test]
+fn geometric_front_advances_by_the_same_distance_in_partial_and_full_columns() {
+    let cut = prism(0);
+    let grid = cut.geometry();
+    let plane = grid.counts()[0] * grid.counts()[1];
+    let profile = [0.5, 0., 0., 0.5, 1.];
+    let f: Vec<_> = (0..grid.cell_len()).map(|i| profile[i / plane]).collect();
+    let fluid = |rho| MaterialProperties::new(rho, 0.).unwrap();
+    let sim = Simulation::new_with_cut_cells(
+        grid.clone(),
+        MaterialPair::new(fluid(998.), fluid(1.2)),
+        &f,
+        VoxelMaterialConfig {
+            pressure: SETTINGS,
+            gravity: [0., 0., 1.25],
+            memory_limit: LIMIT,
+        },
+        VoxelMaterialPhysics {
+            periodic_axes: [false, false, true],
+            ..Default::default()
+        },
+        PressureBackend::Multigrid,
+        &cut,
+    )
+    .unwrap();
+    let mut tank = GeometricTank::new(sim).unwrap();
+    let total = cut.fluid_volumes().iter().sum::<f64>();
+    assert!(
+        cut.fluid_volumes()
+            .iter()
+            .any(|&v| v > 0. && v < grid.cell_volume())
+    );
+    // Uniform inviscid acceleration in the periodic span. Transport
+    // samples the old velocity. The slab straddles the seam and neither
+    // end runs out of its upwind phase in these three intervals.
+    for displacement in [0., 0.0625, 0.1875] {
+        let r = tank.step(0.1, |_| false).unwrap();
+        assert_eq!(r.dt, 0.1);
+        assert!((r.transport.phase_volumes[0] - 0.4 * total).abs() < 1e-12);
+        assert!((r.transport.phase_volumes[1] - 0.6 * total).abs() < 1e-12);
+        let exact = [0.5 + displacement, 0., 0., 0.5 - displacement, 1.];
+        for (i, &f) in tank.state().liquid_fraction().iter().enumerate() {
+            if cut.fluid_volumes()[i] == 0. {
+                assert_eq!(f, 0.);
+            } else {
+                assert!((f - exact[i / plane]).abs() < 1e-10, "cell {i}, F={f}");
+            }
+        }
+    }
 }
 
 fn simulation(

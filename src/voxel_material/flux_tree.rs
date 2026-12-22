@@ -1,5 +1,25 @@
 use super::{VoxelMaterialError, check_limit, coordinate};
-use crate::{Axis, GridGeometry, solid_mask::SolidView};
+use crate::{Axis, CutCellGeometry, GridGeometry, solid_mask::SolidView};
+
+#[derive(Clone, Copy)]
+struct Connections<'a> {
+    solid: SolidView<'a>,
+    next: Option<&'a CutCellGeometry>,
+}
+
+impl Connections<'_> {
+    fn full(self, grid: &GridGeometry, i: usize) -> bool {
+        let full = |cut: &CutCellGeometry| cut.fluid_volumes()[i] == grid.cell_volume();
+        !matches!(self.solid, SolidView::Cut(cut) if !full(cut)) && self.next.is_none_or(full)
+    }
+
+    fn blocked(self, axis: Axis, p: [usize; 3]) -> bool {
+        self.solid.blocks_face(axis, p)
+            && self.next.is_none_or(|cut| {
+                cut.open_areas(axis)[cut.geometry().face_unchecked(axis, p)] == 0.
+            })
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct FluxTreeCell {
@@ -31,6 +51,54 @@ impl FluxTree {
         sink: Option<(Axis, usize)>,
         limit: usize,
     ) -> Result<Self, VoxelMaterialError> {
+        Self::build(
+            grid,
+            Connections { solid, next: None },
+            &[],
+            fluid_count,
+            sink,
+            limit,
+        )
+    }
+
+    /// Include every cell holding fluid at either end of a moving
+    /// interval. A face can open or close before the next projection.
+    pub fn swept(
+        old: &CutCellGeometry,
+        next: &CutCellGeometry,
+        separated: &[usize],
+        sink: Option<(Axis, usize)>,
+        limit: usize,
+    ) -> Result<Self, VoxelMaterialError> {
+        let count = old
+            .fluid_volumes()
+            .iter()
+            .zip(next.fluid_volumes())
+            .enumerate()
+            .filter(|&(i, (a, b))| (*a > 0. || *b > 0.) && separated.binary_search(&i).is_err())
+            .count();
+        Self::build(
+            old.geometry(),
+            Connections {
+                solid: SolidView::Cut(old),
+                next: Some(next),
+            },
+            separated,
+            count,
+            sink,
+            limit,
+        )
+    }
+
+    fn build(
+        grid: &GridGeometry,
+        connections: Connections<'_>,
+        separated: &[usize],
+        fluid_count: usize,
+        sink: Option<(Axis, usize)>,
+        limit: usize,
+    ) -> Result<Self, VoxelMaterialError> {
+        let solid = connections.solid;
         let counts = grid.counts();
         check_limit(Self::minimum_payload(fluid_count) + grid.cell_len(), limit)?;
         let mut cells = Vec::new();
@@ -42,6 +110,11 @@ impl FluxTree {
             .try_reserve_exact(grid.cell_len())
             .map_err(|_| VoxelMaterialError::AllocationFailed)?;
         visited.resize(grid.cell_len(), false);
+        // Fragment rows drain separately to a genuine fluid neighbor.
+        // Keep the bulk tree off those cells and their subfaces.
+        for &i in separated {
+            visited[i] = true;
+        }
         check_limit(
             cells.capacity() * size_of::<FluxTreeCell>() + visited.capacity(),
             limit,
@@ -87,7 +160,7 @@ impl FluxTree {
                 for i in first..level_end {
                     append_children(
                         grid,
-                        solid,
+                        connections,
                         &mut visited,
                         &mut cells,
                         i,
@@ -119,7 +192,7 @@ impl FluxTree {
 
 fn append_children(
     grid: &GridGeometry,
-    solid: SolidView<'_>,
+    connections: Connections<'_>,
     visited: &mut [bool],
     cells: &mut Vec<FluxTreeCell>,
     parent: usize,
@@ -140,15 +213,12 @@ fn append_children(
             let mut neighbor = cell;
             neighbor[d] = if high { cell[d] + 1 } else { cell[d] - 1 };
             let index = grid.cell_unchecked(neighbor);
-            if full_only
-                && let SolidView::Cut(cut) = solid
-                && cut.fluid_volumes()[index] != grid.cell_volume()
-            {
+            if full_only && !connections.full(grid, index) {
                 continue;
             }
             // A cut can close an entire face even if both cells retain fluid.
             let face = if high { neighbor } else { cell };
-            if !visited[index] && !solid.blocks_face(axis, face) {
+            if !visited[index] && !connections.blocked(axis, face) {
                 visited[index] = true;
                 cells.push(FluxTreeCell {
                     index: index as u32,

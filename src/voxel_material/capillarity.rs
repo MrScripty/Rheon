@@ -2,7 +2,7 @@
 
 use super::{
     MaterialPair, VoxelMaterialError, VoxelMaterialState, allocate, capacity, check_limit, checked,
-    coordinate, divide, multiply, payload,
+    coordinate, divide, finite, multiply, payload,
 };
 use crate::{Axis, GridGeometry, periodic::PeriodicAxes, solid_mask::SolidView};
 use std::{f64::consts::PI, mem::size_of};
@@ -157,10 +157,23 @@ impl SurfaceTensionWorkspace {
         &mut self,
         state: &mut VoxelMaterialState,
         dt: f64,
+        geometric: bool,
         mut cancel: impl FnMut() -> bool,
     ) -> Result<(), VoxelMaterialError> {
+        // A plane-invariant interface has the same curvature next to a
+        // neutral slip end as in the interior. Switching to the filtered
+        // fallback only on those two ends drives a spurious transverse flow.
+        // Keep the original stencil for recorded donor simulations.
+        let mut spans = [false; 3];
+        if geometric {
+            spans = state.tank_spans(state.velocity.each_ref().map(Vec::as_slice));
+            for (span, angles) in spans.iter_mut().zip(self.wall_contact_angles.0) {
+                *span &= angles == [None; 2];
+            }
+        }
         let stencil = InterfaceStencil {
             grid: &state.grid,
+            spans,
             periodic: state.periodic,
             solid: state.solid(),
             walls: (!self.wall_contact_angles.is_empty()).then(|| {
@@ -176,7 +189,7 @@ impl SurfaceTensionWorkspace {
         let periodic = state.periodic;
         let fraction = &state.liquid_fraction;
         let h = grid.spacing();
-        self.estimate(&stencil, fraction, &mut cancel)?;
+        self.estimate(&stencil, fraction, geometric, &mut cancel)?;
         for axis in Axis::ALL {
             let d = axis.index();
             let [nx, ny, nz] = grid.face_counts(axis);
@@ -209,11 +222,26 @@ impl SurfaceTensionWorkspace {
                         // Same face density and denominator as pressure correction.
                         let rho = 0.5 * state.materials.density(fraction[left])
                             + 0.5 * state.materials.density(fraction[right]);
-                        let pressure_jump = multiply(multiply(self.coefficient, curvature)?, jump)?;
-                        let acceleration = divide(pressure_jump, multiply(rho, h[d])?)?;
+                        let denominator = multiply(rho, h[d])?;
+                        let delta = if geometric {
+                            // A fully discharged film can leave an extremely
+                            // small fraction gradient. Keep gradual underflow
+                            // through the force calculation. As in momentum
+                            // transport, only normal or zero velocity updates
+                            // enter the next stage. The fractions are intact.
+                            let impulse =
+                                finite(dt * (self.coefficient * curvature * jump / denominator))?;
+                            if impulse.is_subnormal() {
+                                continue;
+                            }
+                            impulse
+                        } else {
+                            let pressure_jump =
+                                multiply(multiply(self.coefficient, curvature)?, jump)?;
+                            multiply(dt, divide(pressure_jump, denominator)?)?
+                        };
                         let i = grid.face_unchecked(axis, p);
-                        state.velocity[d][i] =
-                            checked(state.velocity[d][i] + multiply(dt, acceleration)?)?;
+                        state.velocity[d][i] = checked(state.velocity[d][i] + delta)?;
                     }
                 }
             }
@@ -226,6 +254,7 @@ impl SurfaceTensionWorkspace {
         &mut self,
         stencil: &InterfaceStencil<'_>,
         fraction: &[f64],
+        geometric: bool,
         mut cancel: impl FnMut() -> bool,
     ) -> Result<(), VoxelMaterialError> {
         let n = stencil.grid.cell_len();
@@ -244,6 +273,13 @@ impl SurfaceTensionWorkspace {
             }
             std::mem::swap(&mut self.scratch, &mut self.smooth);
         }
+        let check = |value| {
+            if geometric {
+                finite(value)
+            } else {
+                checked(value)
+            }
+        };
         for i in 0..n {
             if i.is_multiple_of(row) && cancel() {
                 return Err(VoxelMaterialError::Cancelled);
@@ -254,12 +290,20 @@ impl SurfaceTensionWorkspace {
                 let hi = self.smooth[stencil.index_at(p, d, 1)];
                 0.5 * (hi - lo) / h[d]
             });
-            let norm = checked(gradient[0].hypot(gradient[1]).hypot(gradient[2]))?;
+            let norm = check(gradient[0].hypot(gradient[1]).hypot(gradient[2]))?;
+            // Normalize in scaled coordinates when the length itself
+            // has insufficient significant bits for a relative quotient.
+            let (gradient, norm) = if norm.is_subnormal() {
+                let v = gradient.map(|x| x / f64::MIN_POSITIVE);
+                (v, v[0].hypot(v[1]).hypot(v[2]))
+            } else {
+                (gradient, norm)
+            };
             for (field, value) in self.normal.iter_mut().zip(gradient) {
                 field[i] = if norm == 0.0 {
                     0.0
                 } else {
-                    checked(value / norm)?
+                    check(value / norm)?
                 };
             }
         }
@@ -286,7 +330,7 @@ impl SurfaceTensionWorkspace {
             if self.height_curvature[i].is_some() {
                 continue;
             }
-            self.scratch[i] = checked(
+            self.scratch[i] = check(
                 -(0..3)
                     .map(|d| {
                         let lo = self.normal[d][stencil.index_at(p, d, -1)];
@@ -311,6 +355,7 @@ impl SurfaceTensionWorkspace {
 
 struct InterfaceStencil<'a> {
     grid: &'a GridGeometry,
+    spans: [bool; 3],
     periodic: PeriodicAxes,
     solid: Option<SolidView<'a>>,
     walls: Option<[[Option<ContactWall>; 2]; 3]>,
@@ -378,7 +423,7 @@ impl InterfaceStencil<'_> {
             return Ok(None);
         }
         for (axis, span) in [(vertical, radius), (u, 1), (v, 1)] {
-            if axis == v && contact.is_some() {
+            if (axis == v && contact.is_some()) || (axis != vertical && self.spans[axis]) {
                 continue;
             }
             if !self.periodic.0[axis] && (p[axis] < span || p[axis] + span >= counts[axis]) {
@@ -393,9 +438,8 @@ impl InterfaceStencil<'_> {
                 continue;
             }
             for (i, height) in row.iter_mut().enumerate() {
-                let mut q = p;
-                q[u] = (p[u] + counts[u] + i - 1) % counts[u];
-                q[v] = (p[v] + counts[v] + j - 1) % counts[v];
+                let q = self.coordinate_at(p, u, i as isize - 1);
+                let q = self.coordinate_at(q, v, j as isize - 1);
                 let mut previous = if rising { 0.0 } else { 1.0 };
                 let mut sum = 0.0;
                 for offset in -HEIGHT_RADIUS..=HEIGHT_RADIUS {
@@ -461,6 +505,7 @@ mod tests {
             let vertical = (v + 2) % 3;
             let stencil = InterfaceStencil {
                 grid: &grid,
+                spans: [false; 3],
                 periodic: PeriodicAxes::default(),
                 solid: None,
                 walls: None,

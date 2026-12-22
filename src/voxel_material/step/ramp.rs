@@ -23,6 +23,25 @@ pub(super) struct InletRamp {
 pub struct OscillatingInlet(Simulation);
 
 impl OscillatingInlet {
+    /// Use bounded geometric transport on the same integrated velocity
+    /// history as [Self::new], including material from either reservoir
+    /// during reversals. Requires an isothermal immiscible simulation
+    /// with host donor momentum as in [super::GeometricTank::new].
+    pub fn with_geometric_phase(sim: Simulation, period_s: f64) -> Result<Self, Error> {
+        let mut run = Self::new(sim, period_s)?;
+        run.0.configure_geometric_transport()?;
+        Ok(run)
+    }
+
+    /// Integrated inlet history as in [Self::with_geometric_phase], with
+    /// [super::GeometricTank::with_interface_substeps] to let a thin
+    /// layer leave a cell in a single step, including during reversal.
+    pub fn with_interface_substeps(sim: Simulation, period_s: f64) -> Result<Self, Error> {
+        let mut run = Self::with_geometric_phase(sim, period_s)?;
+        run.0.configure_interface_substeps()?;
+        Ok(run)
+    }
+
     /// As in [Self::new], with a compressive minmod fraction trace along
     /// the duct to reduce smearing of a reversing liquid plug. Only for
     /// isothermal immiscible flow. The pressure and inlet boundary faces

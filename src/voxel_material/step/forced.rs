@@ -5,7 +5,10 @@ use super::{
     VoxelMaterialStage as Stage, VoxelMaterialState as State, VoxelMaterialStepReport as Step,
     face_mass,
 };
-use crate::voxel_material::{ChannelEddyViscosity, acceleration};
+use crate::voxel_material::{
+    ChannelEddyViscosity, GasTagReport, acceleration,
+    transport::{GasTag, InterfaceFaces, WallPlanes},
+};
 pub(super) use channel::ChannelDrive;
 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
 pub(super) use channel::channel_change;
@@ -17,7 +20,7 @@ pub struct ForcedCutReport {
     pub step: Step,
     /// Impulse on free fluid velocities, world XYZ in N·s.
     pub impulse_ns: [f64; 3],
-    /// Impulse times the mean of the two speeds bracketing the source, J.
+    /// Impulse times the mean of the two grid-frame speeds bracketing the source, J.
     pub work_j: f64,
 }
 
@@ -30,27 +33,192 @@ pub struct ForcedCutSimulation {
     eddy: Option<ChannelEddyViscosity>,
 }
 
-/// Sealed isothermal tank with bounded geometric volume-of-fluid transport.
-/// The optional floor block occupies whole cells. Acceleration fields act on
-/// mixture mass and do not impose an impermeable moving boundary. This owner
-/// keeps both the transport choice and external forcing out of donor replays.
+/// Isothermal immiscible flow with bounded geometric volume-of-fluid transport.
+/// Use solid geometry and solid motion on the input simulation for an
+/// impermeable body. Optional face acceleration acts on mixture mass.
+/// This owner keeps the transport choice and external forcing out of donor replays.
 pub struct GeometricTank(ForcedCutSimulation);
 
-impl GeometricTank {
-    /// Adopt a fresh, nonperiodic tank with host phase and donor momentum,
-    /// no capillarity or species diffusion, and at most a fixed floor block.
-    pub fn new(sim: Simulation) -> Result<Self, Error> {
-        if sim.state.periodic_axes().contains(&true)
-            || (sim.state.solid().is_some() && sim.state.floor_block_bounds().is_none())
-            || sim.uses_cuda_momentum()
-            || sim.momentum_transport() != MomentumTransport::DonorCell
+impl Simulation {
+    pub(super) fn configure_gas_tag(
+        &mut self,
+        initial: &[f64],
+        inflow: [[f64; 2]; 3],
+    ) -> Result<(), Error> {
+        if self.state.generation() != 0 || self.transport.gas_tag.is_some() {
+            return Err(Error::InvalidSettings);
+        }
+        let (tag, total) = GasTag::new(
+            &self.state,
+            initial,
+            inflow,
+            self.allocated_bytes,
+            self.config.memory_limit,
+        )?;
+        self.allocated_bytes = total;
+        self.transport.gas_tag = Some(tag);
+        Ok(())
+    }
+
+    // The owning adapter selects PLIC before the first step. Cut-cell
+    // local transport uses the same scratch arrays for its donor means
+    // as PLIC needs for face traces.
+    pub(super) fn configure_geometric_transport(&mut self) -> Result<(), Error> {
+        if self.state.generation() != 0
+            || self.state.refinement_axes().contains(&true)
+            || self.state.developed_axis.is_some()
+            || self.thermal.is_some()
+            || self.transport.diffusion.is_some()
+            || self.transport.local.is_some()
+            || self.uses_cuda_momentum()
+            || self.momentum_transport() != MomentumTransport::DonorCell
+            || self.strips.is_some()
+            || self.response.is_some()
         {
             return Err(Error::InvalidSettings);
         }
-        let mut tank = ForcedCutSimulation::from_stationary(sim)?;
-        tank.inner.transport.phase_scheme = crate::voxel_material::transport::PhaseScheme::Plic;
-        tank.inner.projection.geometric_tank = true;
-        Ok(Self(tank))
+        let planes = WallPlanes::new(&self.state, self.allocated_bytes, self.config.memory_limit)?;
+        self.allocated_bytes += planes.allocated_bytes();
+        self.transport.wall_planes = planes;
+        self.transport.phase_scheme = crate::voxel_material::transport::PhaseScheme::Plic;
+        // The sealed projection may restore a pressure gauge after
+        // plane averaging. A reservoir instead sets absolute pressure.
+        self.projection.geometric_tank = self.state.open.is_empty();
+        Ok(())
+    }
+
+    // Called after geometric admission and before the owner is published.
+    pub(super) fn configure_interface_substeps(&mut self) -> Result<(), Error> {
+        let faces =
+            InterfaceFaces::new(&self.state, self.allocated_bytes, self.config.memory_limit)?;
+        self.allocated_bytes += faces.allocated_bytes();
+        self.transport.interface_faces = Some(faces);
+        Ok(())
+    }
+}
+
+impl GeometricTank {
+    /// Borrow the solver for diagnostics and recording. The adapter
+    /// retains exclusive control of transport and time integration.
+    pub fn simulation(&self) -> &Simulation {
+        &self.0.inner
+    }
+
+    /// Additional host payload for accepted and trial wall orientations.
+    pub fn additional_payload(state: &State) -> Result<usize, Error> {
+        WallPlanes::payload(state)
+    }
+
+    /// Host array payload including the underlying simulation.
+    pub fn allocated_bytes(&self) -> usize {
+        self.0.inner.allocated_bytes()
+    }
+
+    /// Adopt a fresh single grid with host donor momentum. Periodic
+    /// boundaries, velocity and pressure openings, voxel masks, boxes,
+    /// cut meshes and body-frame translation retain the simulation's settings.
+    /// Full cells retain configured surface tension and domain wall angles.
+    /// Cut meshes still require zero surface tension at construction.
+    /// Exports up to half of each phase in a step to keep momentum explicit.
+    /// For thinner interfaces use [Self::with_interface_substeps].
+    /// Heat, diffusion, cut-cell subcycling and grid interfaces are
+    /// unsupported and return [Error::InvalidSettings].
+    pub fn new(mut sim: Simulation) -> Result<Self, Error> {
+        sim.configure_geometric_transport()?;
+        Ok(Self(ForcedCutSimulation {
+            inner: sim,
+            eddy: None,
+        }))
+    }
+
+    /// Use bounded geometric transport with the same settings as [Self::new].
+    /// A thin layer of liquid or gas can leave a cell in one interval.
+    /// The volume Courant limit remains one half. Subdivide only those
+    /// staggered momentum updates that would otherwise discharge more
+    /// than half their initial mass. The step report counts the largest
+    /// number of local updates and the peak mass Courant per update.
+    pub fn with_interface_substeps(sim: Simulation) -> Result<Self, Error> {
+        let mut tank = Self::new(sim)?;
+        tank.0.inner.configure_interface_substeps()?;
+        Ok(tank)
+    }
+
+    /// Extra host payload for [Self::with_interface_substeps], including
+    /// [Self::additional_payload] and one bit per face rounded up to
+    /// whole 64-bit words for each velocity component.
+    pub fn interface_substeps_payload(state: &State) -> Result<usize, Error> {
+        Self::additional_payload(state)?
+            .checked_add(InterfaceFaces::payload(state.geometry())?)
+            .ok_or(Error::CapacityOverflow)
+    }
+
+    /// Additional host storage for [Self::with_interface_substeps], before
+    /// constructing the numerical state. Use at most one solid geometry.
+    /// This counts wall orientations and momentum flags on the supplied
+    /// grid. Physics admission still occurs when constructing the solver.
+    pub fn interface_substeps_geometry_payload(
+        grid: &crate::GridGeometry,
+        periodic_axes: [bool; 3],
+        open: crate::voxel_material::OpenBoundaries,
+        solid_box: Option<crate::SolidBox>,
+        solid_mask: Option<&crate::SolidMask>,
+        cut: Option<&crate::CutCellGeometry>,
+    ) -> Result<usize, Error> {
+        use crate::{periodic::PeriodicAxes, solid_mask::SolidView};
+        if !crate::voxel_material::supports_counts(grid) {
+            return Err(Error::UnsupportedCounts);
+        }
+        open.validate(periodic_axes)?;
+        let solid = match (solid_box, solid_mask, cut) {
+            (None, None, None) => None,
+            (Some(b), None, None) if b.fits(grid, periodic_axes) => Some(SolidView::Box(b)),
+            (None, Some(m), None) if m.geometry() == grid => Some(SolidView::Mask(m)),
+            (None, None, Some(c)) if c.geometry() == grid => Some(SolidView::Cut(c)),
+            _ => return Err(Error::IncompatibleSolidGeometry),
+        };
+        WallPlanes::geometry_payload(grid, PeriodicAxes(periodic_axes), open, solid)?
+            .checked_add(InterfaceFaces::payload(grid)?)
+            .ok_or(Error::CapacityOverflow)
+    }
+
+    /// Extra host payload for two time levels of an optional gas label.
+    pub fn gas_tag_payload(state: &State) -> Result<usize, Error> {
+        GasTag::payload(state)
+    }
+
+    /// Track the origin of gas without affecting the flow. Enable once
+    /// before the first step. Each X-fast initial entry is the volume of
+    /// tagged gas per unit fluid volume, between zero and 1 − F. Set zero
+    /// in solids. Each inflow entry `[axis][low/high]` is the fraction of
+    /// the reservoir's **gas** that carries the tag, including backflow.
+    /// Set zero at walls and periodic seams.
+    ///
+    /// The gas phase carries the cell's mean tag concentration through
+    /// each outgoing face. Gas from different origins can consequently
+    /// mix within a cell. No additional water or gas is transported.
+    pub fn enable_gas_tag(&mut self, initial: &[f64], inflow: [[f64; 2]; 3]) -> Result<(), Error> {
+        self.0.inner.configure_gas_tag(initial, inflow)
+    }
+
+    /// Tagged gas per unit fluid volume, including the initial state.
+    /// Returns `None` when tracking is disabled.
+    pub fn tagged_gas_fraction(&self) -> Option<&[f64]> {
+        self.0
+            .inner
+            .transport
+            .gas_tag
+            .as_ref()
+            .map(GasTag::fraction)
+    }
+
+    /// Balance for the most recent accepted step with tracking enabled.
+    pub fn gas_tag_report(&self) -> Option<GasTagReport> {
+        self.0
+            .inner
+            .transport
+            .gas_tag
+            .as_ref()
+            .and_then(GasTag::report)
     }
 
     pub fn state(&self) -> &State {
@@ -61,6 +229,16 @@ impl GeometricTank {
         self.0.inner.pressure_backend()
     }
 
+    /// Maximum explicit capillary interval in seconds, when enabled.
+    pub fn capillary_timestep_limit(&self) -> Option<f64> {
+        self.0.inner.capillary_timestep_limit()
+    }
+
+    /// Last accepted interval, including reservoir exchange and solid loads.
+    pub fn last_report(&self) -> Option<Step> {
+        self.0.last_report()
+    }
+
     /// Advance without external forcing, with the same timestep retries as
     /// [Simulation::step]. Configured gravity remains active.
     pub fn step(&mut self, dt: f64, cancelled: impl FnMut(Stage) -> bool) -> Result<Step, Error> {
@@ -69,13 +247,24 @@ impl GeometricTank {
 
     /// Advance with a prescribed field for exactly this interval. As in
     /// [ForcedCutSimulation::step], the caller handles stability retries.
+    /// An interval exceeding [Self::capillary_timestep_limit] returns
+    /// [Error::Courant] with the capillary wave Courant number and limit 0.5.
+    /// This additional forcing requires fixed or prescribed solid motion.
     pub fn step_forced(
         &mut self,
         dt: f64,
         acceleration: [&[f64]; 3],
         cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<ForcedCutReport, Error> {
-        self.0.step(dt, acceleration, cancelled)
+        // The two-way response needs an external impulse balance for
+        // the extra field. Its ordinary gravity and force step remains
+        // available via step().
+        if self.0.inner.solid_motion.uses_coupled_response() {
+            return Err(Error::InvalidSettings);
+        }
+        let report = self.0.step(dt, acceleration, cancelled)?;
+        self.0.inner.external_forcing = true;
+        Ok(report)
     }
 }
 
@@ -373,7 +562,18 @@ impl ForcedCutSimulation {
             return Err(Error::InvalidTimeStep);
         }
         let sim = &mut self.inner;
+        // The caller sampled the source for this exact interval. Ordinary
+        // steps may shorten it in limited_dt, but this path must reject it.
+        if let Some(limit) = sim.capillary_timestep_limit()
+            && dt > limit
+        {
+            return Err(Error::Courant {
+                actual: 0.5 * super::divide(dt, limit)?,
+                limit: 0.5,
+            });
+        }
         let mut observer = shear.map(super::TrialObserver::ForcedShear);
+        sim.sample_inlet(dt, None, |_, _| Ok(()), &mut cancelled)?;
         let prediction = sim.predict(dt, None, &mut cancelled, observer.as_mut())?;
         let body = acceleration::apply(
             &mut sim.candidate,

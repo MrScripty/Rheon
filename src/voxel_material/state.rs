@@ -106,6 +106,7 @@ pub enum VoxelMaterialError {
     UnsupportedIncrementalPressure,
     DisconnectedFluid,
     InvalidSolidMotion,
+    MovingGeometry(crate::CutCellError),
     InvalidMotionResponse,
     InvalidOpenFace {
         axis: Axis,
@@ -257,7 +258,7 @@ impl fmt::Display for VoxelMaterialError {
                 "prism aperture traction requires a fresh stationary periodic prism without wall strips",
             ),
             Self::UnsupportedCutCellPhysics => {
-                write!(f, "cut cells require a fixed body and zero surface tension")
+                write!(f, "cut cells require zero surface tension")
             }
             Self::UnsupportedIncrementalPressure => write!(
                 f,
@@ -265,15 +266,16 @@ impl fmt::Display for VoxelMaterialError {
             ),
             Self::UnsupportedLocalTransport => write!(
                 f,
-                "local cut-cell substeps require donor momentum, no heat transfer and no relative diffusion"
+                "local cut-cell substeps require a fixed body, donor momentum, no heat transfer and no relative diffusion"
             ),
             Self::DisconnectedFluid => {
                 write!(f, "the solid must leave one connected fluid region")
             }
             Self::InvalidSolidMotion => write!(
                 f,
-                "solid translation requires an immersed solid and periodic translation axes in a wall or periodic domain. Free translation needs positive mass and vectors confined to the enabled axes"
+                "a translating grid needs an immersed body and periodic motion axes. Free translation needs positive mass and vectors confined to these axes. Rigid wall motion needs a fixed unrefined cut grid, finite motion and no tilt of a spanning prism"
             ),
+            Self::MovingGeometry(e) => write!(f, "moving cut geometry failed ({e})"),
             Self::InvalidMotionResponse => write!(
                 f,
                 "the coupled fluid and solid translation response is singular or unrepresentable"
@@ -316,7 +318,7 @@ impl fmt::Display for VoxelMaterialError {
             Self::LengthMismatch => write!(f, "two-material field length differs from the grid"),
             Self::InvalidFraction { cell } => write!(
                 f,
-                "liquid fraction at cell {cell} must be finite and in [0,1]"
+                "phase fraction at cell {cell} must be finite and fit the available volume"
             ),
             Self::GeometryMismatch => write!(f, "projection workspace geometry differs from state"),
             Self::CapacityOverflow => write!(f, "two-material capacity arithmetic overflowed"),
@@ -426,6 +428,7 @@ pub struct VoxelMaterialState {
     pub(crate) velocity: [Vec<f64>; 3],
     pub(crate) pressure: Vec<f64>,
     pub(crate) pressure_available: bool,
+    pub(super) pressure_layer: Option<super::transport::PressureLayer>,
     pub(crate) generation: u64,
     pub(crate) time: f64,
     allocated_bytes: usize,
@@ -537,6 +540,7 @@ impl VoxelMaterialState {
             velocity,
             pressure,
             pressure_available: false,
+            pressure_layer: None,
             generation: 0,
             time: 0.0,
             allocated_bytes,
@@ -574,6 +578,13 @@ impl VoxelMaterialState {
             Some(crate::solid_mask::SolidView::Cut(geometry)) => Some(geometry),
             _ => None,
         }
+    }
+
+    // Only the moving-cut owner changes a trial pose. After acceptance
+    // or failure both buffers share the accepted immutable geometry.
+    pub(super) fn set_cut_pose(&mut self, cut: &crate::CutCellGeometry) {
+        debug_assert_eq!(cut.geometry(), &self.grid);
+        self.solid = Some(crate::solid_mask::OccupiedSolid::Cut(cut.clone()));
     }
     /// Whether the solver attempts planar reconstruction on supported cut patches.
     pub fn uses_planar_wall_traction(&self) -> bool {

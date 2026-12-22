@@ -1,6 +1,8 @@
 mod adaptive;
 mod forced;
+mod rigid;
 pub use forced::{ForcedCutReport, ForcedCutSimulation, GeometricTank};
+pub use rigid::{MovingCutStep, MovingCutTank};
 mod aligned_wall;
 pub use aligned_wall::AlignedWallLoad;
 mod open_momentum;
@@ -236,6 +238,8 @@ pub struct VoxelMaterialPhysics<'a> {
     pub thermal: Option<ThermalInput<'a>>,
     pub solid_box: Option<SolidBox>,
     pub open_boundaries: OpenBoundaries,
+    /// A moving grid translates only along periodic axes. Open boundaries
+    /// on transverse faces are specified relative to that grid.
     pub solid_motion: SolidMotion,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,6 +293,7 @@ struct DiffusionInput {
     dt: f64,
     end_time: f64,
     transport: TransportReport,
+    relative_open_impulse_ns: [f64; 3],
     thermal: Option<ThermalReport>,
     pressure_predictor: bool,
 }
@@ -324,6 +329,7 @@ pub struct VoxelMaterialSimulation {
     reference_volumes: [f64; 2],
     accumulated_budgets: [f64; 2],
     report: Option<VoxelMaterialStepReport>,
+    external_forcing: bool,
     inlet_ramp: Option<ramp::InletRamp>,
     transport_sample: Option<VoxelMaterialState>,
     allocated_bytes: usize,
@@ -434,21 +440,30 @@ impl VoxelMaterialSimulation {
         thermal: bool,
         pressure_backend: PressureBackend,
     ) -> Result<usize, VoxelMaterialError> {
-        let grid = geometry.geometry();
-        Self::minimum_payload_with_backend(
-            grid,
-            0.0,
+        Self::minimum_payload_with_cut_cells_and_motion(
+            geometry,
             thermal,
             SolidMotion::Fixed,
             pressure_backend,
-        )?
-        .checked_add(geometry.allocated_bytes())
-        .and_then(|total| {
-            total.checked_add(FluxTree::minimum_payload(
-                grid.cell_len() - geometry.occupied_count(),
-            ))
-        })
-        .ok_or(VoxelMaterialError::CapacityOverflow)
+        )
+    }
+
+    /// Includes the response workspace for a freely translating cut solid.
+    pub fn minimum_payload_with_cut_cells_and_motion(
+        geometry: &crate::CutCellGeometry,
+        thermal: bool,
+        motion: SolidMotion,
+        pressure_backend: PressureBackend,
+    ) -> Result<usize, VoxelMaterialError> {
+        let grid = geometry.geometry();
+        Self::minimum_payload_with_backend(grid, 0.0, thermal, motion, pressure_backend)?
+            .checked_add(geometry.allocated_bytes())
+            .and_then(|total| {
+                total.checked_add(FluxTree::minimum_payload(
+                    grid.cell_len() - geometry.occupied_count(),
+                ))
+            })
+            .ok_or(VoxelMaterialError::CapacityOverflow)
     }
 
     pub fn new(
@@ -611,9 +626,12 @@ impl VoxelMaterialSimulation {
         )
     }
 
-    /// Use fractional fluid volumes and open face areas from a fixed closed solid.
+    /// Use fractional fluid volumes and open face areas from a closed solid.
     /// Fractions are per fluid volume. Fully covered cells ignore their fraction.
-    /// The body is insulated. Surface tension and body motion are unsupported.
+    /// A single body may translate along periodic axes in a solid-attached
+    /// frame. For several bodies select fixed geometry and use
+    /// [MovingCutTank::step_bodies] for independent motion on a world grid.
+    /// The surfaces are insulated. Surface tension is unsupported.
     /// A periodic prism must have its spanning axis enabled in `physics.periodic_axes`.
     pub fn new_with_cut_cells(
         grid: GridGeometry,
@@ -624,13 +642,18 @@ impl VoxelMaterialSimulation {
         pressure_backend: PressureBackend,
         geometry: &crate::CutCellGeometry,
     ) -> Result<Self, VoxelMaterialError> {
+        if geometry.is_fragmented()
+            || (geometry.body_count() > 1 && physics.solid_motion != SolidMotion::Fixed)
+        {
+            return Err(VoxelMaterialError::UnsupportedCutCellPhysics);
+        }
         if geometry
             .spanning_axis()
             .is_some_and(|axis| !physics.periodic_axes[axis.index()])
         {
             return Err(VoxelMaterialError::IncompatibleSolidGeometry);
         }
-        if physics.solid_motion != SolidMotion::Fixed || physics.surface_tension_n_m != 0.0 {
+        if physics.surface_tension_n_m != 0.0 {
             return Err(VoxelMaterialError::UnsupportedCutCellPhysics);
         }
         Self::new_with_geometry(
@@ -657,7 +680,7 @@ impl VoxelMaterialSimulation {
     /// Opt into up to eight transport substeps on cells with less than
     /// half a Cartesian cell of fluid and their incident momentum faces.
     /// Pressure and viscosity still advance once per attempted interval.
-    /// Requires isothermal donor transport without relative diffusion.
+    /// Requires a fixed solid and isothermal donor transport without relative diffusion.
     pub fn new_with_subcycled_cut_cells(
         grid: GridGeometry,
         materials: MaterialPair,
@@ -667,7 +690,8 @@ impl VoxelMaterialSimulation {
         pressure_backend: PressureBackend,
         geometry: &crate::CutCellGeometry,
     ) -> Result<Self, VoxelMaterialError> {
-        if physics.thermal.is_some()
+        if physics.solid_motion != SolidMotion::Fixed
+            || physics.thermal.is_some()
             || physics.constituents.miscible_diffusivity().is_some()
             || physics.momentum_transport != MomentumTransport::DonorCell
         {
@@ -756,6 +780,11 @@ impl VoxelMaterialSimulation {
         {
             return Err(VoxelMaterialError::InvalidSettings);
         }
+        // The moving prism always constructs its own flux tree from the
+        // union of two poses. A stationary tree would never be used and
+        // could connect two sides of an initially split cell.
+        let fixed_tree = !matches!(&embedded, Some(OccupiedSolid::Cut(c)) if c.is_fragmented());
+        let tree_cells = if fixed_tree { fluid_count } else { 0 };
         // Two state buffers, projection, transport, and stress.
         let minimum = Self::minimum_payload_with_backend(
             &grid,
@@ -765,7 +794,7 @@ impl VoxelMaterialSimulation {
             pressure_backend,
         )?
         .checked_add(occupancy_bytes)
-        .and_then(|n| n.checked_add(FluxTree::minimum_payload(fluid_count)))
+        .and_then(|n| n.checked_add(FluxTree::minimum_payload(tree_cells)))
         .ok_or(VoxelMaterialError::CapacityOverflow)?
         .checked_add(momentum_transport.additional_payload(&grid)?)
         .ok_or(VoxelMaterialError::CapacityOverflow)?;
@@ -777,11 +806,7 @@ impl VoxelMaterialSimulation {
             .transpose()?;
         open_boundaries.validate(periodic_axes)?;
         no_slip_walls.validate(periodic_axes, open_boundaries)?;
-        solid_motion.validate(
-            solid_box.is_some() || embedded.is_some(),
-            periodic_axes,
-            !open_boundaries.is_empty(),
-        )?;
+        solid_motion.validate_in_frame(solid_box.is_some() || embedded.is_some(), periodic_axes)?;
         open_boundaries
             .validate_wall_settings(wall_contact_angles, thermal.map(|input| input.config))?;
         if let Some(input) = thermal {
@@ -790,6 +815,7 @@ impl VoxelMaterialSimulation {
         }
         let flux_tree = embedded
             .as_ref()
+            .filter(|_| fixed_tree)
             .map(|m| {
                 FluxTree::new(
                     &grid,
@@ -896,9 +922,17 @@ impl VoxelMaterialSimulation {
             shift_predictor(&mut state, initial_velocity.map(|v| -v))?;
         }
         impose_inlets(&mut state);
-        if state.open.has_velocity_inlet() || initial_velocity.iter().any(|&v| v != 0.0) {
+        // MovingCutTank seeds disconnected controls after constructing
+        // their individual pressure and velocity slots. Seeding here
+        // would project through a merged voxel.
+        let needs_fragments = state
+            .cut_cell_geometry()
+            .is_some_and(|cut| cut.has_split_cells());
+        if !needs_fragments
+            && (state.open.has_velocity_inlet() || initial_velocity.iter().any(|&v| v != 0.0))
+        {
             // Establish a compatible initial velocity without taking a
-            // physical timestep, also for initially moving solid boxes.
+            // physical timestep, also for initially moving solids.
             let seed = projection.project_with_face_pressure(
                 &state,
                 state.velocity.each_ref().map(Vec::as_slice),
@@ -933,6 +967,7 @@ impl VoxelMaterialSimulation {
             reference_volumes,
             accumulated_budgets: [0.0; 2],
             report: None,
+            external_forcing: false,
             inlet_ramp: None,
             transport_sample: None,
             allocated_bytes: used,
@@ -1266,7 +1301,7 @@ impl VoxelMaterialSimulation {
     /// The device limit covers pressure and strain together. The existing
     /// host arrays are reused. Failure leaves the current backend intact.
     pub fn enable_cuda_viscosity(&mut self, device_limit: usize) -> Result<(), VoxelMaterialError> {
-        if self.state.cut_cell_geometry().is_none() {
+        if self.state.cut_cell_geometry().is_none() || self.state.solid_frame().is_some() {
             return Err(VoxelMaterialError::IncompatibleSolidGeometry);
         }
         self.allocate_cuda_viscosity(device_limit)
@@ -1362,6 +1397,27 @@ impl VoxelMaterialSimulation {
     pub fn momentum_transport(&self) -> MomentumTransport {
         self.transport.momentum_transport()
     }
+    /// Volume-fraction reconstruction and discharge policy.
+    pub fn phase_transport(&self) -> super::PhaseTransport {
+        use super::{PhaseTransport, transport::PhaseScheme};
+        match self.transport.phase_scheme {
+            PhaseScheme::Donor => PhaseTransport::DonorCell,
+            PhaseScheme::Limited(axis) => PhaseTransport::LimitedLinear(axis),
+            PhaseScheme::Plic if self.transport.interface_faces.is_some() => {
+                PhaseTransport::PlicWithInterfaceSubsteps
+            }
+            PhaseScheme::Plic => PhaseTransport::Plic,
+        }
+    }
+    /// Whether the state carries a separate passive gas-origin field.
+    pub fn tracks_gas(&self) -> bool {
+        self.transport.gas_tag.is_some()
+    }
+    /// Whether any accepted geometric step used a caller-supplied
+    /// acceleration field. Such a history needs its own forcing record.
+    pub fn has_external_forcing(&self) -> bool {
+        self.external_forcing
+    }
     pub fn allocated_bytes(&self) -> usize {
         self.allocated_bytes
     }
@@ -1433,7 +1489,8 @@ impl VoxelMaterialSimulation {
         }
         self.gravity(dt)?;
         if let Some(capillarity) = &mut self.capillarity {
-            capillarity.apply(&mut self.candidate, dt, || {
+            let geometric = self.transport.phase_scheme == super::transport::PhaseScheme::Plic;
+            capillarity.apply(&mut self.candidate, dt, geometric, || {
                 cancelled(VoxelMaterialStage::SurfaceTension)
             })?;
         }
@@ -1441,6 +1498,12 @@ impl VoxelMaterialSimulation {
     }
 
     fn gravity(&mut self, dt: f64) -> Result<(), VoxelMaterialError> {
+        self.candidate.pressure_layer =
+            if self.transport.phase_scheme == super::transport::PhaseScheme::Plic {
+                super::transport::PressureLayer::new(&self.candidate, self.config.gravity)
+            } else {
+                None
+            };
         for axis in Axis::ALL {
             let d = axis.index();
             let dims = self.candidate.grid.face_counts(axis);
@@ -1510,12 +1573,15 @@ impl VoxelMaterialSimulation {
         mut observer: Option<&mut TrialObserver<'_>>,
     ) -> Result<Prediction, VoxelMaterialError> {
         let mut impulse = super::transport::DualImpulse::default();
+        let trace_impulse = matches!(observer, Some(TrialObserver::Open(_)))
+            || (self.motion_workspace.is_some() && !self.state.open.is_empty());
         let transport = self.prepare_transport(dt, midpoint, cancelled)?.finish(
             || cancelled(VoxelMaterialStage::Transport),
-            matches!(observer, Some(TrialObserver::Open(_))).then_some(&mut impulse),
+            trace_impulse.then_some(&mut impulse),
         )?;
+        let input = self.begin_diffusion(transport, dt, midpoint, cancelled, impulse.exterior)?;
         let prediction =
-            self.finish_prediction(transport, dt, midpoint, cancelled, observer.as_deref_mut())?;
+            self.finish_prediction(input, midpoint, cancelled, observer.as_deref_mut())?;
         if let Some(TrialObserver::Open(audit)) = observer {
             audit.transport(impulse.exterior, impulse.blocked);
         }
@@ -1559,13 +1625,12 @@ impl VoxelMaterialSimulation {
 
     fn finish_prediction(
         &mut self,
-        transport: TransportReport,
-        dt: f64,
+        input: DiffusionInput,
         midpoint: Option<&VoxelMaterialState>,
         cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
         mut observer: Option<&mut TrialObserver<'_>>,
     ) -> Result<Prediction, VoxelMaterialError> {
-        let input = self.begin_diffusion(transport, dt, midpoint, cancelled)?;
+        let dt = input.dt;
         let sample = self
             .transport_sample
             .as_ref()
@@ -1649,6 +1714,7 @@ impl VoxelMaterialSimulation {
         dt: f64,
         midpoint: Option<&VoxelMaterialState>,
         cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        relative_open_impulse_ns: [f64; 3],
     ) -> Result<DiffusionInput, VoxelMaterialError> {
         let start = midpoint.unwrap_or(&self.state);
         // Use the same velocity as material transport, including the
@@ -1689,6 +1755,7 @@ impl VoxelMaterialSimulation {
             dt,
             end_time,
             transport,
+            relative_open_impulse_ns,
             thermal,
             pressure_predictor,
         })
@@ -1706,6 +1773,7 @@ impl VoxelMaterialSimulation {
             dt,
             end_time,
             transport,
+            relative_open_impulse_ns,
             thermal,
             pressure_predictor,
         } = input;
@@ -1736,6 +1804,10 @@ impl VoxelMaterialSimulation {
                 dt,
             )?),
             motion @ SolidMotion::FreeTranslation { .. } => {
+                let net_open_mass_kg = checked(
+                    multiply(net_open_volume(&transport.open_exchange, 0)?.0, rho[0])?
+                        + multiply(net_open_volume(&transport.open_exchange, 1)?.0, rho[1])?,
+                )?;
                 let previous = self.report.map_or_else(
                     || {
                         Ok::<_, VoxelMaterialError>([
@@ -1757,6 +1829,8 @@ impl VoxelMaterialSimulation {
                                 config: self.config,
                                 before_mass: checked(previous[0] + previous[1])?,
                                 after_mass: checked(phase_masses[0] + phase_masses[1])?,
+                                net_open_mass_kg,
+                                relative_open_impulse_ns,
                                 domain_wall_force_n: viscosity.domain_wall_force_n,
                             },
                             &mut self.projection,
@@ -1906,6 +1980,10 @@ impl VoxelMaterialSimulation {
     // No allocation, callback or other fallible operation follows commit.
     fn publish(&mut self, trial: Trial) -> VoxelMaterialStepReport {
         std::mem::swap(&mut self.state, &mut self.candidate);
+        self.transport.wall_planes.commit();
+        if let Some(tag) = &mut self.transport.gas_tag {
+            tag.commit();
+        }
         self.viscosity.commit_sst();
         if let Some(workspace) = &mut self.thermal {
             workspace.commit();

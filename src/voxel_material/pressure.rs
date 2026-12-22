@@ -1,7 +1,10 @@
 mod adjoint;
 pub(super) mod channel;
+mod fragments;
 mod head;
 mod metric;
+mod rigid;
+mod swept;
 mod wet;
 use super::{
     VoxelMaterialError, VoxelMaterialState, allocate, capacity, check_limit, faces, payload,
@@ -11,14 +14,20 @@ use crate::{
     Axis, GridGeometry, PressureError, PressureOperator, PressureReport, PressureSettings,
     PressureWorkspace,
 };
+pub(super) use fragments::{FragmentFlow, FragmentInput, FragmentProjection};
 pub(super) use head::HydrostaticHead;
+pub use rigid::RigidWallVelocity;
 pub use wet::CutPressureWeights;
 
 #[derive(Clone, Copy)]
-enum PressureData {
+enum PressureData<'a> {
     Physical,
     Homogeneous,
     Reduced(HydrostaticHead),
+    Rigid {
+        wall: super::moving::Walls<'a>,
+        homogeneous: bool,
+    },
 }
 
 /// Selects the pressure preconditioner and execution device. Optional
@@ -244,6 +253,17 @@ pub struct ProjectionReport {
     pub actual_divergence_max: f64,
 }
 
+/// Interval transport uses the rates directly. Velocities are the associated
+/// normal speeds, including links that open or close during the sweep.
+pub(super) struct SweepProjection<'a> {
+    pub rates: &'a mut [Vec<f64>; 3],
+    pub velocity: &'a mut [Vec<f64>; 3],
+    pub report: ProjectionReport,
+    pub pressure: &'a [f64],
+    /// Signed sum of old minus new fluid volumes over the entire grid.
+    pub geometry_residual_m3: f64,
+}
+
 /// Success-only borrowed projection candidate. It is not an accepted timestep.
 pub struct ProjectedVelocity<'a> {
     velocity: &'a [Vec<f64>; 3],
@@ -264,6 +284,10 @@ impl ProjectedVelocity<'_> {
 
 /// Pressure projection scratch for a filled box. Payload admission includes the supplied
 /// authoritative state and all owned actual Vec capacities, including PCG.
+///
+/// Standalone projections reject states with disconnected fluid pockets
+/// inside a single cell. Their cell averages omit the separate pressures
+/// and velocities carried by [super::MovingCutTank].
 pub struct MaterialProjectionWorkspace {
     grid: GridGeometry,
     velocity: [Vec<f64>; 3],
@@ -414,6 +438,7 @@ impl MaterialProjectionWorkspace {
         // The fused cut projection only encodes uniform exterior data.
         // A nested interface uses host assembly and the same GPU PCG.
         if !state.refinement_axes().contains(&true)
+            && state.pressure_layer.is_none()
             && let Some(bulk) = device
             && let PressureSolver::Cuda(pcg, PressureBackend::CudaMultigrid) = &mut self.pressure
         {
@@ -455,6 +480,21 @@ impl MaterialProjectionWorkspace {
     fn check_projection(
         &self,
         state: &VoxelMaterialState,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<(), VoxelMaterialError> {
+        self.check_workspace(state, cancelled)?;
+        if state
+            .cut_cell_geometry()
+            .is_some_and(|cut| cut.has_split_cells())
+        {
+            return Err(VoxelMaterialError::UnsupportedCutCellPhysics);
+        }
+        Ok(())
+    }
+
+    fn check_workspace(
+        &self,
+        state: &VoxelMaterialState,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<(), VoxelMaterialError> {
         if state.geometry() != &self.grid {
@@ -476,6 +516,19 @@ impl MaterialProjectionWorkspace {
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<ProjectedVelocity<'a>, VoxelMaterialError> {
         self.check_projection(state, &mut cancelled)?;
+        self.assemble_face_densities(state)?;
+        let data = if homogeneous {
+            PressureData::Homogeneous
+        } else {
+            PressureData::Physical
+        };
+        self.project_with_densities(state, predictor, dt, settings, data, cancelled)
+    }
+
+    fn assemble_face_densities(
+        &mut self,
+        state: &VoxelMaterialState,
+    ) -> Result<(), VoxelMaterialError> {
         let counts = self.grid.counts();
         for axis in Axis::ALL {
             let d = axis.index();
@@ -499,7 +552,10 @@ impl MaterialProjectionWorkspace {
                         let b = state
                             .materials
                             .density(state.liquid_fraction[self.grid.cell_unchecked(hi)]);
-                        let rho = 0.5 * a + 0.5 * b;
+                        let mut rho = 0.5 * a + 0.5 * b;
+                        if let Some(layer) = state.pressure_layer {
+                            rho = layer.density(state, axis, p, rho)?;
+                        }
                         if !rho.is_normal() || !(rho * self.grid.cell_volume()).is_normal() {
                             return Err(VoxelMaterialError::ArithmeticFailure);
                         }
@@ -508,12 +564,7 @@ impl MaterialProjectionWorkspace {
                 }
             }
         }
-        let data = if homogeneous {
-            PressureData::Homogeneous
-        } else {
-            PressureData::Physical
-        };
-        self.project_with_densities(state, predictor, dt, settings, data, cancelled)
+        Ok(())
     }
 
     // Matrix assembly and velocity correction must use the same face densities.
@@ -523,10 +574,21 @@ impl MaterialProjectionWorkspace {
         predictor: [&[f64]; 3],
         dt: f64,
         settings: PressureSettings,
-        data: PressureData,
+        data: PressureData<'_>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<ProjectedVelocity<'a>, VoxelMaterialError> {
-        let open = open_boundary(state, !matches!(data, PressureData::Physical));
+        let open = open_boundary(
+            state,
+            matches!(
+                data,
+                PressureData::Homogeneous
+                    | PressureData::Reduced(_)
+                    | PressureData::Rigid {
+                        homogeneous: true,
+                        ..
+                    }
+            ),
+        );
         let operator = PressureOperator::with_periodic_face_densities(
             &self.grid,
             self.face_density.each_ref().map(|v| v.as_slice()),
@@ -548,14 +610,39 @@ impl MaterialProjectionWorkspace {
                     &self.grid,
                     state.cut_cell_geometry(),
                     reduced,
+                    None,
                     dt,
                     &mut self.rhs,
                 )?;
             } else {
                 operator.build_rhs_f64(reduced, dt, &mut self.rhs)?;
             }
+        } else if let PressureData::Rigid { wall, .. } = data
+            && state.open.is_empty()
+        {
+            operator.validate_velocity_f64(predictor)?;
+            let cut = state
+                .cut_cell_geometry()
+                .ok_or(VoxelMaterialError::GeometryMismatch)?;
+            wall.blocked_flux(cut, &mut self.velocity, &mut cancelled)?;
+            compensated_closed_rhs(
+                &self.grid,
+                Some(cut),
+                predictor,
+                Some(&self.velocity),
+                dt,
+                &mut self.rhs,
+            )?;
         } else {
             operator.build_rhs_f64(predictor, dt, &mut self.rhs)?;
+            if let PressureData::Rigid { wall, .. } = data {
+                wall.add_displacement(
+                    state,
+                    &mut self.rhs,
+                    rigid::WallTerm::PressureRhs { dt },
+                    &mut cancelled,
+                )?;
+            }
         }
         // These buffers hold velocity and divergence only after the solve.
         // Borrow them for the fixed face weights and Jacobi diagonal first.
@@ -572,7 +659,7 @@ impl MaterialProjectionWorkspace {
                 PressureError::IncompatibleRhs { .. }
             ))
         ) && state.open.is_empty()
-            && !matches!(data, PressureData::Reduced(_))
+            && matches!(data, PressureData::Physical | PressureData::Homogeneous)
         {
             // The predictor may be almost solenoidal. Differencing speeds
             // before multiplying by area then loses bits on the scale of
@@ -583,6 +670,7 @@ impl MaterialProjectionWorkspace {
                 &self.grid,
                 state.cut_cell_geometry(),
                 predictor,
+                None,
                 dt,
                 &mut self.rhs,
             )?;
@@ -680,6 +768,14 @@ impl MaterialProjectionWorkspace {
             self.velocity.each_ref().map(|v| v.as_slice()),
             &mut self.divergence,
         )?;
+        if let PressureData::Rigid { wall, .. } = data {
+            wall.add_displacement(
+                state,
+                &mut self.divergence,
+                rigid::WallTerm::Divergence,
+                &mut cancelled,
+            )?;
+        }
         let actual_divergence_max = self.divergence.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         if actual_divergence_max > settings.divergence_limit {
             return Err(VoxelMaterialError::Divergence {
@@ -716,6 +812,7 @@ fn compensated_closed_rhs(
     grid: &GridGeometry,
     cut: Option<&crate::CutCellGeometry>,
     velocity: [&[f64]; 3],
+    blocked_flux: Option<&[Vec<f64>; 3]>,
     dt: f64,
     rhs: &mut [f64],
 ) -> Result<(), VoxelMaterialError> {
@@ -729,7 +826,8 @@ fn compensated_closed_rhs(
             hi[d] += 1;
             let rate = |q| {
                 let face = grid.face_unchecked(axis, q);
-                cut.map_or(area[d], |c| c.open_areas(axis)[face]) * velocity[d][face]
+                let fluid = cut.map_or(area[d], |c| c.open_areas(axis)[face]) * velocity[d][face];
+                blocked_flux.map_or(fluid, |solid| fluid + solid[d][face])
             };
             [rate(p), -rate(hi)]
         }))?;

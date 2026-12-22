@@ -85,7 +85,10 @@ impl AdaptiveCutCells {
         let cut = state
             .cut_cell_geometry()
             .ok_or(Error::UnsupportedAdaptiveModel)?;
-        if simulation.thermal.is_some() || state.uses_wall_strips() || simulation.response.is_some()
+        if simulation.thermal.is_some()
+            || state.uses_wall_strips()
+            || state.solid_frame().is_some()
+            || simulation.response.is_some()
         {
             return Err(Error::UnsupportedAdaptiveModel);
         }
