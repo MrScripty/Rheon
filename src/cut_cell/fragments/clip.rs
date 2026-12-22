@@ -4,7 +4,7 @@
 //! even for a plane almost parallel to a coordinate axis.
 use super::{
     Axis, Bounds, Error, FragmentGeometry, FragmentOwner, Point, ROUND, Result, Scale, Shape,
-    piece::Piece, shell::Shell,
+    layout::Partition, piece::Piece, shell::Shell,
 };
 use crate::cut_cell::{Sum, coordinate};
 use std::array;
@@ -13,13 +13,14 @@ impl FragmentGeometry {
     /// An outlet split across receiving controls needs one phase trace
     /// per subface. This includes T-junctions inside the same voxel.
     pub(crate) fn divided_outlet(&self, index: usize, high: bool) -> Result<bool> {
+        let side = usize::from(!high);
         let (id, donor, axis) = if let Some(face) = self.faces.get(index) {
             let owner = if high { face.low } else { face.high };
             let i = self
                 .cells
                 .binary_search_by_key(&owner.cell, |c| c.cell)
                 .ok();
-            (i, owner.part, face.axis)
+            (i, usize::from(face.boxes[side]), face.axis)
         } else {
             let link = self
                 .links
@@ -28,7 +29,7 @@ impl FragmentGeometry {
             let i = self.cells.binary_search_by_key(&link.cell, |c| c.cell).ok();
             (
                 i,
-                link.parts[usize::from(!high)],
+                usize::from(link.boxes[side]),
                 self.fixed_patch(index)?.axis,
             )
         };
@@ -113,8 +114,7 @@ impl FragmentGeometry {
         second: Option<(Point, f64)>,
     ) -> Result<f64> {
         let owner = FragmentOwner { cell, part };
-        let (bounds, volume) = self.control(owner)?;
-        self.intersection(cell, bounds, volume, (normal, offset_m), second)
+        self.pocket(owner, (normal, offset_m), second)
     }
 
     /// Wet volume and its portion below one plane, for either a fragment
@@ -126,22 +126,41 @@ impl FragmentGeometry {
         offset_m: f64,
     ) -> Result<(f64, f64)> {
         let cell = owner.cell;
-        let (bounds, volume) =
-            if owner.part == 0 && self.cells.binary_search_by_key(&cell, |c| c.cell).is_err() {
-                let wet = self
-                    .cut
-                    .fluid_volumes()
-                    .get(cell)
-                    .ok_or(Error::UnresolvedCell { cell })?;
-                (Bounds::CELL, *wet)
-            } else {
-                self.control(owner)?
-            };
-        let clipped = self.intersection(cell, bounds, volume, (normal, offset_m), None)?;
-        Ok((volume, clipped))
+        let plane = (normal, offset_m);
+        if owner.part == 0 && self.cells.binary_search_by_key(&cell, |c| c.cell).is_err() {
+            let wet = *self
+                .cut
+                .fluid_volumes()
+                .get(cell)
+                .ok_or(Error::UnresolvedCell { cell })?;
+            return Ok((
+                wet,
+                self.intersection(cell, Bounds::CELL, wet, plane, None)?,
+            ));
+        }
+        let (_, volume) = self.control(owner)?;
+        Ok((volume, self.pocket(owner, plane, None)?))
     }
 
-    fn control(&self, owner: FragmentOwner) -> Result<(Bounds, f64)> {
+    // Add the boxes of a pocket. Their total cannot exceed its volume.
+    fn pocket(
+        &self,
+        owner: FragmentOwner,
+        plane: (Point, f64),
+        second: Option<(Point, f64)>,
+    ) -> Result<f64> {
+        let (partition, volume) = self.control(owner)?;
+        let mut total = 0.;
+        for bounds in partition.members(owner.part) {
+            total += self.intersection(owner.cell, bounds, volume, plane, second)?;
+        }
+        if total > volume + 16. * ROUND * self.grid.cell_volume() {
+            return Err(Error::InsufficientPrecision);
+        }
+        Ok(total.min(volume))
+    }
+
+    fn control(&self, owner: FragmentOwner) -> Result<(&Partition, f64)> {
         let FragmentOwner { cell, part } = owner;
         let i = self
             .cells
@@ -150,10 +169,7 @@ impl FragmentGeometry {
         if part >= self.cells[i].parts {
             return Err(Error::UnresolvedCell { cell });
         }
-        Ok((
-            self.partitions[i].boxes[part],
-            self.cells[i].volume_m3[part],
-        ))
+        Ok((&self.partitions[i], self.cells[i].volume_m3[part]))
     }
 
     pub(crate) fn same_partition(&self, row: usize, other: &Self, other_row: usize) -> bool {
@@ -170,32 +186,40 @@ impl FragmentGeometry {
         plane: Option<(Point, f64)>,
     ) -> Result<f64> {
         let cell = owner.cell;
-        let (mut b, v) = self.control(owner)?;
-        let (a, w) = other.control(FragmentOwner { cell, part })?;
+        let (own, v) = self.control(owner)?;
+        let (theirs, w) = other.control(FragmentOwner { cell, part })?;
         if v == 0. || w == 0. {
             return Ok(0.);
         }
-        for d in 0..3 {
-            b.lo[d] = b.lo[d].max(a.lo[d]);
-            b.hi[d] = b.hi[d].min(a.hi[d]);
-            if b.lo[d] >= b.hi[d] {
-                return Ok(0.);
-            }
-        }
-        if let Some(plane) = plane {
-            return self.intersection(cell, b, v.min(w), plane, None);
-        }
+        let limit = v.min(w);
+        let round = 16. * ROUND * self.grid.cell_volume();
         let p = coordinate(self.grid.counts(), cell);
         let scale = Scale::new(&self.grid)?;
         let piece = self
             .cut
             .fragments()
             .local(self.cut.source_mesh(), &scale, p)?;
-        let volume = piece.volume(b)?.value * self.grid.cell_volume();
-        if !(0.0..=v.min(w) + 16. * ROUND * self.grid.cell_volume()).contains(&volume) {
+        let mut total = 0.;
+        for a in own.members(owner.part) {
+            for b in theirs.members(part) {
+                let shared = Bounds {
+                    lo: array::from_fn(|d| a.lo[d].max(b.lo[d])),
+                    hi: array::from_fn(|d| a.hi[d].min(b.hi[d])),
+                };
+                if (0..3).any(|d| shared.lo[d] >= shared.hi[d]) {
+                    continue;
+                }
+                total += if let Some(plane) = plane {
+                    self.intersection(cell, shared, limit, plane, None)?
+                } else {
+                    piece.volume(shared)?.value * self.grid.cell_volume()
+                };
+            }
+        }
+        if !(0.0..=limit + round).contains(&total) {
             return Err(Error::InsufficientPrecision);
         }
-        Ok(volume.min(v).min(w))
+        Ok(total.min(limit))
     }
 
     /// True wet overlap between two Cartesian patches on the same face.

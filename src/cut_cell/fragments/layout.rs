@@ -8,18 +8,48 @@ use super::{
 use crate::cut_cell::{coordinate, swept::BodyMotion};
 pub(super) use crossing::Passage;
 
+/// Disjoint boxes covering one voxel. Boxes with the same part hold one
+/// connected pocket of fluid, so its outline need not be a rectangle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Partition {
-    pub boxes: [Bounds; MAX_PARTS],
+    pub boxes: [Bounds; MAX_BOXES],
+    part: [u8; MAX_BOXES],
+    /// Number of boxes in use.
     pub count: usize,
+    /// Number of pockets, at most `MAX_PARTS`.
+    pub parts: usize,
 }
+
+/// Bound the storage of one divided voxel and the work of its patches.
+pub(super) const MAX_BOXES: usize = MAX_PARTS;
 
 impl Partition {
     fn halves(axis: Axis, at: f64) -> Self {
-        let mut boxes = [Bounds::CELL; MAX_PARTS];
+        let mut boxes = [Bounds::CELL; MAX_BOXES];
         boxes[0].restrict(axis, at, 0);
         boxes[1].restrict(axis, at, 1);
-        Self { boxes, count: 2 }
+        Self::separate(boxes, 2)
+    }
+
+    /// Every box is a pocket of its own.
+    fn separate(boxes: [Bounds; MAX_BOXES], count: usize) -> Self {
+        Self {
+            boxes,
+            part: std::array::from_fn(|i| i as u8),
+            count,
+            parts: count,
+        }
+    }
+
+    pub(super) fn part(&self, index: usize) -> usize {
+        usize::from(self.part[index])
+    }
+
+    /// Boxes of one pocket.
+    pub(super) fn members(&self, part: usize) -> impl Iterator<Item = Bounds> + '_ {
+        (0..self.count)
+            .filter(move |&i| self.part(i) == part)
+            .map(|i| self.boxes[i])
     }
 
     pub(super) fn prism_plane(&self) -> Result<(Axis, f64)> {
@@ -204,7 +234,7 @@ impl Separator {
         };
         self.strip = None;
         self.fixed = Some(Position::Adaptive(adaptive.len()));
-        budget.push(adaptive, Partition { boxes, count })
+        budget.push(adaptive, Partition::separate(boxes, count))
     }
 }
 
