@@ -47,7 +47,8 @@ meshes, translating solids, periodic pairs and open faces. For a
 reversing duct use [OscillatingInlet::with_interface_substeps](step/ramp.rs).
 For prescribed motion in a stationary grid with open boundaries use
 [MovingCutTank](step/rigid.rs) and the
-[rotating bracket example](../../examples/voxel_moving_inlet.rs).
+[rotating bracket example](../../examples/voxel_moving_inlet.rs). It can also
+carry one [free rigid body](../../docs/implementation/voxel-free-body.md).
 The [geometric phase update](transport/geometric.rs) estimates a
 local interface plane, integrates outgoing slabs and limits their joint export
 of each phase. It borrows the candidate velocity buffers for face traces

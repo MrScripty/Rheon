@@ -14,7 +14,7 @@ use crate::{
     Axis, GridGeometry, PressureError, PressureOperator, PressureReport, PressureSettings,
     PressureWorkspace,
 };
-pub(super) use fragments::{FragmentFlow, FragmentInput, FragmentProjection};
+pub(super) use fragments::{FragmentFlow, FragmentInput, FragmentProjection, coupling};
 pub(super) use head::HydrostaticHead;
 pub use rigid::RigidWallVelocity;
 pub use wet::CutPressureWeights;
