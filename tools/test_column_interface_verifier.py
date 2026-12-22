@@ -29,7 +29,8 @@ def verify_split_ci_budget(frozen,current):
     """Retain exact workloads/pins with the approved split and isolated setup.
 
     This intentionally verifies this one layout, not general YAML. The original
-    snapshot remains immutable. No new Python dependency is required by CI.
+    snapshot remains immutable. The reference flow tests add one pinned Python
+    dependency and limit BLAS to one thread. Both edits are matched exactly.
     """
     def require(ok,message):
         if not ok:raise ValueError(message)
@@ -54,6 +55,15 @@ def verify_split_ci_budget(frozen,current):
         '    rustup toolchain install 1.92.0 --profile minimal --component rustfmt --component clippy\n'
         '    rustc --version --verbose\n'
         '    cargo --version\n'), 'immutable former Rust setup')
+    def revise(index,before,after):
+        require(old[index].count(before)==1,'immutable former step: '+before.strip())
+        old[index]=old[index].replace(before,after)
+    revise(1,' numpy==2.3.5\n',' numpy==2.3.5 scipy==1.17.0\n')
+    revise(6,'- name: Real comparison harness lifecycle tests\n','- name: Real comparison harness lifecycle tests\n'
+        '  env:\n'
+        '    # The small reference solves spin BLAS threads: 68 CPU minutes against\n'
+        '    # under 2 with one thread.\n'
+        "    OPENBLAS_NUM_THREADS: '1'\n")
     isolated_setup='- name: Select official pinned Rust toolchain\n  run: python3 tools/setup_ci_rust.py\n'
     bootstrap_contracts=(
         '- name: Check isolated Rust bootstrap contracts\n'
@@ -245,6 +255,9 @@ class CiBudgetContract(unittest.TestCase):
             'skip success':('test "$EXECUTABLE_RESULT" = success','true'),
             'credential persistence':('persist-credentials: false','persist-credentials: true'),
             'Python dependency':('Pillow==12.3.0','Pillow'),
+            'SciPy pin':('scipy==1.17.0','scipy'),
+            'SciPy removal':(' scipy==1.17.0',''),
+            'BLAS threads':("OPENBLAS_NUM_THREADS: '1'","OPENBLAS_NUM_THREADS: '4'"),
             'time limit':('timeout-minutes: 30','timeout-minutes: 60'),
         }
         for name,(before,after) in mutations.items():
