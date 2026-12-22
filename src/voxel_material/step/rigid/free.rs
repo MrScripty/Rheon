@@ -5,9 +5,9 @@
 //! velocity. The pressure and all free components are solved together,
 //! which keeps bodies lighter than the displaced fluid stable.
 use super::{Error, ForceTorque, MovingCutStep, MovingCutTank, Stage, checked};
-use crate::CollisionMesh;
 use crate::voxel_material::RigidWallVelocity;
 use crate::voxel_material::pressure::coupling::{Factor, FreeWall, Inertia, Motion};
+use crate::{CollisionMesh, CutCellError, PressureError};
 
 /// Mass properties and velocity of one rigid body in world axes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +38,28 @@ pub struct FreeBodyStep {
     pub hydrostatic: ForceTorque,
     pub viscosity: ForceTorque,
     pub applied: ForceTorque,
+    /// Displacement added to `velocity × dt` because a wall lay too close
+    /// to a grid plane. Each component is at most 0.001 voxel widths, and
+    /// zero along guided axes. The body keeps its momentum.
+    pub adjustment_m: [f64; 3],
+}
+
+// Shifts in voxel widths, tried in order at each time step. Measured
+// over 128 poses next to grid planes, the last one resolved all of them.
+const ADJUSTMENTS: [f64; 3] = [0., 1e-4, 1e-3];
+// Unequal components leave planes on different axes at different distances.
+const DIRECTION: [f64; 3] = [0.75, 1., 0.65];
+
+// Sliver openings can also leave a pressure system too ill-conditioned
+// to solve. The caller returns the error if the shifts do not help.
+fn degenerate(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::MovingGeometry(
+            CutCellError::UnresolvedCell { .. } | CutCellError::InsufficientPrecision
+        ) | Error::Pressure(PressureError::Breakdown { .. })
+            | Error::Divergence { .. }
+    )
 }
 
 impl FreeBody {
@@ -181,6 +203,7 @@ fn load(m: Motion) -> ForceTorque {
 /// Unpublished body state and loads of one attempt.
 pub(super) struct FreeTrial {
     start: FreeBody,
+    adjustment: [f64; 3],
     applied: ForceTorque,
     end: FreeBody,
     pressure: ForceTorque,
@@ -189,9 +212,10 @@ pub(super) struct FreeTrial {
 }
 
 impl FreeTrial {
-    fn new(start: FreeBody, applied: ForceTorque) -> Self {
+    fn new(start: FreeBody, adjustment: [f64; 3], applied: ForceTorque) -> Self {
         Self {
             start,
+            adjustment,
             applied,
             end: start,
             pressure: ForceTorque::default(),
@@ -210,7 +234,10 @@ impl FreeTrial {
         centroid: [f64; 3],
         hydrostatic: Motion,
     ) -> Result<FreeWall, Error> {
-        let end = self.start.at_end(dt);
+        let mut end = self.start.at_end(dt);
+        for (x, shift) in end.center_m.iter_mut().zip(self.adjustment) {
+            *x += shift;
+        }
         let arm = std::array::from_fn(|d| centroid[d] - end.center_m[d]);
         let shift = cross(arm, viscosity.force_n);
         self.viscosity = ForceTorque {
@@ -266,7 +293,9 @@ impl MovingCutTank {
     ///
     /// Requires a tank from [Self::new_with_fragmented_shell] with one body
     /// and a CPU pressure backend. Set the initial fluid velocity to match a
-    /// moving body with [Self::initialize_velocity]. The pose is first order
+    /// moving body with [Self::initialize_velocity]. If a wall lies too
+    /// close to a grid plane, the pose moves by up to 0.001 voxel widths
+    /// and [FreeBodyStep::adjustment_m] reports the shift. The pose is first order
     /// in time. Drag acts explicitly, so a very light body in a viscous
     /// fluid needs short steps. Contact with walls is not modeled.
     pub fn step_free_body_up_to(
@@ -285,10 +314,40 @@ impl MovingCutTank {
             return Err(Error::UnsupportedCutCellPhysics);
         }
         let start = *body;
+        let spacing = self.state().geometry().spacing();
+        // Alternate the sign so repeated adjustments do not add up.
+        let sign = if self.state().generation() % 2 == 0 {
+            1.
+        } else {
+            -1.
+        };
         let (fluid, trial) = self.retry(max_dt, |tank, dt| {
-            let mut trial = FreeTrial::new(start, applied(&start, dt));
-            let step = tank.step_with(dt, &[start.wall()], Some(&mut trial), &mut cancelled)?;
-            Ok((step, trial))
+            let applied = applied(&start, dt);
+            let mut result = Err(Error::InvalidTimeStep);
+            for scale in ADJUSTMENTS {
+                let shift = std::array::from_fn(|d| {
+                    if start.free_translation[d] {
+                        sign * scale * DIRECTION[d] * spacing[d]
+                    } else {
+                        0.
+                    }
+                });
+                if scale > 0. && shift == [0.; 3] {
+                    break;
+                }
+                let mut trial = FreeTrial::new(start, shift, applied);
+                let mut wall = start.wall();
+                for (v, x) in wall.translation_m_s.iter_mut().zip(shift) {
+                    *v += x / dt;
+                }
+                result = tank
+                    .step_with(dt, &[wall], Some(&mut trial), &mut cancelled)
+                    .map(|step| (step, trial));
+                if !matches!(&result, Err(err) if degenerate(err)) {
+                    break;
+                }
+            }
+            result
         })?;
         *body = trial.end;
         Ok(FreeBodyStep {
@@ -297,6 +356,7 @@ impl MovingCutTank {
             hydrostatic: trial.hydrostatic,
             viscosity: trial.viscosity,
             applied: trial.applied,
+            adjustment_m: trial.adjustment,
         })
     }
 }

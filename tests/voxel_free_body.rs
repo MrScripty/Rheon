@@ -3,7 +3,7 @@ use rheon::{
     CollisionMesh, GridGeometry, MeshPolicy, PressureSettings,
     voxel_material::{
         ForceTorque, FreeBody, MaterialPair, MaterialProperties, MovingCutTank, PressureBackend,
-        VoxelMaterialConfig, VoxelMaterialPhysics,
+        RigidWallVelocity, VoxelMaterialConfig, VoxelMaterialPhysics,
     },
 };
 
@@ -367,4 +367,66 @@ fn cancelled_and_invalid_steps_preserve_the_body() {
     tank.step_free_body_up_to(0.002, &mut body, none, |_| false)
         .unwrap();
     assert!(body.velocity_m_s[1] > 0.);
+}
+
+#[test]
+fn walls_on_grid_planes_can_start_to_tilt() {
+    // The end walls lie exactly on grid planes. A yaw far below one
+    // voxel leaves slivers there that no endpoint geometry can resolve.
+    let mesh = block([0.25, 0.29, 0.25], [0.75, 0.64, 0.75]);
+    let h = 1. / 16.;
+    for exponent in [3, 5, 8, 11, 14, 17] {
+        let mut body = FreeBody::uniform(&mesh, 1000.).unwrap();
+        let mut tank = tank(16, &mesh, water(), 1.);
+        let dt = 0.01;
+        body.angular_velocity_rad_s[1] = 10_f64.powi(-exponent) / dt;
+        let start = body;
+        let step = tank
+            .step_free_body_up_to(dt, &mut body, none, |_| false)
+            .unwrap_or_else(|e| panic!("1e-{exponent} rad: {e:?}"));
+        for d in 0..3 {
+            let shift = step.adjustment_m[d];
+            assert!(shift.abs() <= 1.001e-3 * h);
+            let expected = start.velocity_m_s[d] * step.fluid.dt + shift;
+            assert!((body.center_m[d] - start.center_m[d] - expected).abs() < 1e-15);
+        }
+    }
+    // A guided axis never moves, even to leave a grid plane.
+    let mut body = FreeBody::uniform(&mesh, 1000.).unwrap();
+    body.free_translation = [false; 3];
+    body.angular_velocity_rad_s[1] = 1e-3;
+    let center = body.center_m;
+    let mut tank = tank(16, &mesh, water(), 1.);
+    let _ = tank.step_free_body_up_to(0.01, &mut body, none, |_| false);
+    assert_eq!(body.center_m, center);
+}
+
+#[test]
+fn neighboring_voxels_agree_on_a_wall_leaving_their_common_plane() {
+    // The voxel below the plane once rounded away the displacement that
+    // the voxel above it kept, and the wall patch between them was lost.
+    let (s, c) = 0.1_f64.sin_cos();
+    let raft = block([-0.25, -0.06, -0.2], [0.25, 0.06, 0.2]);
+    let vertices = raft
+        .vertices()
+        .iter()
+        .map(|&[x, y, z]| [0.5 + x, 0.5 + c * y - s * z, 0.5 + s * y + c * z])
+        .collect();
+    let mesh = CollisionMesh::new(
+        vertices,
+        raft.triangles().to_vec(),
+        MeshPolicy::TwoSidedSurface,
+    )
+    .unwrap();
+    let dt = 0.01;
+    for (translation, yaw) in [([0.; 3], 1e-4), ([1e-18, 0., 0.], 0.)] {
+        let wall = RigidWallVelocity {
+            translation_m_s: translation.map(|x: f64| x / dt),
+            angular_velocity_rad_s: [0., yaw / dt, 0.],
+            pivot_m: [0.5; 3],
+        };
+        tank(24, &mesh, water(), 1.)
+            .step_bodies(dt, &[wall], |_| false)
+            .unwrap_or_else(|e| panic!("{translation:?} {yaw}: {e:?}"));
+    }
 }
