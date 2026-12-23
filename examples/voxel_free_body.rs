@@ -98,7 +98,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let (mesh, density, load) = match case.as_str() {
         "ball" => (ball([0.5, 0.72, 0.5], 0.12)?, 600., 0.),
-        "raft" => (raft([0.5, 0.5, 0.5], [0.24, 0.06, 0.19], 0.1)?, 500., 0.01),
+        "raft" => (raft([0.5, 0.5, 0.5], [0.25, 0.06, 0.2], 0.1)?, 500., 0.01),
         _ => return Err("choose ball or raft".into()),
     };
     let grid = GridGeometry::new([n; 3], [1. / n as f64; 3], [0.; 3])?;

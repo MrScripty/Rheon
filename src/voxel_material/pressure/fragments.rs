@@ -16,6 +16,9 @@ pub(in crate::voxel_material) struct FragmentInput<'a> {
     pub fractions: &'a [Parts],
     pub velocity_m_s: &'a [f64],
     pub homogeneous: bool,
+    /// All velocities, also on closed faces, are relative to a frame with
+    /// a constant velocity. Only valid between two poses.
+    pub moving_frame: bool,
     pub scratch_limit: usize,
 }
 
@@ -197,7 +200,13 @@ impl MaterialProjectionWorkspace {
             .with_periodic_axes(state.periodic)?
             .with_solid(state.solid())
             .with_open_faces(open_boundary(state, !physical_ends));
-        base.validate_velocity_f64(state.velocity.each_ref().map(Vec::as_slice))?;
+        if data.moving_frame {
+            if endpoint {
+                return Err(Error::GeometryMismatch);
+            }
+        } else {
+            base.validate_velocity_f64(state.velocity.each_ref().map(Vec::as_slice))?;
+        }
         data.check(old, next)?;
         // Mesh construction has already released the triangle scratch.
         // Retained face runs remain live until the last pressure correction.

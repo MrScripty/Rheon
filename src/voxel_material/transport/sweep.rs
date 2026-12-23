@@ -22,6 +22,8 @@ pub(in crate::voxel_material) struct Sweep<'a> {
     pub velocity: &'a mut [Vec<f64>; 3],
     pub dt: f64,
     pub wall: Walls<'a>,
+    /// Velocity of the walls without a numerical shift of their pose.
+    pub momentum_wall: Walls<'a>,
     pub split: Option<(
         &'a mut crate::voxel_material::moving::fragments::Interval,
         &'a mut [crate::voxel_material::pressure::FragmentFlow],

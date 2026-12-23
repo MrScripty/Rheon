@@ -53,20 +53,24 @@ results.
 | Raft listing by 4° | Righting moment within 0.05% of `m g GM sin θ` and lift within 0.1% of the weight |
 | Rising sphere at 1% of the water density | No reversal of acceleration in 0.196 s |
 
-The example raft completed 2 s at 20, 24, 28, 32 and 40 voxels/m. The
-sphere completed 2 s at 24 and 32.
+The example raft completed 4 s at 20, 24, 28 and 32 voxels/m. Its end walls
+start on grid planes at all four. The sphere completed 3 s at 24.
 
 ## Limits
 
 - **Sharp tilted hulls do not work yet.** A V-shaped hull with a pointed bow
-  failed in all 24 combinations of pose and resolution tried, before 0.21 s
-  of a 0.5 s run. Most stopped with `UnresolvedCell`. Two pockets
-  separated by a thin tilted edge cannot be divided by four boxes aligned
-  with the grid.
-- **Keep flat faces off the grid planes.** A face on a grid plane that
-  tilts by less than about 1e-4 rad in a step usually fails with
-  `InsufficientPrecision` or `UnresolvedCell`, and a shorter step does not
-  help. Offset the body by a fraction of a voxel.
+  completed none of 24 combinations of pose and resolution over 0.5 s. In 21
+  the step stopped with `UnresolvedCell`, and three reached a limit of 240 s
+  of run time. Two pockets separated by a thin tilted edge cannot be
+  divided by four boxes aligned with the grid.
+- A face that barely leaves a grid plane can create slivers below rounding.
+  The step then moves the body by up to 0.001 voxel widths and reports the
+  shift in `adjustment_m`. The fluid makes room for the shift, but neither
+  the fluid nor the body gains momentum from it. A shifted step needs one
+  more pressure solve. In a survey of 128 small motions of a raft with
+  walls on grid planes, 92 failed without the shift and none with it. Guided
+  axes never shift, so a fully guided body can still fail there.
+  Prescribed motion with `step_bodies` has no such adjustment.
 - The pose is first order in time and drag acts explicitly. Use short steps
   for a very light body in a viscous fluid.
 - One body, no contact with walls, and CPU pressure only.

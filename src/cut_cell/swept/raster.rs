@@ -106,20 +106,22 @@ impl Triangle<'_> {
     pub(super) fn clipped(&self, bounds: Bounds, t: f64, work: &mut Work<'_>) -> Result<Polygon> {
         work.visit()?;
         let tri = self.at(bounds.lo, t);
+        let far = self.at(bounds.hi, t);
         let size = sub(bounds.hi, bounds.lo);
         let normal = cross(sub(tri[1], tri[0]), sub(tri[2], tri[0]));
         if normal == [0.; 3] || normal.iter().any(|x| !x.is_finite()) {
             return Err(Invalid::InsufficientPrecision.into());
         }
         let mut poly = Polygon::triangle(tri);
+        poly.far[..3].copy_from_slice(&far);
         for (d, n) in normal.into_iter().enumerate() {
-            let [a, b] = poly.range(d);
             // A facet permanently on a grid plane belongs to the wet
             // side only, as in the endpoint clipping convention.
-            if a == b && ((a == 0. && n < 0.) || (a == size[d] && n > 0.)) {
+            let on = |side: &[Point]| side[..poly.len].iter().all(|v| v[d] == 0.);
+            if (n < 0. && on(&poly.vertices)) || (n > 0. && on(&poly.far)) {
                 return Ok(Polygon::default());
             }
-            poly = poly.slab(d, [a, b], 0., size[d])?;
+            poly = poly.inside(d, size[d])?;
             if poly.len < 3 {
                 return Ok(Polygon::default());
             }
@@ -129,9 +131,15 @@ impl Triangle<'_> {
 }
 
 // Each of six half-planes can add at most one vertex to the triangle.
+//
+// `far` holds the position relative to the upper corner of the box. Next to
+// that corner a coordinate from the lower one rounds away a displacement
+// below one ulp of the box size. The neighbor across the plane keeps it,
+// so the two boxes would divide the same facet differently.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Polygon {
     vertices: [Point; 9],
+    far: [Point; 9],
     len: usize,
 }
 
@@ -182,41 +190,63 @@ impl Polygon {
             .fold([a, a], |[lo, hi], v| [lo.min(v[d]), hi.max(v[d])])
     }
 
-    fn push(&mut self, p: Point) -> Result<()> {
-        if self.len > 0 && (self.vertices[self.len - 1] == p || self.vertices[0] == p) {
+    fn push(&mut self, p: Point, far: Point) -> Result<()> {
+        let same = |i: usize| self.vertices[i] == p && self.far[i] == far;
+        if self.len > 0 && (same(self.len - 1) || same(0)) {
             return Ok(());
         }
         *self
             .vertices
             .get_mut(self.len)
             .ok_or(Invalid::InsufficientPrecision)? = p;
+        self.far[self.len] = far;
         self.len += 1;
         Ok(())
     }
 
-    fn clip(&self, d: usize, plane: f64, above: bool) -> Result<Self> {
+    // Keep one side of an axis plane given the signed distance of each
+    // vertex. New vertices take the exact coordinates in `at`.
+    fn clip(
+        &self,
+        d: usize,
+        at: [f64; 2],
+        above: bool,
+        distance: impl Fn(usize) -> f64,
+    ) -> Result<Self> {
         let mut out = Self::default();
-        let mut a = self.vertices[self.len - 1];
-        for &b in self.points() {
-            if (a[d] < plane && plane < b[d]) || (b[d] < plane && plane < a[d]) {
-                let (x, y) = if (a[d] - plane).abs() < (b[d] - plane).abs()
-                    || ((a[d] - plane).abs() == (b[d] - plane).abs() && a[d] < b[d])
-                {
-                    (a, b)
+        let mut a = self.len - 1;
+        for b in 0..self.len {
+            let (sa, sb) = (distance(a), distance(b));
+            if (sa < 0. && 0. < sb) || (sb < 0. && 0. < sa) {
+                let (x, y, sx, sy) = if sa.abs() < sb.abs() || (sa.abs() == sb.abs() && sa < sb) {
+                    (a, b, sa, sb)
                 } else {
-                    (b, a)
+                    (b, a, sb, sa)
                 };
-                let t = (plane - x[d]) / (y[d] - x[d]);
-                let mut v = array::from_fn(|j| x[j] + t * (y[j] - x[j]));
-                v[d] = plane;
-                out.push(v)?;
+                let t = -sx / (sy - sx);
+                let cross = |v: &[Point; 9], at: f64| {
+                    let mut p: Point = array::from_fn(|j| v[x][j] + t * (v[y][j] - v[x][j]));
+                    p[d] = at;
+                    p
+                };
+                out.push(cross(&self.vertices, at[0]), cross(&self.far, at[1]))?;
             }
-            if b[d] == plane || (b[d] > plane) == above {
-                out.push(b)?;
+            if sb == 0. || (sb > 0.) == above {
+                out.push(self.vertices[b], self.far[b])?;
             }
             a = b;
         }
         Ok(out)
+    }
+
+    fn inside(mut self, d: usize, size: f64) -> Result<Self> {
+        if self.points().iter().any(|v| v[d] < 0.) {
+            self = self.clip(d, [0., -size], true, |i| self.vertices[i][d])?;
+        }
+        if self.len >= 3 && self.far[..self.len].iter().any(|v| v[d] > 0.) {
+            self = self.clip(d, [size, 0.], false, |i| self.far[i][d])?;
+        }
+        Ok(self)
     }
 
     fn slab(mut self, d: usize, [a, b]: [f64; 2], lo: f64, hi: f64) -> Result<Self> {
@@ -225,10 +255,10 @@ impl Polygon {
             return Ok(self);
         }
         if a < lo {
-            self = self.clip(d, lo, true)?;
+            self = self.clip(d, [lo; 2], true, |i| self.vertices[i][d] - lo)?;
         }
         if self.len >= 3 && b > hi {
-            self = self.clip(d, hi, false)?;
+            self = self.clip(d, [hi; 2], false, |i| self.vertices[i][d] - hi)?;
         }
         Ok(self)
     }
