@@ -102,10 +102,9 @@ pub(super) fn gradient(state: &State, p: [usize; 3]) -> Result<[[f64; 3]; 3], Er
     for axis in Axis::ALL {
         let a = axis.index();
         let speed = |q| state.velocity[a][grid.face_unchecked(axis, q)];
-        let next = |mut q: [usize; 3]| {
-            q[a] += 1;
-            q
-        };
+        // Build a new array instead of changing the argument. Rust 1.92 to
+        // 1.95 can apply the change to the caller's copy at opt-level 1.
+        let next = |q: [usize; 3]| std::array::from_fn(|d| q[d] + usize::from(d == a));
         let avg = |q| 0.5 * speed(q) + 0.5 * speed(next(q));
         g[a][a] = divide(checked(speed(next(p)) - speed(p))?, h[a])?;
         for b in 0..3 {
