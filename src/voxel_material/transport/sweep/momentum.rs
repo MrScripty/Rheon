@@ -3,6 +3,7 @@
 use super::{
     Axis, Error, MovingTransportReport, State, Sweep, TransportWorkspace, checked, roundoff,
 };
+use crate::voxel_material::ordered::in_order;
 use crate::voxel_material::transport::{MomentumFluxes, adjacent_cell, face_side};
 
 type Point = [usize; 3];
@@ -59,12 +60,13 @@ impl Dual<'_> {
     // denominator means that a small control exports its updated speed.
     // Both updates are convex combinations of the original speed and
     // incoming speeds. A zero marks a fixed face or a duplicate seam.
+    // Also return the mass error in kg.
     fn weights(
         &self,
         next: &State,
         p: Point,
-        report: &mut MovingTransportReport,
-    ) -> Result<f64, Error> {
+        max_volume_error_m3: f64,
+    ) -> Result<(f64, f64), Error> {
         let old_mass = dual_mass(self.state, self.axis, p);
         let new_mass = dual_mass(next, self.axis, p);
         let mut incoming = 0.;
@@ -83,7 +85,7 @@ impl Dual<'_> {
         let budget = roundoff(
             512,
             rho * self.state.geometry().cell_volume() + old_mass + new_mass + incoming + outgoing,
-        )? + rho * report.max_volume_error_m3;
+        )? + rho * max_volume_error_m3;
         if error > budget {
             return Err(Error::Balance {
                 stage: "moving dual mass",
@@ -91,7 +93,6 @@ impl Dual<'_> {
                 budget,
             });
         }
-        report.dual_mass_error_kg = report.dual_mass_error_kg.max(error);
         let implicit = old_mass == 0. || new_mass == 0. || outgoing > 0.5 * old_mass;
         let mass = if implicit {
             old_mass + incoming
@@ -101,7 +102,7 @@ impl Dual<'_> {
         if !mass.is_normal() || mass <= 0. {
             return Err(Error::ArithmeticFailure);
         }
-        Ok(if implicit { mass } else { -mass })
+        Ok((if implicit { mass } else { -mass }, error))
     }
 
     fn update(
@@ -199,27 +200,41 @@ impl TransportWorkspace {
             // uncorrected rates instead for the signed update weights.
             let initial = &mut sweep.velocity[d];
             let weights = &mut sweep.rates[d];
+            let weights_len = weights.len();
             let mut implicit = false;
-            for (i, w) in weights.iter_mut().enumerate() {
-                if i % 4096 == 0 && cancel() {
-                    return Err(Error::Cancelled);
-                }
-                let p = position(dims, i);
-                *w = 0.;
-                if state.periodic.0[d] && p[d] == n {
-                    continue;
-                }
-                if state.face_active(a, p) || next.face_active(a, p) {
-                    *w = dual.weights(next, p, report)?;
-                    implicit |= *w > 0.;
-                } else if state.periodic.active_face(d, p[d], n) {
+            let volume_error = report.max_volume_error_m3;
+            in_order(
+                &mut (&mut *weights, &mut *initial),
+                weights_len,
+                &mut cancel,
+                |_, i| {
+                    let p = position(dims, i);
+                    if state.periodic.0[d] && p[d] == n {
+                        return Ok(((0., 0.), None));
+                    }
+                    if state.face_active(a, p) || next.face_active(a, p) {
+                        return Ok((dual.weights(next, p, volume_error)?, None));
+                    }
+                    if !state.periodic.active_face(d, p[d], n) {
+                        return Ok(((0., 0.), None));
+                    }
                     // A fixed internal velocity enters the neighboring
                     // dual control as a prescribed rigid-wall sample.
                     let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
-                    initial[i] = sweep.momentum_wall.get(cut.face_body(a, i))?.speed(d, x)?;
-                }
-                next.velocity[d][i] = initial[i];
-            }
+                    let wall = sweep.momentum_wall.get(cut.face_body(a, i))?;
+                    Ok(((0., 0.), Some(wall.speed(d, x)?)))
+                },
+                |(weights, initial), i, ((weight, error), wall)| {
+                    weights[i] = weight;
+                    implicit |= weight > 0.;
+                    report.dual_mass_error_kg = report.dual_mass_error_kg.max(error);
+                    if let Some(speed) = wall {
+                        initial[i] = speed;
+                    }
+                    Ok(())
+                },
+            )?;
+            next.velocity[d].copy_from_slice(initial);
             let values = &mut next.velocity[d];
             if implicit {
                 const LIMIT: usize = 256;
@@ -252,29 +267,52 @@ impl TransportWorkspace {
                     }
                 }
             }
-            for (i, &w) in weights.iter().enumerate() {
-                if i % 4096 == 0 && cancel() {
-                    return Err(Error::Cancelled);
-                }
-                if w < 0. {
-                    values[i] = dual.update(i, position(dims, i), initial, weights, values)?;
-                }
-            }
+            // An explicit update reads only implicit and initial speeds.
+            in_order(
+                &mut values[..],
+                weights_len,
+                &mut cancel,
+                |values, i| {
+                    if weights[i] < 0. {
+                        dual.update(i, position(dims, i), initial, weights, values)
+                            .map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                },
+                |values, i, speed| {
+                    if let Some(speed) = speed {
+                        values[i] = speed;
+                    }
+                    Ok(())
+                },
+            )?;
             // A just-covered face participates up to the end of transport,
             // then becomes a closed sample for the endpoint operator.
-            for i in 0..weights.len() {
-                let p = position(dims, i);
-                // Retain the actual donor speeds, including the solution
-                // at implicit pressure half-cells, for the exchange ledger.
-                if weights[i] > 0. {
-                    initial[i] = next.velocity[d][i];
-                }
-                if !next.face_active(a, p) {
-                    next.velocity[d][i] = face_side(p[d], n)
-                        .and_then(|side| next.prescribed_normal(a, side, p))
-                        .unwrap_or(0.);
-                }
-            }
+            in_order(
+                &mut (&mut *next, &mut *initial),
+                weights_len,
+                &mut cancel,
+                |(next, _), i| {
+                    let p = position(dims, i);
+                    Ok((!next.face_active(a, p)).then(|| {
+                        face_side(p[d], n)
+                            .and_then(|side| next.prescribed_normal(a, side, p))
+                            .unwrap_or(0.)
+                    }))
+                },
+                |(next, initial), i, fixed| {
+                    // Retain the actual donor speeds, including the solution
+                    // at implicit pressure half-cells, for the exchange ledger.
+                    if weights[i] > 0. {
+                        initial[i] = next.velocity[d][i];
+                    }
+                    if let Some(speed) = fixed {
+                        next.velocity[d][i] = speed;
+                    }
+                    Ok(())
+                },
+            )?;
             state.periodic.copy_seam(grid, a, initial);
             state.periodic.copy_seam(grid, a, &mut next.velocity[d]);
         }

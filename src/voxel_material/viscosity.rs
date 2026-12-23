@@ -16,6 +16,7 @@ mod interface;
 mod outer;
 pub mod sst;
 mod wale;
+use super::ordered::in_order;
 use super::{
     ForceTorque, VoxelMaterialError, VoxelMaterialState, capacity, check_limit, checked, divide,
     face_mass, faces, gamma, multiply, payload, upper,
@@ -343,16 +344,13 @@ impl Response {
 /// At most one strain for each axis at a point.
 type Strains = [Option<Strain>; 3];
 
-// Points evaluated together. This bounds the scratch to 4 MB on any grid.
-const STRAIN_BATCH: usize = 4096;
-
 pub(crate) struct MaterialViscosityWorkspace {
     grid: GridGeometry,
     eddy: Option<eddy::Wale>,
     sst: Option<Box<channel_sst::Channel>>,
     quadratic_outer: bool,
     #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
-    pub(super) gpu: Option<rheon_cuda::CutWorkspace>,
+    gpu: Option<cuda::Exclusive<rheon_cuda::CutWorkspace>>,
     ku: [Vec<f64>; 3],
     row_bound: [Vec<f64>; 3],
     dissipation: f64,
@@ -570,8 +568,7 @@ impl MaterialViscosityWorkspace {
         self.assemble_bulk_with_wall(state, region, None, cancelled)
     }
 
-    /// Find the strains of each point in parallel. Add them in the order of
-    /// the points, so the result does not depend on the thread count.
+    /// Evaluate the strains of each point, then add them in order.
     fn apply_strains(
         &mut self,
         state: &VoxelMaterialState,
@@ -580,37 +577,29 @@ impl MaterialViscosityWorkspace {
         cancelled: &mut impl FnMut() -> bool,
         find: impl Fn(&Self, [usize; 3], &mut Strains) -> Result<(), VoxelMaterialError> + Sync,
     ) -> Result<(), VoxelMaterialError> {
-        let count = dims.into_iter().product::<usize>();
-        let mut batch = Vec::new();
-        batch
-            .try_reserve_exact(count.min(STRAIN_BATCH))
-            .map_err(|_| VoxelMaterialError::AllocationFailed)?;
-        batch.resize(count.min(STRAIN_BATCH), [None; 3]);
-        for first in (0..count).step_by(STRAIN_BATCH) {
-            if cancelled() {
-                return Err(VoxelMaterialError::Cancelled);
-            }
-            let used = &mut batch[..(count - first).min(STRAIN_BATCH)];
-            let this = &*self;
-            crate::parallel::try_for_each_costly_chunk_mut(used, 128, |start, points| {
-                for (i, rows) in points.iter_mut().enumerate() {
-                    let i = first + start + i;
-                    let p = [i % dims[0], i / dims[0] % dims[1], i / (dims[0] * dims[1])];
-                    *rows = [None; 3];
-                    find(this, p, rows)?;
+        in_order(
+            self,
+            dims.into_iter().product(),
+            cancelled,
+            |this, i| {
+                let p = [i % dims[0], i / dims[0] % dims[1], i / (dims[0] * dims[1])];
+                let mut rows = [None; 3];
+                find(this, p, &mut rows)?;
+                Ok(rows)
+            },
+            |this, _, rows| {
+                for row in rows.iter().flatten() {
+                    if let (Some(wall), true) = (moving, row.wall) {
+                        let pair = [row.dofs[0], row.dofs[1]];
+                        this.rigid_normal(state, wall, &pair, row.weight)?;
+                    } else {
+                        let dofs = &row.dofs[..row.len];
+                        this.add_response::<false>(state, dofs, &row.response)?;
+                    }
                 }
-                Ok::<(), VoxelMaterialError>(())
-            })?;
-            for row in used.iter().flatten().flatten() {
-                if let (Some(wall), true) = (moving, row.wall) {
-                    let pair = [row.dofs[0], row.dofs[1]];
-                    self.rigid_normal(state, wall, &pair, row.weight)?;
-                } else {
-                    self.add_response::<false>(state, &row.dofs[..row.len], &row.response)?;
-                }
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     fn normal_strains(

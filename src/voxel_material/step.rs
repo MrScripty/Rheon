@@ -1352,7 +1352,7 @@ impl VoxelMaterialSimulation {
     pub fn uses_cuda_viscosity(&self) -> bool {
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
         {
-            self.viscosity.gpu.is_some()
+            self.viscosity.uses_device()
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux", target_arch = "x86_64")))]
         {
@@ -1614,7 +1614,7 @@ impl VoxelMaterialSimulation {
                 velocity: &mut self.candidate.velocity,
                 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
                 gpu: if self.cuda_momentum {
-                    self.viscosity.gpu.as_mut()
+                    self.viscosity.device()
                 } else {
                     None
                 },
@@ -1890,7 +1890,7 @@ impl VoxelMaterialSimulation {
             || cancelled(VoxelMaterialStage::Projection),
             #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
             if self.cuda_momentum {
-                self.viscosity.gpu.as_mut()
+                self.viscosity.device()
             } else {
                 None
             },

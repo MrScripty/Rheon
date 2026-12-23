@@ -9,6 +9,7 @@ mod flux_tree;
 mod inlet;
 pub mod layered;
 mod moving;
+mod ordered;
 pub use moving::{FluidFragment, FragmentAperture, FragmentConnection, MovingTransportReport};
 mod pressure;
 mod pressure_work;
@@ -217,21 +218,45 @@ fn compensated(
     values: impl Iterator<Item = Result<f64, VoxelMaterialError>>,
     checked: impl Fn(f64) -> Result<f64, VoxelMaterialError>,
 ) -> Result<f64, VoxelMaterialError> {
-    let mut total = 0.0_f64;
-    let mut correction = 0.0_f64;
+    let mut sum = Compensated::default();
     for value in values {
-        let value = value?;
-        checked(value)?;
-        let next = checked(total + value)?;
-        let error = if total.abs() >= value.abs() {
-            checked((total - next) + value)?
-        } else {
-            checked((value - next) + total)?
-        };
-        correction = checked(correction + error)?;
-        total = next;
+        sum.add_with(value?, &checked)?;
     }
-    checked(total + correction)
+    checked(sum.total + sum.correction)
+}
+
+/// Running sum that also collects the rounding error of each addition.
+#[derive(Default)]
+struct Compensated {
+    total: f64,
+    correction: f64,
+}
+
+impl Compensated {
+    fn add(&mut self, value: f64) -> Result<(), VoxelMaterialError> {
+        self.add_with(value, &checked)
+    }
+
+    fn total(&self) -> Result<f64, VoxelMaterialError> {
+        checked(self.total + self.correction)
+    }
+
+    fn add_with(
+        &mut self,
+        value: f64,
+        checked: &impl Fn(f64) -> Result<f64, VoxelMaterialError>,
+    ) -> Result<(), VoxelMaterialError> {
+        checked(value)?;
+        let next = checked(self.total + value)?;
+        let error = if self.total.abs() >= value.abs() {
+            checked((self.total - next) + value)?
+        } else {
+            checked((value - next) + self.total)?
+        };
+        self.correction = checked(self.correction + error)?;
+        self.total = next;
+        Ok(())
+    }
 }
 pub(crate) fn coordinate(grid: &GridGeometry, cell: usize) -> [usize; 3] {
     let [nx, ny, _] = grid.counts();
