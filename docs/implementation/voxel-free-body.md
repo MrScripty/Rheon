@@ -118,8 +118,9 @@ start on grid planes at all four. The sphere completed 3 s at 24.
 - The pose is first order in time and drag acts explicitly. Use short steps
   for a very light body in a viscous fluid.
 - Body and water together do not keep their momentum exactly, as the table
-  above shows. The error does not shrink on finer grids. When a wall closes a
-  grid face, the momentum stored there is dropped, which is the likely cause.
+  above shows. The error does not shrink from 16 to 48 voxels. Transport loses
+  momentum on grid faces that a wall closes or blocks. Both pressure solves add
+  errors that partly cancel it.
 - One body and no contact with walls.
 - `CudaMultigrid` moves only the pressure iterations to the GPU. Cutting,
   transport and viscosity still run on the CPU. With 8 CPU threads, whole
