@@ -8,6 +8,7 @@
 use std::{ffi::c_void, fmt, ptr::NonNull};
 mod channel;
 pub use channel::{ChannelDevice, ChannelRows};
+mod correction;
 mod cut;
 pub use cut::{CutWorkspace, MomentumInput};
 mod phase;
@@ -25,7 +26,25 @@ pub struct Stencil<'a> {
     pub lower: [&'a [f64]; 3],
 }
 
+/// A sparse symmetric correction of the stencil, the sum of sign·c·cᵀ over
+/// its columns. An entry stands for w·(x[a] − x[b]). The second cell is
+/// u32::MAX for w·x[a]. The preconditioner does not see the correction.
+#[derive(Clone, Copy)]
+pub struct Correction<'a> {
+    /// End of the entries of each column.
+    pub ends: &'a [usize],
+    pub signs: &'a [f64],
+    pub cells: &'a [[u32; 2]],
+    pub weights: &'a [f64],
+}
+
 unsafe extern "C" {
+    fn rheon_cuda_pcg_correct(
+        owner: *mut c_void,
+        counts: *const i32,
+        integers: *const *const i32,
+        reals: *const *const f64,
+    ) -> i32;
     fn rheon_cuda_pcg_create(
         nx: i32,
         ny: i32,
@@ -161,6 +180,19 @@ impl Workspace {
         rhs: &[f64],
         reference: Option<usize>,
     ) -> Result<Solve<'_>, Error> {
+        self.begin_with_correction(stencil, None, rhs, reference)
+    }
+
+    /// Solve with the stencil plus a sparse correction. The sum must keep the
+    /// definiteness of the stencil and vanish for a constant pressure if a
+    /// reference is given.
+    pub fn begin_with_correction(
+        &mut self,
+        stencil: Stencil<'_>,
+        correction: Option<Correction<'_>>,
+        rhs: &[f64],
+        reference: Option<usize>,
+    ) -> Result<Solve<'_>, Error> {
         let gauge = match reference {
             Some(i) if self.multigrid && i < self.count => {
                 i32::try_from(i).map_err(|_| Error::InvalidInput)?
@@ -180,6 +212,7 @@ impl Workspace {
         {
             return Err(Error::InvalidInput);
         }
+        self.correct(correction)?;
         let pointers = fields.map(<[f64]>::as_ptr);
         // SAFETY: All five field pointers and the RHS point to initialized
         // slices of count elements. Native drains outstanding uploads before

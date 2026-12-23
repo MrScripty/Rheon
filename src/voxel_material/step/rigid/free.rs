@@ -297,7 +297,7 @@ impl MovingCutTank {
     /// `body` holds the new pose and velocity. An error leaves it unchanged.
     ///
     /// Requires a tank from [Self::new_with_fragmented_shell] with one body
-    /// and a CPU pressure backend. Set the initial fluid velocity to match a
+    /// and its pressure backend. Set the initial fluid velocity to match a
     /// moving body with [Self::initialize_velocity]. If a wall lies too
     /// close to a grid plane, the pose moves by up to 0.001 voxel widths
     /// and [FreeBodyStep::adjustment_m] reports the shift. The pose is first order

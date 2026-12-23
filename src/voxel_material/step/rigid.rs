@@ -107,7 +107,8 @@ impl MovingCutTank {
     /// Resolve two disjoint fluid pockets in the same voxel around an
     /// upright rectangular prism. The body may translate and turn about Y.
     /// The input fraction is uniform across any initially separated parts.
-    /// Uses a CPU pressure backend. A gas label can mark each pocket.
+    /// Supports every pressure backend except [PressureBackend::Cuda]. A gas
+    /// label can mark each pocket.
     pub fn new_with_fragmented_prism(
         grid: GridGeometry,
         materials: MaterialPair,
@@ -139,7 +140,8 @@ impl MovingCutTank {
     ///
     /// Supply a fraction per Cartesian cell. Initially separated parts
     /// inherit the same fraction. Requires one layer of exterior clearance,
-    /// CPU pressure, no periodic axes and zero surface tension.
+    /// no periodic axes and zero surface tension. Supports every pressure
+    /// backend except [PressureBackend::Cuda].
     pub fn new_with_fragmented_shell(
         grid: GridGeometry,
         materials: MaterialPair,
@@ -194,7 +196,7 @@ impl MovingCutTank {
         backend: PressureBackend,
         build: impl FnOnce(&GridGeometry, usize) -> Result<CutCellGeometry, crate::CutCellError>,
     ) -> Result<Self, Error> {
-        if backend.is_cuda()
+        if backend == PressureBackend::Cuda
             || physics.surface_tension_n_m != 0.
             || physics.periodic_axes.contains(&true)
         {
@@ -580,7 +582,7 @@ impl MovingCutTank {
             &mut memory,
         )?;
         if let Some(data) = &interval {
-            if sim.pressure_backend().is_cuda() {
+            if sim.pressure_backend() == PressureBackend::Cuda {
                 return Err(Error::UnsupportedCutCellPhysics);
             }
             if let Some(previous) = &self.fragments {

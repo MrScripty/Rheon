@@ -1481,7 +1481,9 @@ timestep. Thermal evolution, solid forces and motion run on the CPU.
 Host allocation admission uses `minimum_payload_with_backend`. CUDA owns
 80 bytes per fine cell for stencil fields and iteration vectors. Multigrid
 adds 64 bytes per coarse cell. `PressureBackend::device_array_bytes` gives
-the total excluding CUDA runtime and cuBLAS allocations. A CUDA initialization error is returned to the caller.
+the total excluding CUDA runtime and cuBLAS allocations. It also excludes the
+sparse correction for split voxels and free bodies, which grows with their
+surface. A CUDA initialization error is returned to the caller.
 Each pressure backend reports a stopped projection as
 `VoxelMaterialError::Cancelled`. The candidate timestep is discarded, so the
 desktop can retain the accepted frames and finalize their archive as cancelled.

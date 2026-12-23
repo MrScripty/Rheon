@@ -13,6 +13,11 @@
 use super::graph::Row;
 use super::reduction::Elimination;
 use super::{Budget, Error, FragmentInput, MAX_PARTS, Parts, checked, divide, multiply, sum};
+#[cfg(any(
+    test,
+    all(feature = "cuda", target_os = "linux", target_arch = "x86_64")
+))]
+use crate::operator::LowRank;
 use crate::operator::{OperatorError, PressureElimination};
 use crate::voxel_material::{RigidWallVelocity, VoxelMaterialState as State};
 use crate::{CutCellGeometry, CutCellWall};
@@ -90,7 +95,8 @@ impl Factor {
         Ok(Self { lower, free })
     }
 
-    pub fn solve(&self, mut x: Motion) -> Motion {
+    /// Apply the inverse of the lower factor alone.
+    fn forward(&self, mut x: Motion) -> Motion {
         for (v, free) in x.iter_mut().zip(self.free) {
             if !free {
                 *v = 0.;
@@ -101,6 +107,12 @@ impl Factor {
             let known: f64 = (0..i).map(|j| l[i][j] * x[j]).sum();
             x[i] = (x[i] - known) / l[i][i];
         }
+        x
+    }
+
+    pub fn solve(&self, x: Motion) -> Motion {
+        let mut x = self.forward(x);
+        let l = &self.lower;
         for i in (0..6).rev() {
             let known: f64 = (i + 1..6).map(|j| l[j][i] * x[j]).sum();
             x[i] = (x[i] - known) / l[i][i];
@@ -266,6 +278,25 @@ impl PressureElimination for Coupling<'_> {
             if !out[*cell].is_finite() {
                 return Err(OperatorError::ArithmeticFailure);
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        test,
+        all(feature = "cuda", target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn columns(&self, out: &mut LowRank) -> Result<(), OperatorError> {
+        if let Some(inner) = self.inner {
+            inner.columns(out)?;
+        }
+        // G̃ S⁻¹ G̃ᵀ with S = L Lᵀ has the columns G̃ L⁻ᵀ.
+        for i in (0..6).filter(|&i| self.factor.free[i]) {
+            let column = self.cells.iter();
+            out.push(
+                1.,
+                column.map(|(cell, g)| ([*cell, usize::MAX], self.factor.forward(*g)[i])),
+            )?;
         }
         Ok(())
     }

@@ -136,7 +136,7 @@ fn split_pressure_admits_all_scratch_and_returns_only_retained_bytes() {
 
 #[test]
 #[ignore = "requires the cuda feature and a CUDA device"]
-fn cuda_rejects_split_projection_without_falling_back_to_a_merged_cell() {
+fn cuda_jacobi_rejects_split_projection_without_falling_back_to_a_merged_cell() {
     let cut = blade(20);
     let layout = FragmentLayout::new(&[&cut], LIMIT).unwrap();
     let geo = layout.at(&cut, LIMIT).unwrap();
@@ -144,15 +144,14 @@ fn cuda_rejects_split_projection_without_falling_back_to_a_merged_cell() {
     let fractions = vec![blade_values([0.5; 2]); geo.cells().len()];
     let speed = vec![0.; geo.faces().len() + geo.links().len()];
     let data = input(&geo, &geo, &fractions, &speed);
-    for backend in [PressureBackend::Cuda, PressureBackend::CudaMultigrid] {
-        let mut ws = MaterialProjectionWorkspace::new_with_backend(&st, LIMIT, backend).unwrap();
-        assert!(matches!(
-            ws.project_fragment_wall(&st, data, Walls(&[STILL]), DT, SETTINGS, || false),
-            Err(Error::UnsupportedCutCellPhysics)
-        ));
-        assert!(matches!(
-            ws.project_fragment_sweep(&st, &cut, data, Walls(&[STILL]), (DT, SETTINGS), || false),
-            Err(Error::UnsupportedCutCellPhysics)
-        ));
-    }
+    let backend = PressureBackend::Cuda;
+    let mut ws = MaterialProjectionWorkspace::new_with_backend(&st, LIMIT, backend).unwrap();
+    assert!(matches!(
+        ws.project_fragment_wall(&st, data, Walls(&[STILL]), DT, SETTINGS, || false),
+        Err(Error::UnsupportedCutCellPhysics)
+    ));
+    assert!(matches!(
+        ws.project_fragment_sweep(&st, &cut, data, Walls(&[STILL]), (DT, SETTINGS), || false),
+        Err(Error::UnsupportedCutCellPhysics)
+    ));
 }

@@ -149,12 +149,12 @@ impl MaterialProjectionWorkspace {
             return Err(Error::GeometryMismatch);
         }
         if matches!(self.pressure, PressureSolver::Channel(_))
-            || (!data.old.cells().is_empty() && !matches!(self.pressure, PressureSolver::Cpu(_)))
+            || (!data.old.cells().is_empty() && !self.pressure.supports_elimination())
         {
             return Err(Error::UnsupportedCutCellPhysics);
         }
         let endpoint = target.is_none();
-        if body.is_some() && (!endpoint || !matches!(self.pressure, PressureSolver::Cpu(_))) {
+        if body.is_some() && (!endpoint || !self.pressure.supports_elimination()) {
             return Err(Error::UnsupportedCutCellPhysics);
         }
         // Separate pockets accelerate the body even before the shared
