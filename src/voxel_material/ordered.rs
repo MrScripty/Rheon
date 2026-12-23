@@ -100,6 +100,97 @@ pub(crate) fn in_order_by<C: Sync + ?Sized, T: Send, E: LoopError>(
     Ok(())
 }
 
+/// Items per block and blocks between two cancellation checks.
+const BLOCK: usize = 1024;
+const BLOCKS: usize = 128;
+
+/// Visit every index with its own elements of two outputs. Each block of
+/// indices starts from `init` and collects its own part. `merge` receives
+/// the parts in order on the calling thread. The blocks do not depend on
+/// the number of threads, so neither do rounded sums. Unlike in [in_order],
+/// no work per item is left to the calling thread. The first error in the
+/// order of the blocks is returned. Outputs of later items may have changed.
+pub(super) fn in_blocks<A: Send, B: Send, P: Send>(
+    a: &mut [A],
+    b: &mut [B],
+    cancelled: &mut impl FnMut() -> bool,
+    init: impl Fn() -> P + Sync,
+    visit: impl Fn(&mut P, usize, &mut A, &mut B) -> Result<(), Error> + Sync,
+    mut merge: impl FnMut(P) -> Result<(), Error>,
+) -> Result<(), Error> {
+    assert_eq!(a.len(), b.len(), "paired outputs");
+    let run = |first: usize, a: &mut [A], b: &mut [B]| {
+        let mut part = init();
+        for (i, (a, b)) in a.iter_mut().zip(b).enumerate() {
+            visit(&mut part, first + i, a, b)?;
+        }
+        Ok::<_, Error>(part)
+    };
+    let batch = BLOCK * BLOCKS;
+    #[cfg(feature = "parallel")]
+    let mut parts: [Option<Result<P, Error>>; BLOCKS] = std::array::from_fn(|_| None);
+    for (k, (a, b)) in a.chunks_mut(batch).zip(b.chunks_mut(batch)).enumerate() {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let first = k * batch;
+        #[cfg(feature = "parallel")]
+        if a.len() > BLOCK && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            a.par_chunks_mut(BLOCK)
+                .zip(b.par_chunks_mut(BLOCK))
+                .zip(&mut parts[..])
+                .enumerate()
+                .for_each(|(j, ((a, b), part))| *part = Some(run(first + j * BLOCK, a, b)));
+            for part in parts.iter_mut().filter_map(Option::take) {
+                merge(part?)?;
+            }
+            continue;
+        }
+        let blocks = a.chunks_mut(BLOCK).zip(b.chunks_mut(BLOCK));
+        for (j, (a, b)) in blocks.enumerate() {
+            merge(run(first + j * BLOCK, a, b)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Set every value from its index.
+pub(super) fn fill<T: Send>(
+    values: &mut [T],
+    cancelled: &mut impl FnMut() -> bool,
+    find: impl Fn(usize) -> Result<T, Error> + Sync,
+) -> Result<(), Error> {
+    update(values, cancelled, |i, value| {
+        *value = find(i)?;
+        Ok(())
+    })
+}
+
+/// Change every value on its own.
+pub(super) fn update<T: Send>(
+    values: &mut [T],
+    cancelled: &mut impl FnMut() -> bool,
+    change: impl Fn(usize, &mut T) -> Result<(), Error> + Sync,
+) -> Result<(), Error> {
+    let mut none = vec![(); values.len()]; // takes no memory
+    let visit = |(): &mut (), i, value: &mut T, (): &mut ()| change(i, value);
+    in_blocks(values, &mut none, cancelled, || (), visit, Ok)
+}
+
+/// Collect a part from each block of indices, as in [in_blocks].
+pub(super) fn fold<P: Send>(
+    count: usize,
+    cancelled: &mut impl FnMut() -> bool,
+    init: impl Fn() -> P + Sync,
+    visit: impl Fn(&mut P, usize) -> Result<(), Error> + Sync,
+    merge: impl FnMut(P) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let [mut a, mut b] = [vec![(); count], vec![(); count]]; // takes no memory
+    let visit = |part: &mut P, i, (): &mut (), (): &mut ()| visit(part, i);
+    in_blocks(&mut a, &mut b, cancelled, init, visit, merge)
+}
+
 #[cfg(all(test, feature = "parallel"))]
 mod tests {
     use super::*;
@@ -138,6 +229,44 @@ mod tests {
             })
         };
         for broken in [usize::MAX, BATCH + 3, 1] {
+            assert_eq!(run(1, broken), run(4, broken));
+        }
+        assert_eq!(run(4, 1).0.unwrap_err(), Error::InvalidFraction { cell: 5 });
+    }
+
+    #[test]
+    fn blocks_give_the_same_bits_and_errors_on_any_number_of_threads() {
+        let count = 2 * BLOCK * BLOCKS + 77;
+        let run = |threads, broken: usize| {
+            pool(threads, || {
+                let mut squares = vec![0; count];
+                let mut inverses = vec![0.; count];
+                let mut total = 0.1;
+                let result = in_blocks(
+                    &mut squares,
+                    &mut inverses,
+                    &mut || false,
+                    || 0.,
+                    |sum, i, square, inverse| {
+                        if i >= broken && i % 5 == 0 {
+                            return Err(Error::InvalidFraction { cell: i });
+                        }
+                        *square = i * i;
+                        *inverse = 1. / (i + 1) as f64;
+                        *sum += *inverse;
+                        Ok(())
+                    },
+                    |sum| {
+                        total += sum;
+                        Ok(())
+                    },
+                );
+                let filled = squares.iter().enumerate().all(|(i, &v)| v == i * i);
+                assert_eq!(filled, broken == usize::MAX);
+                (result, total.to_bits())
+            })
+        };
+        for broken in [usize::MAX, 3 * BLOCK + 3, 1] {
             assert_eq!(run(1, broken), run(4, broken));
         }
         assert_eq!(run(4, 1).0.unwrap_err(), Error::InvalidFraction { cell: 5 });

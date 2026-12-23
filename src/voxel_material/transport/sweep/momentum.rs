@@ -4,7 +4,7 @@ use super::{
     Axis, Error, MovingTransportReport, State, Sweep, TransportWorkspace, checked, roundoff,
 };
 use crate::voxel_material::moving::fragments::Budget;
-use crate::voxel_material::ordered::in_order;
+use crate::voxel_material::ordered::{fold, in_blocks, in_order};
 use crate::voxel_material::transport::{MomentumFluxes, adjacent_cell, face_side};
 
 type Point = [usize; 3];
@@ -286,34 +286,34 @@ impl TransportWorkspace {
             let weights_len = weights.len();
             let mut implicit = false;
             let volume_error = report.max_volume_error_m3;
-            in_order(
-                &mut (&mut *weights, &mut *initial),
-                weights_len,
+            in_blocks(
+                weights,
+                initial,
                 &mut cancel,
-                |_, i| {
+                || (false, 0f64),
+                |(implicit, largest), i, weight, initial| {
+                    *weight = 0.;
                     let p = position(dims, i);
                     if state.periodic.0[d] && p[d] == n {
-                        return Ok(((0., 0.), None));
+                        return Ok(());
                     }
                     if state.face_active(a, p) || next.face_active(a, p) {
-                        return Ok((dual.weights(next, p, volume_error)?, None));
+                        let (value, error) = dual.weights(next, p, volume_error)?;
+                        *weight = value;
+                        *implicit |= value > 0.;
+                        *largest = largest.max(error);
+                    } else if state.periodic.active_face(d, p[d], n) {
+                        // A fixed internal velocity enters the neighboring
+                        // dual control as a prescribed rigid-wall sample.
+                        let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
+                        let wall = sweep.momentum_wall.get(cut.face_body(a, i))?;
+                        *initial = wall.speed(d, x)?;
                     }
-                    if !state.periodic.active_face(d, p[d], n) {
-                        return Ok(((0., 0.), None));
-                    }
-                    // A fixed internal velocity enters the neighboring
-                    // dual control as a prescribed rigid-wall sample.
-                    let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
-                    let wall = sweep.momentum_wall.get(cut.face_body(a, i))?;
-                    Ok(((0., 0.), Some(wall.speed(d, x)?)))
+                    Ok(())
                 },
-                |(weights, initial), i, ((weight, error), wall)| {
-                    weights[i] = weight;
-                    implicit |= weight > 0.;
+                |(part, error)| {
+                    implicit |= part;
                     report.dual_mass_error_kg = report.dual_mass_error_kg.max(error);
-                    if let Some(speed) = wall {
-                        initial[i] = speed;
-                    }
                     Ok(())
                 },
             )?;
@@ -371,15 +371,15 @@ impl TransportWorkspace {
                 },
             )?;
             let values = &next.velocity[d];
-            let mut excess = Vec::new();
-            in_order(
-                &mut excess,
+            let mut excess: Vec<Excess> = Vec::new();
+            fold(
                 weights_len,
                 &mut cancel,
-                |_, i| {
+                Vec::new,
+                |found, i| {
                     let p = position(dims, i);
                     if !state.periodic.active_face(d, p[d], n) || next.face_active(a, p) {
-                        return Ok(None);
+                        return Ok(());
                     }
                     let (momentum, mass) = if weights[i] == 0. {
                         let (momentum, incoming) = dual.received(i, p, initial, weights, values)?;
@@ -390,17 +390,22 @@ impl TransportWorkspace {
                         let mass = dual_mass(next, a, p);
                         (mass * (values[i] - speed), mass)
                     };
-                    Ok((checked(momentum)? != 0.).then_some(Excess {
-                        face: i,
-                        momentum,
-                        mass,
-                    }))
-                },
-                |excess, _, item| {
-                    if let Some(item) = item {
-                        excess.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
-                        excess.push(item);
+                    if checked(momentum)? != 0. {
+                        found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                        found.push(Excess {
+                            face: i,
+                            momentum,
+                            mass,
+                        });
                     }
+                    Ok(())
+                },
+                |found| {
+                    let more = found.len();
+                    excess
+                        .try_reserve(more)
+                        .map_err(|_| Error::AllocationFailed)?;
+                    excess.extend(found);
                     Ok(())
                 },
             )?;
@@ -409,30 +414,30 @@ impl TransportWorkspace {
             memory.used = used;
             // A just-covered face participates up to the end of transport,
             // then becomes a closed sample for the endpoint operator.
-            in_order(
-                &mut (&mut *next, &mut *initial),
-                weights_len,
+            let mut values = std::mem::take(&mut next.velocity[d]);
+            let closed = in_blocks(
+                &mut values,
+                initial,
                 &mut cancel,
-                |(next, _), i| {
-                    let p = position(dims, i);
-                    Ok((!next.face_active(a, p)).then(|| {
-                        face_side(p[d], n)
-                            .and_then(|side| next.prescribed_normal(a, side, p))
-                            .unwrap_or(0.)
-                    }))
-                },
-                |(next, initial), i, fixed| {
+                || (),
+                |(), i, value, initial| {
                     // Retain the actual donor speeds, including the solution
                     // at implicit pressure half-cells, for the exchange ledger.
                     if weights[i] > 0. {
-                        initial[i] = next.velocity[d][i];
+                        *initial = *value;
                     }
-                    if let Some(speed) = fixed {
-                        next.velocity[d][i] = speed;
+                    let p = position(dims, i);
+                    if !next.face_active(a, p) {
+                        *value = face_side(p[d], n)
+                            .and_then(|side| next.prescribed_normal(a, side, p))
+                            .unwrap_or(0.);
                     }
                     Ok(())
                 },
-            )?;
+                Ok,
+            );
+            next.velocity[d] = values;
+            closed?;
             report.wall_momentum_kg_m_s[d] = hand_over(next, a, &excess)?;
             state.periodic.copy_seam(grid, a, initial);
             state.periodic.copy_seam(grid, a, &mut next.velocity[d]);

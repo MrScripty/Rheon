@@ -9,7 +9,11 @@ use crate::cut_cell::fragments::SweptAperture;
 use crate::pressure::validate_pressure_settings;
 use crate::voxel_material::{
     Compensated, VoxelMaterialError as Error, VoxelMaterialState as State, checked, coordinate,
-    divide, moving::Walls, multiply, ordered::in_order, roundoff, sum,
+    divide,
+    moving::Walls,
+    multiply,
+    ordered::{fill, fold, in_blocks},
+    roundoff, sum,
 };
 use crate::{Axis, CutCellGeometry, PressureError, PressureOperator, PressureSettings};
 pub(super) use openings::Openings;
@@ -158,18 +162,16 @@ impl Sweep<'_> {
         let grid = self.state.geometry();
         let mut changed = 0;
         let mut residual = Compensated::default();
-        in_order(
-            rhs,
-            grid.cell_len(),
-            cancelled,
-            |_, i| divide(self.imbalance(i, rates)?, self.dt),
-            |rhs, i, value| {
-                rhs[i] = value;
-                let (a, b) = self.volumes(i);
-                changed += usize::from(a != b);
-                residual.add(a - b)
-            },
-        )?;
+        fill(rhs, cancelled, |i| {
+            divide(self.imbalance(i, rates)?, self.dt)
+        })?;
+        for i in 0..grid.cell_len() {
+            let (a, b) = self.volumes(i);
+            if a != b {
+                changed += 1;
+                residual.add(a - b)?;
+            }
+        }
         let residual = residual.total()?;
         if residual.abs() > roundoff(256, grid.cell_volume() * changed as f64)? {
             return Err(Error::InvalidSolidMotion);
@@ -310,7 +312,7 @@ impl Sweep<'_> {
                 p[d] = n;
                 p
             };
-            let mut fields = (&mut rates[d], &mut field[d]);
+            let fields = (&mut rates[d], &mut field[d]);
             if let Some(delta) = shift {
                 // Each area depends on the volumes lower in its line.
                 for line in 0..lines {
@@ -333,17 +335,22 @@ impl Sweep<'_> {
                     }
                 }
             } else {
-                let position = |k: usize| point(k / length, k % length);
-                in_order(
-                    &mut fields,
-                    lines * length,
+                let [nx, ny, _] = grid.face_counts(axis);
+                in_blocks(
+                    fields.0,
+                    fields.1,
                     cancelled,
-                    |_, k| self.face_flow(axis, position(k), None, pressure, &mut || false),
-                    |fields, k, [rate, value]| {
-                        let i = grid.face_unchecked(axis, position(k));
-                        (fields.0[i], fields.1[i]) = (rate, value);
+                    || (),
+                    |(), i, rate, value| {
+                        let p = [i % nx, i / nx % ny, i / (nx * ny)];
+                        // The seam repeats the first plane.
+                        if p[d] < length {
+                            [*rate, *value] =
+                                self.face_flow(axis, p, None, pressure, &mut || false)?;
+                        }
                         Ok(())
                     },
+                    Ok,
                 )?;
             }
             periodic.copy_seam(grid, axis, &mut rates[d]);
@@ -479,21 +486,20 @@ impl Sweep<'_> {
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<f64, Error> {
         let mut peak: f64 = 0.;
-        in_order(
-            &mut peak,
+        fold(
             self.state.geometry().cell_len(),
             cancelled,
-            |_, i| {
+            || 0f64,
+            |peak, i| {
                 let (old, next) = self.volumes(i);
                 let volume = old.max(next);
                 if volume > 0. {
-                    divide(self.imbalance(i, rates)?.abs(), volume)
-                } else {
-                    Ok(0.)
+                    *peak = peak.max(divide(self.imbalance(i, rates)?.abs(), volume)?);
                 }
+                Ok(())
             },
-            |peak, _, value| {
-                *peak = peak.max(value);
+            |part| {
+                peak = peak.max(part);
                 Ok(())
             },
         )?;
