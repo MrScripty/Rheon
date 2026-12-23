@@ -116,34 +116,26 @@ impl WallPlanes {
         self.accepted ^= 1;
     }
 
-    pub(super) fn trial(&mut self) -> Trial<'_> {
-        Trial {
-            entries: self.entries.iter_mut().peekable(),
-            accepted: self.accepted,
+    /// The accepted normal of a cell beside a wall.
+    pub(super) fn accepted(&self, cell: usize) -> Option<Normal> {
+        let i = self.entries.binary_search_by_key(&cell, |e| e.cell).ok()?;
+        Some(self.entries[i].planes[self.accepted])
+    }
+
+    /// Replace the candidate of a cell beside a wall. Visit every fluid
+    /// cell, including pure ones, so that nothing remains of an earlier
+    /// attempt when the candidates are published.
+    pub(super) fn set_candidate(&mut self, cell: usize, normal: Normal) {
+        if let Ok(i) = self.entries.binary_search_by_key(&cell, |e| e.cell) {
+            self.entries[i].planes[self.accepted ^ 1] = normal;
         }
     }
 }
 
-pub(super) struct Trial<'a> {
-    entries: std::iter::Peekable<std::slice::IterMut<'a, Entry>>,
-    accepted: usize,
-}
-
-impl Trial<'_> {
-    // One forward visit per fluid cell, including pure cells, so every
-    // candidate overwrites the entire previous attempt before publication.
-    pub(super) fn cell(&mut self, cell: usize) -> Option<Orientation<'_>> {
-        let entry = self.entries.next_if(|e| e.cell == cell)?;
-        let old = entry.planes[self.accepted];
-        let next = &mut entry.planes[self.accepted ^ 1];
-        *next = [0.; 3];
-        Some(Orientation { old, next })
-    }
-}
-
 pub(super) struct Orientation<'a> {
-    old: Normal,
-    next: &'a mut Normal,
+    pub(super) old: Normal,
+    /// Stays zero unless the wall film determines the plane.
+    pub(super) next: &'a mut Normal,
 }
 
 impl Orientation<'_> {
