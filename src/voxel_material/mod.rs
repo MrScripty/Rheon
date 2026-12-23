@@ -9,7 +9,7 @@ mod flux_tree;
 mod inlet;
 pub mod layered;
 mod moving;
-mod ordered;
+pub(crate) mod ordered;
 pub use moving::{FluidFragment, FragmentAperture, FragmentConnection, MovingTransportReport};
 mod pressure;
 mod pressure_work;

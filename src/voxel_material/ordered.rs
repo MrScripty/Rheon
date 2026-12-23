@@ -8,9 +8,25 @@ use super::VoxelMaterialError as Error;
 const BATCH_BYTES: usize = 4 << 20;
 /// Items between two cancellation checks at most.
 const BATCH: usize = 32 * 1024;
-/// Smallest group of items worth handing to another thread.
-#[cfg(feature = "parallel")]
+/// Smallest group of cheap items worth handing to another thread.
 const CHUNK: usize = 128;
+
+/// Errors of the loop itself.
+pub(crate) trait LoopError: Send {
+    fn cancelled() -> Self;
+    // A serial loop needs no memory.
+    #[cfg_attr(not(feature = "parallel"), expect(dead_code))]
+    fn allocation_failed() -> Self;
+}
+
+impl LoopError for Error {
+    fn cancelled() -> Self {
+        Self::Cancelled
+    }
+    fn allocation_failed() -> Self {
+        Self::AllocationFailed
+    }
+}
 
 /// Call `add` with the result of `find` for every index in `0..count`.
 ///
@@ -22,22 +38,42 @@ pub(super) fn in_order<C: Sync + ?Sized, T: Send>(
     count: usize,
     cancelled: &mut impl FnMut() -> bool,
     find: impl Fn(&C, usize) -> Result<T, Error> + Sync,
-    mut add: impl FnMut(&mut C, usize, T) -> Result<(), Error>,
+    add: impl FnMut(&mut C, usize, T) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    in_order_by(CHUNK, context, count, cancelled, find, add)
+}
+
+/// Like [in_order] for expensive items. Threads take `grain` of them at a
+/// time.
+pub(crate) fn in_order_by<C: Sync + ?Sized, T: Send, E: LoopError>(
+    grain: usize,
+    context: &mut C,
+    count: usize,
+    cancelled: &mut impl FnMut() -> bool,
+    find: impl Fn(&C, usize) -> Result<T, E> + Sync,
+    mut add: impl FnMut(&mut C, usize, T) -> Result<(), E>,
+) -> Result<(), E> {
+    #[cfg(not(feature = "parallel"))]
+    let _ = grain;
     #[cfg(feature = "parallel")]
-    if count > CHUNK && rayon::current_num_threads() > 1 {
+    if count > grain && rayon::current_num_threads() > 1 {
         use rayon::prelude::*;
-        let size = size_of::<Option<Result<T, Error>>>();
-        let length = (BATCH_BYTES / size).clamp(CHUNK, BATCH).min(count);
+        let size = size_of::<Option<Result<T, E>>>();
+        // Results can own memory that `size` does not include. Keep fewer
+        // of them at once if they are expensive to find.
+        let length = (BATCH_BYTES / size)
+            .clamp(CHUNK, BATCH)
+            .min(grain.saturating_mul(512))
+            .min(count);
         let mut batch = Vec::new();
         batch
             .try_reserve_exact(length)
-            .map_err(|_| Error::AllocationFailed)?;
+            .map_err(|_| E::allocation_failed())?;
         batch.resize_with(length, || None);
-        let chunk = (length / (4 * rayon::current_num_threads())).max(CHUNK);
+        let chunk = (length / (4 * rayon::current_num_threads())).max(grain);
         for first in (0..count).step_by(length) {
             if cancelled() {
-                return Err(Error::Cancelled);
+                return Err(E::cancelled());
             }
             let used = &mut batch[..length.min(count - first)];
             let shared = &*context;
@@ -56,7 +92,7 @@ pub(super) fn in_order<C: Sync + ?Sized, T: Send>(
     }
     for i in 0..count {
         if i % BATCH == 0 && cancelled() {
-            return Err(Error::Cancelled);
+            return Err(E::cancelled());
         }
         let value = find(context, i)?;
         add(context, i, value)?;

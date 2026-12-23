@@ -184,18 +184,30 @@ fn visit_terms_at_viscosity(
     wall: &CutCellWall,
     area: f64,
     mu: f64,
-    mut visit: impl FnMut(&[Dof; 4], f64, &[(Axis, f64)]) -> Result<(), VoxelMaterialError>,
+    visit: impl FnMut(&[Dof; 4], f64, &[(Axis, f64)]) -> Result<(), VoxelMaterialError>,
 ) -> Result<Option<WallSample>, VoxelMaterialError> {
     if mu == 0.0 {
         return Ok(None);
     }
+    let anchors = anchors(cut, wall, wall.area_vector_m2.map(|a| a / area))?;
+    visit_anchored(state, cut, wall, (area, mu), &anchors, visit).map(Some)
+}
+
+/// Terms of one patch from samples found by [anchors].
+fn visit_anchored(
+    state: &VoxelMaterialState,
+    cut: &CutCellGeometry,
+    wall: &CutCellWall,
+    (area, mu): (f64, f64),
+    anchors: &Anchors,
+    mut visit: impl FnMut(&[Dof; 4], f64, &[(Axis, f64)]) -> Result<(), VoxelMaterialError>,
+) -> Result<WallSample, VoxelMaterialError> {
     let normal = wall.area_vector_m2.map(|a| a / area);
-    let anchors = anchors(cut, wall, normal)?;
     let anchor = anchors.points[0];
     if state.uses_planar_wall_traction()
         && let Some(stencil) = planar::Stencil::new(state, cut, wall, anchor)
     {
-        return stencil.apply(state, multiply(mu, area)?, visit).map(Some);
+        return stencil.apply(state, multiply(mu, area)?, visit);
     }
     // Each sample contributes its own nonnegative strain energy. The
     // operator, stability bound and wall reaction all use the same shares.
@@ -211,7 +223,7 @@ fn visit_terms_at_viscosity(
         sample.distance = sample.distance.max(legs.distance);
         sample.stencil = legs.stencil();
     }
-    Ok(Some(sample))
+    Ok(sample)
 }
 
 fn full_cell_terms(
