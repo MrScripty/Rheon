@@ -25,6 +25,9 @@ struct Node {
     wet: [bool; 2],
     /// Connected at every pose where it holds fluid, with a path between.
     proven: bool,
+    /// Connected at both poses, but a wall may have passed between them.
+    /// The fluid could then be on the other side.
+    crossed: bool,
 }
 
 struct Tree<'a, 'm> {
@@ -41,6 +44,7 @@ impl Tree<'_, '_> {
             depth,
             wet: [false; 2],
             proven: true,
+            crossed: false,
         };
         for (section, wet) in self.sections.iter().zip(&mut node.wet) {
             *wet = section.volume(bounds)?.value > 0.;
@@ -56,6 +60,7 @@ impl Tree<'_, '_> {
             && let Some(path) = self.path
         {
             node.proven = path.shell_path(bounds, &self.sections[0])?;
+            node.crossed = !node.proven;
         }
         Ok(node)
     }
@@ -88,6 +93,16 @@ impl Tree<'_, '_> {
             self.nodes[i] = self.inspect(low, node.depth + 1)?;
             self.nodes[self.n] = self.inspect(high, node.depth + 1)?;
             self.n += 1;
+        }
+        // A moving sharp edge always passes through some box along its line.
+        // Accept that at the smallest size only, where all boxes together
+        // hold at most 0.4% of the voxel. A plate that crosses the voxel
+        // needs 1024 such boxes and must take a shorter step.
+        if self.nodes[..self.n]
+            .iter()
+            .any(|n| n.crossed && n.depth < DEPTH)
+        {
+            return Err(Error::UnresolvedCell { cell });
         }
         Ok(())
     }
