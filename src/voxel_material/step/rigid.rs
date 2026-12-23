@@ -1,5 +1,6 @@
 //! Prescribed rigid motion in world coordinates. Each trial owns its
 //! endpoint mesh. No caller-visible pose or field changes before commit.
+mod carried;
 mod fill;
 mod free;
 mod tag;
@@ -22,6 +23,7 @@ use crate::{
         transport::{GasTag, Sweep},
     },
 };
+use carried::Carried;
 pub use free::{FreeBody, FreeBodyStep};
 
 /// An experimental world-fixed Cartesian tank with prescribed rigid
@@ -682,6 +684,26 @@ fn attempt(
         .checked_add(1)
         .ok_or(Error::ClockOverflow)?;
     let limit = sim.config.memory_limit;
+    // A free body may shift to a resolvable pose. Only its physical
+    // velocity carries momentum and drags the fluid along.
+    let shift = free
+        .as_ref()
+        .map_or([0.; 3], |body| body.shift_velocity(dt));
+    let mut slots = [RigidWallVelocity::STATIONARY; crate::cut_cell::MAX_CUT_BODIES];
+    let slots = &mut slots[..wall.0.len()];
+    slots.copy_from_slice(wall.0);
+    let mut carried = None;
+    if shift != [0.; 3] {
+        // A free body is the only body in its tank.
+        for (v, s) in slots[0].translation_m_s.iter_mut().zip(shift) {
+            *v -= s;
+        }
+        let data = interval.as_deref().ok_or(Error::GeometryMismatch)?;
+        let motion = (wall, shift);
+        carried = Some(Carried::new(sim, next, data, motion, dt, used, cancelled)?);
+    }
+    let physical = Walls(slots);
+    let used = used + carried.as_ref().map_or(0, |c| c.allocated_bytes);
     let projection = if let Some(data) = interval.as_ref() {
         sim.projection
             .project_fragment_sweep(
@@ -728,12 +750,19 @@ fn attempt(
     if let Some(data) = interval.as_mut() {
         sweep_pressure_work_j =
             checked(sweep_pressure_work_j + data.work_correction(&pressure, sweep.pressure)?)?;
-        data.next.store_relative_velocity(&patches)?;
+        let flows = carried.as_ref().map_or(&patches, |c| &c.patches);
+        data.next.store_relative_velocity(flows)?;
     }
     let transport_used = used
         .checked_add(allocated_bytes)
         .ok_or(Error::CapacityOverflow)?;
     check_limit(transport_used, limit)?;
+    if let Some(carried) = &carried {
+        for (v, c) in sweep.velocity.iter_mut().zip(&carried.velocity) {
+            v.copy_from_slice(c);
+        }
+    }
+    drop(carried);
     let transport = sim
         .transport
         .sweep(
@@ -744,6 +773,7 @@ fn attempt(
                 velocity: sweep.velocity,
                 dt,
                 wall,
+                momentum_wall: physical,
                 split: interval
                     .as_deref_mut()
                     .map(|data| (data, patches.as_mut_slice())),
@@ -774,8 +804,11 @@ fn attempt(
         }
     }
     let mut poses = [RigidWallVelocity::STATIONARY; crate::cut_cell::MAX_CUT_BODIES];
-    for (pose, start) in poses.iter_mut().zip(wall.0) {
-        *pose = start.at(dt)?;
+    for ((pose, start), v) in poses.iter_mut().zip(wall.0).zip(physical.0) {
+        *pose = RigidWallVelocity {
+            translation_m_s: v.translation_m_s,
+            ..start.at(dt)?
+        };
     }
     let endpoint = Walls(&poses[..wall.0.len()]);
     let viscosity = sim.viscosity.apply_rigid_wall(

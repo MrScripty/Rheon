@@ -299,6 +299,11 @@ pub struct MaterialProjectionWorkspace {
     allocated_bytes: usize,
 }
 impl MaterialProjectionWorkspace {
+    /// Mean face velocity of the last sweep, until the next projection.
+    pub(super) fn swept_velocity(&self) -> &[Vec<f64>; 3] {
+        &self.face_density
+    }
+
     pub(super) fn use_channel_modes(
         &mut self,
         state: &VoxelMaterialState,

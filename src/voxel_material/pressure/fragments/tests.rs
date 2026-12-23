@@ -110,6 +110,7 @@ fn input<'a>(
         fractions,
         velocity_m_s: speed,
         homogeneous: true,
+        moving_frame: false,
         scratch_limit: LIMIT,
     }
 }
