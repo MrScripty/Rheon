@@ -467,6 +467,11 @@ impl MovingCutTank {
     /// that pose. All bodies and fields
     /// advance together. A failed attempt leaves the accepted state
     /// unchanged. At most sixteen halvings are tried.
+    ///
+    /// Do not pass the accepted duration of a halved step as the next
+    /// `max_dt`. That step would end at the pose that has just failed.
+    /// Repeating this approaches the pose without passing it. Ask for the
+    /// usual duration again, or reduce that one slightly.
     pub fn step_bodies_up_to(
         &mut self,
         max_dt: f64,
