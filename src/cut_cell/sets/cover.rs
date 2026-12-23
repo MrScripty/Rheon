@@ -115,16 +115,18 @@ impl Cover {
 
     /// Require a gap wider than a cell between two solids. Find the cells
     /// that each can touch only if their bounds do not show it.
-    pub(in crate::cut_cell) fn certify<E: From<Error>>(
+    pub(in crate::cut_cell) fn certify<E: From<Error> + Send>(
         [a, b]: [&mut Self; 2],
-        find: [&dyn Fn() -> Result<Cells, E>; 2],
+        find: [&(dyn Fn() -> Result<Cells, E> + Sync); 2],
     ) -> Result<(), E> {
         if a.separate(b) {
             return Ok(());
         }
-        for (cover, find) in [&mut *a, &mut *b].into_iter().zip(find) {
-            if cover.cells.is_none() {
-                cover.cells = Some(Arc::new(find()?));
+        let missing = [a.cells.is_none(), b.cells.is_none()];
+        let found = crate::parallel::map_costly(2, |i| missing[i].then(find[i]));
+        for (cover, cells) in [&mut *a, &mut *b].into_iter().zip(found) {
+            if let Some(cells) = cells {
+                cover.cells = Some(Arc::new(cells?));
             }
         }
         match (&a.cells, &b.cells) {

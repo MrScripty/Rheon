@@ -2,6 +2,7 @@
 //! slabs, Y strips, then Z cells. Only intersected ranges are visited.
 use super::{CutCellError, Scale, Sum, grid_incident};
 use crate::CollisionMesh;
+use crate::voxel_material::ordered::{LoopError, in_order_by};
 use std::array;
 
 type Point = [f64; 3];
@@ -34,14 +35,15 @@ fn dot(a: Point, b: Point) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-pub(super) fn integrate(
+pub(super) fn integrate<R: Send>(
     mesh: &CollisionMesh,
     scale: &Scale,
-    emit: impl FnMut([usize; 3], Patch<'_>) -> Result<()>,
+    find: impl Fn([usize; 3], Patch<'_>) -> R + Sync,
+    emit: impl FnMut(R) -> Result<()>,
 ) -> Result<(f64, Point)> {
     let (signed, center) = measure(mesh, scale)?;
     let mut work = MAX_CLIPPED_PARTS;
-    rasterize(mesh, scale, signed < 0., &mut work, emit)?;
+    rasterize(mesh, scale, signed < 0., &mut work, find, emit)?;
     // The caller also needs the winding to clip temporary fluid controls.
     Ok((signed, center))
 }
@@ -77,28 +79,60 @@ pub(super) fn measure(mesh: &CollisionMesh, scale: &Scale) -> Result<(f64, Point
     Ok((signed, moment.map(|s| s.value() / signed)))
 }
 
-pub(super) fn rasterize(
+/// Clip every triangle to the cells. `find` measures the patches on any
+/// thread. `emit` receives the results in the order of a serial loop.
+pub(super) fn rasterize<R: Send>(
     mesh: &CollisionMesh,
     scale: &Scale,
     reversed: bool,
     work: &mut usize,
-    mut emit: impl FnMut([usize; 3], Patch<'_>) -> Result<()>,
+    find: impl Fn([usize; 3], Patch<'_>) -> R + Sync,
+    mut emit: impl FnMut(R) -> Result<()>,
 ) -> Result<()> {
-    let points = |t: &[usize; 3]| t.map(|i| scale.lattice(mesh.vertices()[i]));
-    for triangle in mesh.triangles() {
-        let [a, mut b, mut c] = points(triangle);
-        let n = cross(sub(b, a), sub(c, a));
-        if reversed {
-            std::mem::swap(&mut b, &mut c);
-        }
-        let mut poly = Polygon::new();
-        for p in [a, b, c] {
-            poly.push(p)?;
-        }
-        let normal = if reversed { n.map(|v| -v) } else { n };
-        poly.split(0, [0; 3], normal, work, &mut emit)?;
+    let room = *work;
+    in_order_by(
+        2,
+        work,
+        mesh.triangles().len(),
+        &mut || false,
+        |_, i| {
+            let [a, mut b, mut c] = mesh.triangles()[i].map(|i| scale.lattice(mesh.vertices()[i]));
+            let n = cross(sub(b, a), sub(c, a));
+            if reversed {
+                std::mem::swap(&mut b, &mut c);
+            }
+            let mut poly = Polygon::new();
+            for p in [a, b, c] {
+                poly.push(p)?;
+            }
+            let normal = if reversed { n.map(|v| -v) } else { n };
+            let mut left = room;
+            let mut found = Vec::new();
+            poly.split(0, [0; 3], normal, &mut left, &mut |p, patch| {
+                found
+                    .try_reserve(1)
+                    .map_err(|_| CutCellError::AllocationFailed)?;
+                found.push(find(p, patch));
+                Ok(())
+            })?;
+            Ok((found, room - left))
+        },
+        |work, _, (found, parts)| {
+            *work = work
+                .checked_sub(parts)
+                .ok_or(CutCellError::RasterizationLimit)?;
+            found.into_iter().try_for_each(&mut emit)
+        },
+    )
+}
+
+impl LoopError for CutCellError {
+    fn cancelled() -> Self {
+        unreachable!("clipping has no way to cancel")
     }
-    Ok(())
+    fn allocation_failed() -> Self {
+        Self::AllocationFailed
+    }
 }
 
 #[derive(Clone, Copy)]

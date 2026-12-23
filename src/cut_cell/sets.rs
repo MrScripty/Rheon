@@ -375,10 +375,11 @@ fn combined_source(bodies: &[Body], nv: usize, nt: usize) -> Result<CollisionMes
     CollisionMesh::new(vertices, triangles, MeshPolicy::TwoSidedSurface).map_err(mapped)
 }
 
-pub(super) fn rasterize(
+pub(super) fn rasterize<R: Send>(
     bodies: &mut [Body],
     scale: &Scale,
-    mut emit: impl FnMut(MeshPolicy, [usize; 3], clipping::Patch<'_>) -> Result<()>,
+    find: impl Fn(MeshPolicy, [usize; 3], clipping::Patch<'_>) -> R + Sync,
+    mut emit: impl FnMut(R) -> Result<()>,
 ) -> Result<(f64, Point)> {
     let mut work = clipping::MAX_CLIPPED_PARTS;
     let mut total = Sum::default();
@@ -390,10 +391,18 @@ pub(super) fn rasterize(
         for (m, q) in center.iter_mut().zip(body.center) {
             m.add(vol * q);
         }
-        clipping::rasterize(&body.mesh, scale, body.signed < 0., &mut work, |p, v| {
-            end += 1;
-            emit(body.mesh.policy(), p, v)
-        })?;
+        let policy = body.mesh.policy();
+        clipping::rasterize(
+            &body.mesh,
+            scale,
+            body.signed < 0.,
+            &mut work,
+            |p, patch| find(policy, p, patch),
+            |found| {
+                end += 1;
+                emit(found)
+            },
+        )?;
         body.wall_end = end;
     }
     Ok((total.value(), center.map(|x| x.value() / total.value())))

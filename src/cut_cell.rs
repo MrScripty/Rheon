@@ -272,43 +272,49 @@ impl CutCellGeometry {
             solid_centroid_m: [0.0; 3],
         };
         let mut cells = budget.zeros::<Cell>(grid.cell_len())?;
-        let mut emit = |policy: MeshPolicy, p: [usize; 3], patch: clipping::Patch<'_>| {
-            let i = grid.cell_unchecked(p);
+        let find = |policy: MeshPolicy, p: [usize; 3], patch: clipping::Patch<'_>| {
             // Like areas and volumes, retain lattice data through the cell
             // checks. A round trip through SI can lose the separation from
             // a facet when the world origin is far from the mesh.
-            budget.push(
-                &mut fields.walls,
-                CutCellWall {
-                    cell: i,
-                    centroid_m: patch.center,
-                    area_vector_m2: patch.area,
-                    covariance: patch.covariance,
-                },
-            )?;
-            cells[i].record(policy, p, &patch);
+            let wall = CutCellWall {
+                cell: grid.cell_unchecked(p),
+                centroid_m: patch.center,
+                area_vector_m2: patch.area,
+                covariance: patch.covariance,
+            };
+            let mut mark = Cell::default();
+            mark.record(policy, p, &patch);
+            (p, wall, mark)
+        };
+        let mut emit = |(p, wall, mark): ([usize; 3], CutCellWall, Cell)| {
+            let i = wall.cell;
+            let (center, area) = (wall.centroid_m, wall.area_vector_m2);
+            budget.push(&mut fields.walls, wall)?;
+            cells[i].merge(mark);
             for axis in Axis::ALL {
                 let d = axis.index();
                 let mut high = p;
                 high[d] += 1;
-                fields.areas[d][grid.face_unchecked(axis, high)] += patch.area[d];
-                fields.volumes[i] += patch.area[d] * (patch.center[d] - (p[d] as f64 + 0.5));
+                fields.areas[d][grid.face_unchecked(axis, high)] += area[d];
+                fields.volumes[i] += area[d] * (center[d] - (p[d] as f64 + 0.5));
             }
             Ok(())
         };
         let (volume, centroid) = if fields.bodies.is_empty() {
             let mesh = &fields.source;
-            let visit = |p, patch: clipping::Patch<'_>| emit(mesh.policy(), p, patch);
+            let find = |p, patch: clipping::Patch<'_>| find(mesh.policy(), p, patch);
             match spanning_axis {
-                Some(axis) => prism::integrate(mesh, grid, &scale, axis, visit),
+                Some(axis) => {
+                    prism::integrate(mesh, grid, &scale, axis, |p, patch| emit(find(p, patch)))
+                }
                 None => {
-                    let (signed, center) = clipping::integrate(mesh, &scale, visit)?;
+                    let (signed, center) = clipping::integrate(mesh, &scale, find, emit)?;
                     fields.fragment_source.set_orientation(signed.signum());
                     Ok((signed.abs(), center))
                 }
             }?
         } else {
-            sets::rasterize(&mut fields.bodies, &scale, emit)?
+            sets::rasterize(&mut fields.bodies, &scale, find, emit)?
         };
         fields.solid_centroid_m = scale.world(centroid);
         fields.solid_volume_m3 = volume * grid.cell_volume();
@@ -807,6 +813,14 @@ struct Cell {
 }
 
 impl Cell {
+    /// Add the marks of a later patch.
+    fn merge(&mut self, other: Self) {
+        self.wet |= other.wet;
+        self.excluded |= other.excluded;
+        self.crossed |= other.crossed;
+        self.interior = other.interior.or(self.interior);
+    }
+
     fn record(&mut self, policy: MeshPolicy, p: [usize; 3], patch: &clipping::Patch<'_>) {
         let local = |v: [f64; 3]| -> [f64; 3] { array::from_fn(|d| v[d] - p[d] as f64) };
         let plane = WetPlane::new(p, patch.center, patch.area);
