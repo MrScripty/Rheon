@@ -550,74 +550,90 @@ impl TransportWorkspace {
         for axis in Axis::ALL {
             let d = axis.index();
             let dims = self.grid.face_counts(axis);
-            for k in 0..dims[2] {
-                if cancel() {
-                    return Err(VoxelMaterialError::Cancelled);
-                }
-                for j in 0..dims[1] {
-                    for i in 0..dims[0] {
-                        let p = [i, j, k];
-                        let index = self.grid.face_unchecked(axis, p);
-                        let velocity = velocities[d][index];
-                        checked(velocity)?;
-                        if state.periodic.0[d] && p[d] == n[d] {
-                            let mut lower = p;
-                            lower[d] = 0;
-                            let lower = self.grid.face_unchecked(axis, lower);
-                            if velocity != velocities[d][lower] {
-                                return Err(crate::OperatorError::MismatchedPeriodicVelocity {
-                                    axis,
-                                    index,
-                                }
-                                .into());
+            super::ordered::in_order(
+                self,
+                dims.into_iter().product(),
+                &mut cancel,
+                |this, index| {
+                    let p = [
+                        index % dims[0],
+                        index / dims[0] % dims[1],
+                        index / (dims[0] * dims[1]),
+                    ];
+                    let velocity = velocities[d][index];
+                    checked(velocity)?;
+                    if state.periodic.0[d] && p[d] == n[d] {
+                        let mut lower = p;
+                        lower[d] = 0;
+                        let lower = this.grid.face_unchecked(axis, lower);
+                        if velocity != velocities[d][lower] {
+                            return Err(crate::OperatorError::MismatchedPeriodicVelocity {
+                                axis,
+                                index,
                             }
-                            self.q[d][index] = self.q[d][lower];
-                            continue;
+                            .into());
                         }
-                        if let Some(side) = face_side(p[d], n[d])
-                            && let Some(target) = state.prescribed_normal(axis, side, p)
-                        {
-                            if velocity != target {
-                                return Err(crate::OperatorError::InvalidPrescribedFaceVelocity {
-                                    axis,
-                                    index,
-                                }
-                                .into());
-                            }
-                        } else if velocity != 0.0
-                            && !state.face_active(axis, p)
-                            && !(state.interface_phase[d].is_some()
-                                && face_side(p[d], n[d]).is_some())
-                        {
-                            return Err(
-                                crate::OperatorError::NonZeroWallVelocity { axis, index }.into()
-                            );
-                        }
-                        let aperture = state
-                            .cut_cell_geometry()
-                            .map_or(area[d], |g| g.open_areas(axis)[index]);
-                        self.q[d][index] = multiply(aperture, velocity)?;
+                        return Ok(FaceRate::Seam(lower));
                     }
+                    if let Some(side) = face_side(p[d], n[d])
+                        && let Some(target) = state.prescribed_normal(axis, side, p)
+                    {
+                        if velocity != target {
+                            return Err(crate::OperatorError::InvalidPrescribedFaceVelocity {
+                                axis,
+                                index,
+                            }
+                            .into());
+                        }
+                    } else if velocity != 0.0
+                        && !state.face_active(axis, p)
+                        && !(state.interface_phase[d].is_some() && face_side(p[d], n[d]).is_some())
+                    {
+                        return Err(
+                            crate::OperatorError::NonZeroWallVelocity { axis, index }.into()
+                        );
+                    }
+                    let aperture = state
+                        .cut_cell_geometry()
+                        .map_or(area[d], |g| g.open_areas(axis)[index]);
+                    Ok(FaceRate::Open(multiply(aperture, velocity)?))
+                },
+                |this, index, rate| {
+                    this.q[d][index] = match rate {
+                        FaceRate::Open(rate) => rate,
+                        FaceRate::Seam(lower) => this.q[d][lower],
+                    };
+                    Ok(())
+                },
+            )?;
+        }
+        let cells = self.grid.cell_len();
+        let store = |this: &mut Self, cell: usize, residual: f64| {
+            this.residual[cell] = residual;
+            Ok(())
+        };
+        super::ordered::in_order(
+            self,
+            cells,
+            &mut || false,
+            |this, cell| {
+                let (d, scale) = this.cell_flux(&this.q, coordinate(&this.grid, cell))?;
+                let volume = state.wet_volume(cell);
+                if volume == 0.0 {
+                    return Ok(0.0);
                 }
-            }
-        }
-        for cell in 0..self.grid.cell_len() {
-            let (d, scale) = self.cell_flux(&self.q, coordinate(&self.grid, cell))?;
-            let volume = state.wet_volume(cell);
-            if volume == 0.0 {
-                self.residual[cell] = 0.0;
-                continue;
-            }
-            let original_div = divide(d.abs(), volume)?;
-            let budget = roundoff(16, divide(scale, volume)?)?;
-            if original_div > divergence_limit + budget {
-                return Err(VoxelMaterialError::Divergence {
-                    actual: original_div,
-                    limit: divergence_limit + budget,
-                });
-            }
-            self.residual[cell] = d;
-        }
+                let original_div = divide(d.abs(), volume)?;
+                let budget = roundoff(16, divide(scale, volume)?)?;
+                if original_div > divergence_limit + budget {
+                    return Err(VoxelMaterialError::Divergence {
+                        actual: original_div,
+                        limit: divergence_limit + budget,
+                    });
+                }
+                Ok(d)
+            },
+            store,
+        )?;
         let original = sum(self.residual.iter().map(|v| v.abs()))?;
         let flux_scale = sum(self.q.iter().flat_map(|v| v.iter()).map(|v| v.abs()))?;
         let mut correction_max = 0.0_f64;
@@ -733,9 +749,13 @@ impl TransportWorkspace {
                 budget: length * original + arithmetic,
             });
         }
-        for cell in 0..self.grid.cell_len() {
-            self.residual[cell] = self.cell_flux(&self.q, coordinate(&self.grid, cell))?.0;
-        }
+        super::ordered::in_order(
+            self,
+            cells,
+            &mut || false,
+            |this, cell| Ok(this.cell_flux(&this.q, coordinate(&this.grid, cell))?.0),
+            store,
+        )?;
         let root_sum = sum(self.residual.iter().copied())?.abs();
         if root_sum > arithmetic {
             return Err(VoxelMaterialError::Balance {
@@ -760,48 +780,56 @@ impl TransportWorkspace {
         for axis in Axis::ALL {
             let d = axis.index();
             let dims = self.grid.face_counts(axis);
-            for k in 0..dims[2] {
-                for j in 0..dims[1] {
-                    for i in 0..dims[0] {
-                        let p = [i, j, k];
-                        if state.periodic.0[d] && p[d] == counts[d] {
-                            continue;
-                        }
-                        let face = self.grid.face_unchecked(axis, p);
-                        let q = self.q[d][face];
-                        let diffusive = self
-                            .diffusion
-                            .map_or(Ok(0.0), |mix| mix.volume_flux(state, axis, p))?;
-                        if q == 0.0 && diffusive == 0.0 {
-                            self.h[d][face] = 0.0;
-                            self.j[d][face] = 0.0;
-                            continue;
-                        }
-                        let advected = if q == 0.0 {
-                            0.0
-                        } else {
-                            let upstream = donor(state, axis, p, q)?;
-                            let fraction =
-                                donors.trace(&self.grid, self.phase_scheme, axis, p, q, upstream);
-                            scalar(q * fraction)?
-                        };
-                        let phase = if diffusive == 0.0 {
-                            advected
-                        } else {
-                            checked(advected + diffusive)?
-                        };
-                        let gas = multiply(state.materials.gas().density(), q)?;
-                        let mass = checked(gas + scalar(contrast * phase)?)?;
-                        if diffusive == 0.0
-                            && (mass == 0.0 || mass.is_sign_positive() != q.is_sign_positive())
-                        {
-                            return Err(VoxelMaterialError::ArithmeticFailure);
-                        }
-                        self.h[d][face] = phase;
-                        self.j[d][face] = mass;
+            super::ordered::in_order(
+                self,
+                dims.into_iter().product(),
+                &mut || false,
+                |this, face| {
+                    let p = [
+                        face % dims[0],
+                        face / dims[0] % dims[1],
+                        face / (dims[0] * dims[1]),
+                    ];
+                    if state.periodic.0[d] && p[d] == counts[d] {
+                        return Ok(None);
                     }
-                }
-            }
+                    let q = this.q[d][face];
+                    let diffusive = this
+                        .diffusion
+                        .map_or(Ok(0.0), |mix| mix.volume_flux(state, axis, p))?;
+                    if q == 0.0 && diffusive == 0.0 {
+                        return Ok(Some((0.0, 0.0)));
+                    }
+                    let advected = if q == 0.0 {
+                        0.0
+                    } else {
+                        let upstream = donor(state, axis, p, q)?;
+                        let fraction =
+                            donors.trace(&this.grid, this.phase_scheme, axis, p, q, upstream);
+                        scalar(q * fraction)?
+                    };
+                    let phase = if diffusive == 0.0 {
+                        advected
+                    } else {
+                        checked(advected + diffusive)?
+                    };
+                    let gas = multiply(state.materials.gas().density(), q)?;
+                    let mass = checked(gas + scalar(contrast * phase)?)?;
+                    if diffusive == 0.0
+                        && (mass == 0.0 || mass.is_sign_positive() != q.is_sign_positive())
+                    {
+                        return Err(VoxelMaterialError::ArithmeticFailure);
+                    }
+                    Ok(Some((phase, mass)))
+                },
+                |this, face, rates| {
+                    if let Some((phase, mass)) = rates {
+                        this.h[d][face] = phase;
+                        this.j[d][face] = mass;
+                    }
+                    Ok(())
+                },
+            )?;
             state.periodic.copy_seam(&self.grid, axis, &mut self.h[d]);
             state.periodic.copy_seam(&self.grid, axis, &mut self.j[d]);
         }
@@ -823,16 +851,14 @@ impl TransportWorkspace {
         let mut totals = PhaseTotals::default();
         let mut max_courant = 0.0_f64;
         let mut continuity = 0.0_f64;
-        for (cell, output) in out.iter_mut().enumerate() {
-            let p = coordinate(&self.grid, cell);
+        let find = |this: &Self, out: &[f64], cell: usize| {
+            let p = coordinate(&this.grid, cell);
             if state.solid_cell(p) {
-                *output = 0.0;
-                self.mass_defect[cell] = 0.0;
-                continue;
+                return Ok(None);
             }
             let v = state.wet_volume(cell);
             let f = state.liquid_fraction[cell];
-            let local = substeps > 1 && subcycle::small(v, self.grid.cell_volume());
+            let local = substeps > 1 && subcycle::small(v, this.grid.cell_volume());
             let trace = donors.cells[cell];
             let mut increment = 0.0;
             let mut incoming = 0.0;
@@ -843,25 +869,25 @@ impl TransportWorkspace {
                 let mut hi = p;
                 hi[d] += 1;
                 for (face, lower) in [(p, true), (hi, false)] {
-                    let q = self.q[d][self.grid.face_unchecked(axis, face)];
+                    let q = this.q[d][this.grid.face_unchecked(axis, face)];
                     let c = divide(multiply(dt, q.abs())?, v)?;
                     let enters = if lower { q > 0.0 } else { q < 0.0 };
                     if enters {
                         incoming = checked(incoming + c)?;
                         let donor = donor(state, axis, face, q)?;
                         let donor =
-                            donors.trace(&self.grid, self.phase_scheme, axis, face, q, donor);
+                            donors.trace(&this.grid, this.phase_scheme, axis, face, q, donor);
                         increment = scalar(increment + c * (donor - trace))?;
                         local_scale = phase::scale(local_scale, c, donor.abs() + trace.abs())?;
                     } else {
                         outgoing = checked(outgoing + c)?;
                         if q != 0.
                             && (donors.traces.is_some()
-                                || self.phase_scheme == PhaseScheme::Limited(axis))
+                                || this.phase_scheme == PhaseScheme::Limited(axis))
                         {
                             let out = donors.trace(
-                                &self.grid,
-                                self.phase_scheme,
+                                &this.grid,
+                                this.phase_scheme,
                                 axis,
                                 face,
                                 q,
@@ -871,7 +897,7 @@ impl TransportWorkspace {
                             local_scale = phase::scale(local_scale, c, out.abs() + trace.abs())?;
                         }
                     }
-                    if let Some(diffusion) = self.diffusion
+                    if let Some(diffusion) = this.diffusion
                         && let Some((weight, neighbor)) =
                             diffusion.neighbor_weight(state, axis, face, lower, dt)?
                     {
@@ -881,7 +907,6 @@ impl TransportWorkspace {
                 }
             }
             let courant = incoming.max(outgoing) / if local { substeps as f64 } else { 1.0 };
-            max_courant = max_courant.max(courant);
             if courant > COURANT_LIMIT {
                 return Err(VoxelMaterialError::Courant {
                     actual: courant,
@@ -892,7 +917,7 @@ impl TransportWorkspace {
             let value = if local {
                 // The substep endpoint must reproduce the update from the
                 // same averaged donors that the slow neighbours consumed.
-                let error = (*output - integrated).abs();
+                let error = (out[cell] - integrated).abs();
                 let budget = phase::local_roundoff(local_scale)?;
                 if error > budget {
                     return Err(VoxelMaterialError::Balance {
@@ -901,48 +926,74 @@ impl TransportWorkspace {
                         budget,
                     });
                 }
-                *output
+                out[cell]
             } else {
                 integrated
             };
             if !(0.0..=1.0).contains(&value) {
                 return Err(VoxelMaterialError::InvalidFraction { cell });
             }
-            *output = value;
-            totals.accumulate([v, local_scale, value, trace], dt, self.residual[cell])?;
-            let rho_old = state.materials.density(f);
-            let rho_new = state.materials.density(value);
-            let old_mass = multiply(v, rho_old)?;
-            let new_mass = multiply(v, rho_new)?;
-            let (mass_flux, flux_scale) = self.cell_flux(&self.j, p)?;
-            if let Some(faces) = &mut self.interface_faces {
-                // Net plus absolute flux gives twice the outward rate.
-                // Include a margin for cancellation in a heavy inflow.
-                let twice_out = mass_flux + flux_scale + (64. * f64::EPSILON) * flux_scale;
-                if dt * twice_out >= old_mass {
-                    faces.mark_cell(state, p);
+            // The sums accept this value before the mass is compared.
+            let mass = || {
+                let rho_old = state.materials.density(f);
+                let rho_new = state.materials.density(value);
+                let old_mass = multiply(v, rho_old)?;
+                let new_mass = multiply(v, rho_new)?;
+                let (mass_flux, flux_scale) = this.cell_flux(&this.j, p)?;
+                let thin = {
+                    // Net plus absolute flux gives twice the outward rate.
+                    // Include a margin for cancellation in a heavy inflow.
+                    let twice_out = mass_flux + flux_scale + (64. * f64::EPSILON) * flux_scale;
+                    dt * twice_out >= old_mass
+                };
+                let defect = checked(checked(new_mass - old_mass)? + multiply(dt, mass_flux)?)?;
+                let expected = multiply(
+                    multiply(dt, state.materials.density(trace))?,
+                    this.residual[cell],
+                )?;
+                let q_scale = this.cell_flux(&this.q, p)?.1;
+                let bound = roundoff(
+                    128,
+                    old_mass + new_mass + dt * flux_scale + dt * rho_old * q_scale,
+                )?;
+                if (defect - expected).abs() > bound {
+                    return Err(VoxelMaterialError::Balance {
+                        stage: "cell mass continuity",
+                        actual: (defect - expected).abs(),
+                        budget: bound,
+                    });
                 }
-            }
-            let defect = checked(checked(new_mass - old_mass)? + multiply(dt, mass_flux)?)?;
-            let expected = multiply(
-                multiply(dt, state.materials.density(trace))?,
-                self.residual[cell],
-            )?;
-            let q_scale = self.cell_flux(&self.q, p)?.1;
-            let bound = roundoff(
-                128,
-                old_mass + new_mass + dt * flux_scale + dt * rho_old * q_scale,
-            )?;
-            if (defect - expected).abs() > bound {
-                return Err(VoxelMaterialError::Balance {
-                    stage: "cell mass continuity",
-                    actual: (defect - expected).abs(),
-                    budget: bound,
-                });
-            }
-            self.mass_defect[cell] = defect;
-            continuity = continuity.max(defect.abs());
-        }
+                Ok((defect, thin))
+            };
+            Ok(Some(PhaseUpdate {
+                terms: [v, local_scale, value, trace],
+                courant,
+                mass: mass(),
+            }))
+        };
+        super::ordered::in_order(
+            &mut (&mut *self, &mut *out),
+            state.geometry().cell_len(),
+            &mut || false,
+            |(this, out), cell| find(this, out, cell),
+            |(this, out), cell, update| {
+                let Some(update) = update else {
+                    out[cell] = 0.0;
+                    this.mass_defect[cell] = 0.0;
+                    return Ok(());
+                };
+                max_courant = max_courant.max(update.courant);
+                out[cell] = update.terms[2];
+                totals.accumulate(update.terms, dt, this.residual[cell])?;
+                let (defect, thin) = update.mass?;
+                if thin && let Some(faces) = &mut this.interface_faces {
+                    faces.mark_cell(state, coordinate(&this.grid, cell));
+                }
+                this.mass_defect[cell] = defect;
+                continuity = continuity.max(defect.abs());
+                Ok(())
+            },
+        )?;
         let (after, bounds) = totals.finish(state, out, before, exchange)?;
         Ok((after, bounds, max_courant, continuity))
     }
@@ -1066,6 +1117,21 @@ impl TransportWorkspace {
 
 // Keep the outward-rounded global budgets on the host, in cell order,
 // regardless of which backend evaluated the individual transport updates.
+/// Volume rate through a face.
+enum FaceRate {
+    Open(f64),
+    /// Equal to that of this lower face across a periodic seam.
+    Seam(usize),
+}
+
+/// What one cell adds to the totals of the phase transport.
+struct PhaseUpdate {
+    /// Fluid volume, rounding scale, new fraction and donor mean.
+    terms: [f64; 4],
+    courant: f64,
+    /// Mass defect, and whether the cell could lose all of its mass.
+    mass: Result<(f64, bool), VoxelMaterialError>,
+}
 #[derive(Default)]
 struct PhaseTotals {
     bounds: [f64; 2],
@@ -1176,7 +1242,8 @@ fn momentum_rows(
 ) -> MomentumBounds {
     debug_assert_eq!(output.len() % width, 0);
     #[cfg(feature = "parallel")]
-    if output.len() >= 16 * 1024 && rayon::current_num_threads() > 1 {
+    // One face costs a fraction of a microsecond.
+    if output.len() >= (4 * 1024).max(2 * width) && rayon::current_num_threads() > 1 {
         let rows = output.len() / width / 2;
         let (lo, hi) = output.split_at_mut(rows * width);
         let (left, right) = rayon::join(

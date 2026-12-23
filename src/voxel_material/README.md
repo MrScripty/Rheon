@@ -66,7 +66,9 @@ Full-cell runs can enable surface tension and static outer wall
 angles. Check `capillary_timestep_limit()` before external forcing.
 For spherical drops and bubbles [sphere_fractions](sphere.rs) computes
 initial cell averages without rounding to a binary mask. See the
-[rising gas study](../../docs/implementation/voxel-rising-gas.md).
+[rising gas study](../../docs/implementation/voxel-rising-gas.md). The
+[dam break](../../docs/implementation/voxel-dam-break.md) compares a
+collapsing column of water with measurements.
 The default simulation and its recordings retain donor phase transport.
 
 In an empty tank with two free-slip ends, [exactly repeated planes](span.rs)
