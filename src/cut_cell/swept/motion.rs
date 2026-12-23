@@ -1,6 +1,6 @@
 use super::{
-    BodyMotion, Bounds, Budget, CutCellGeometry, Invalid, Patch, Point, ROUND, Result, Scale, Sum,
-    Work,
+    BodyMotion, Bounds, Budget, CutCellGeometry, Failure, Invalid, Patch, Point, ROUND, Result,
+    Scale, Sum, Work, in_order_by,
 };
 use std::array;
 
@@ -327,35 +327,70 @@ impl Motion {
             let span = end - start;
             let part = self.portion(pose, start, end)?;
             let mesh = pose.body_source(self.owner).ok_or(Invalid::InvalidShell)?;
-            for &face in mesh.triangles() {
-                work.visit()?;
-                let mut vertices = face.map(|i| part.vertex(mesh.vertices()[i]));
-                if reverse {
-                    vertices.swap(1, 2);
-                }
-                let tri = Triangle {
-                    vertices,
-                    motion: &part,
-                };
-                tri.visit_cells(pose.geometry().counts(), work, |cell, envelope, work| {
-                    let bounds = Bounds {
-                        lo: cell.map(|i| i as f64),
-                        hi: cell.map(|i| i as f64 + 1.),
+            let Work {
+                remaining,
+                cancelled,
+            } = &mut *work;
+            let room = *remaining;
+            // Triangles are independent. Their patches keep the serial order.
+            in_order_by(
+                2,
+                &mut (&mut *pieces, &mut *budget, remaining),
+                mesh.triangles().len(),
+                &mut || cancelled(),
+                |_, i| {
+                    let mut never = || false;
+                    let mut work = Work {
+                        remaining: room,
+                        cancelled: &mut never,
                     };
-                    let mut values = tri.integrate(bounds, envelope, work)?;
-                    if values != [[0.; 4]; 3] {
-                        // Recover moments of t−1/2 in the original interval.
-                        for [a, x, y, t] in &mut values {
-                            *t = span.abs() * (*t * span + *a * (start + end - 1.) * 0.5);
-                            *a *= span.abs();
-                            *x *= span.abs();
-                            *y *= span.abs();
-                        }
-                        budget.push(pieces, Patch::new(cell, self.owner, values)?)?;
+                    work.visit()?;
+                    let mut vertices = mesh.triangles()[i].map(|i| part.vertex(mesh.vertices()[i]));
+                    if reverse {
+                        vertices.swap(1, 2);
                     }
-                    Ok(())
-                })?;
-            }
+                    let tri = Triangle {
+                        vertices,
+                        motion: &part,
+                    };
+                    let mut found = Vec::new();
+                    tri.visit_cells(
+                        pose.geometry().counts(),
+                        &mut work,
+                        |cell, envelope, work| {
+                            let bounds = Bounds {
+                                lo: cell.map(|i| i as f64),
+                                hi: cell.map(|i| i as f64 + 1.),
+                            };
+                            let mut values = tri.integrate(bounds, envelope, work)?;
+                            if values != [[0.; 4]; 3] {
+                                // Recover moments of t−1/2 in the original interval.
+                                for [a, x, y, t] in &mut values {
+                                    *t = span.abs() * (*t * span + *a * (start + end - 1.) * 0.5);
+                                    *a *= span.abs();
+                                    *x *= span.abs();
+                                    *y *= span.abs();
+                                }
+                                found
+                                    .try_reserve(1)
+                                    .map_err(|_| Invalid::AllocationFailed)?;
+                                found.push(Patch::new(cell, self.owner, values)?);
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    Ok((found, room - work.remaining))
+                },
+                |(pieces, budget, left), _, (found, visits)| {
+                    **left = left
+                        .checked_sub(visits)
+                        .ok_or(Invalid::RasterizationLimit)?;
+                    for patch in found {
+                        budget.push(pieces, patch)?;
+                    }
+                    Ok::<_, Failure>(())
+                },
+            )?;
             Ok(())
         };
         match self.incident {

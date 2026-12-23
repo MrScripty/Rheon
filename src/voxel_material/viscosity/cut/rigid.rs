@@ -3,12 +3,12 @@ use super::super::Region;
 use super::{
     Axis, CutCellGeometry, Dof, MaterialViscosityWorkspace as Workspace,
     VoxelMaterialError as Error, VoxelMaterialState as State, checked, multiply, patch_area,
-    visit_terms_at_viscosity,
 };
 use crate::CutCellWall;
 use crate::voxel_material::{
     RigidWallVelocity, ViscosityReport, coordinate, divide, finite, finite_product,
     moving::{Walls, fragments::Fragments},
+    ordered::in_order_by,
 };
 
 mod oblique;
@@ -136,24 +136,55 @@ impl Workspace {
         }
         self.reset();
         self.assemble_bulk_with_wall(state, Region::Whole, Some(wall), &mut cancelled)?;
-        for result in patches::at_pose(state, cut, fragments)? {
-            if cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let patches::WetWall {
-                ref patch,
-                body,
-                fraction,
-            } = result?;
-            let wall = Mover::of(wall, body)?;
-            let area = patch_area(patch)?;
-            let mu = state.materials.viscosity(fraction);
-            if let Some((force, distance)) = self.cap_gap(state, cut, wall, patch, area, mu)? {
-                self.cut_shear_totals
-                    .add(state, patch, fraction, area, force, Some(distance));
-                continue;
-            }
-            let mut force = [0.; 3];
+        // Searching the samples needs lines of sight through the mesh. Find
+        // them on every thread, then add the rows in patch order.
+        let walls = patches::WetWalls::new(state, cut, fragments)?;
+        in_order_by(
+            16,
+            self,
+            walls.len(),
+            &mut cancelled,
+            |_, i| {
+                let Some(wet) = walls.get(i)? else {
+                    return Ok(None);
+                };
+                let area = patch_area(&wet.patch)?;
+                let mu = state.materials.viscosity(wet.fraction);
+                let normal = wet.patch.area_vector_m2.map(|a| a / area);
+                let samples = (mu != 0.).then(|| super::anchors(cut, &wet.patch, normal));
+                Ok(Some((wet, area, mu, samples)))
+            },
+            |this, _, found| {
+                let Some((wet, area, mu, samples)) = found else {
+                    return Ok(());
+                };
+                let wall = Mover::of(wall, wet.body)?;
+                this.add_patch(state, cut, wall, &wet, (area, mu), samples)
+            },
+        )?;
+        self.assemble_exterior_shear(state, Region::Whole, &mut cancelled)?;
+        self.advance_viscosity(state, dt, self.spectral_bound(), Region::Whole, cancelled)
+            .map(|(report, _, _)| report)
+    }
+
+    /// Friction rows of one patch. `samples` is None for an inviscid fluid.
+    fn add_patch(
+        &mut self,
+        state: &State,
+        cut: &CutCellGeometry,
+        wall: Mover,
+        wet: &patches::WetWall,
+        (area, mu): (f64, f64),
+        samples: Option<Result<super::Anchors, Error>>,
+    ) -> Result<(), Error> {
+        let patch = &wet.patch;
+        let mut force = [0.; 3];
+        let distance = if let Some((shear, distance)) =
+            self.cap_gap(state, cut, wall, patch, area, mu)?
+        {
+            force = shear;
+            Some(distance)
+        } else {
             let mut visit = |dofs: &[Dof; 4], weight, _: &[(Axis, f64)]| {
                 let reaction = self.rigid_row(state, cut, wall, dofs, weight, Row::Tangential)?;
                 for (sum, value) in force.iter_mut().zip(reaction) {
@@ -161,47 +192,35 @@ impl Workspace {
                 }
                 Ok(())
             };
-            let distance = match visit_terms_at_viscosity(state, cut, patch, area, mu, &mut visit) {
-                Ok(sample) => sample.map(|p| p.distance),
-                Err(Error::UnresolvedWallSample { .. }) => {
-                    // The anchor search fails before emitting any rows.
-                    let Some(sample) = strip_sample(cut, patch) else {
-                        let (force, distance) =
+            match samples {
+                None => None,
+                Some(Ok(samples)) => Some(
+                    super::visit_anchored(state, cut, patch, (area, mu), &samples, visit)?.distance,
+                ),
+                Some(Err(Error::UnresolvedWallSample { .. })) => {
+                    if let Some(sample) = strip_sample(cut, patch) {
+                        let normal = patch.area_vector_m2.map(|a| a / area);
+                        let weight = multiply(mu, area)?;
+                        super::full_cell_terms(state, sample, normal, weight, None, &mut visit)?;
+                        Some(sample.1)
+                    } else {
+                        let (shear, distance) =
                             match self.slot_shear(state, cut, wall, patch, area, mu) {
                                 Err(Error::UnresolvedWallSample { .. }) => {
                                     self.oblique_shear(state, cut, wall, patch, area, mu)?
                                 }
                                 result => result?,
                             };
-                        self.cut_shear_totals.add(
-                            state,
-                            patch,
-                            fraction,
-                            area,
-                            force,
-                            Some(distance),
-                        );
-                        continue;
-                    };
-                    let normal = patch.area_vector_m2.map(|a| a / area);
-                    super::full_cell_terms(
-                        state,
-                        sample,
-                        normal,
-                        multiply(mu, area)?,
-                        None,
-                        visit,
-                    )?;
-                    Some(sample.1)
+                        force = shear;
+                        Some(distance)
+                    }
                 }
-                Err(e) => return Err(e),
-            };
-            self.cut_shear_totals
-                .add(state, patch, fraction, area, force, distance);
-        }
-        self.assemble_exterior_shear(state, Region::Whole, &mut cancelled)?;
-        self.advance_viscosity(state, dt, self.spectral_bound(), Region::Whole, cancelled)
-            .map(|(report, _, _)| report)
+                Some(Err(e)) => return Err(e),
+            }
+        };
+        self.cut_shear_totals
+            .add(state, patch, wet.fraction, area, force, distance);
+        Ok(())
     }
 
     /// Viscous load on each body in the last [Self::apply_rigid_wall], with

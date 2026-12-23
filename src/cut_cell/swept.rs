@@ -22,6 +22,7 @@ use super::{
     sets::{Bounds, Cells, Cover, touched},
 };
 use crate::voxel_material::VoxelMaterialError as Error;
+use crate::voxel_material::ordered::{LoopError, in_order_by};
 use motion::{Motion, Triangle};
 pub(crate) use patch::PatchSweep;
 use runs::Run;
@@ -137,6 +138,15 @@ enum Failure {
 impl From<Invalid> for Failure {
     fn from(error: Invalid) -> Self {
         Self::Geometry(error)
+    }
+}
+
+impl LoopError for Failure {
+    fn cancelled() -> Self {
+        Self::Cancelled
+    }
+    fn allocation_failed() -> Self {
+        Invalid::AllocationFailed.into()
     }
 }
 
