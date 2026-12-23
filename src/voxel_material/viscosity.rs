@@ -368,6 +368,8 @@ pub(crate) struct MaterialViscosityWorkspace {
     power_roundoff: WorkRoundoff,
     cut_shear_totals: cut::ShearTotals,
     wall_reaction: ForceTorque,
+    /// The part of `wall_reaction` on each moving body, about the same point.
+    body_reactions: [ForceTorque; crate::cut_cell::MAX_CUT_BODIES],
     constrained_solid_shear_n: [f64; 3],
     domain_wall_force_n: [[[f64; 3]; 2]; 3],
     prescribed_power: f64,
@@ -394,6 +396,7 @@ impl MaterialViscosityWorkspace {
             power_roundoff: WorkRoundoff::default(),
             cut_shear_totals: Default::default(),
             wall_reaction: ForceTorque::default(),
+            body_reactions: Default::default(),
             constrained_solid_shear_n: [0.; 3],
             domain_wall_force_n: [[[0.0; 3]; 2]; 3],
             prescribed_power: 0.0,
@@ -544,6 +547,7 @@ impl MaterialViscosityWorkspace {
         self.power_roundoff = WorkRoundoff::default();
         self.cut_shear_totals = Default::default();
         self.wall_reaction = ForceTorque::default();
+        self.body_reactions = Default::default();
         self.constrained_solid_shear_n = [0.; 3];
         self.domain_wall_force_n = [[[0.0; 3]; 2]; 3];
         self.prescribed_power = 0.0;

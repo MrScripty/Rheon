@@ -8,7 +8,7 @@ use crate::{Axis, CutCellGeometry, CutCellWall, OperatorError, PressureSettings}
 
 /// Rigid-body velocity in world coordinates at one instant.
 /// The velocity at x equals the pivot velocity plus ω × (x − pivot).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RigidWallVelocity {
     /// Velocity of the pivot in m/s.
     pub translation_m_s: [f64; 3],

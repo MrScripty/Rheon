@@ -42,13 +42,14 @@ pub use state::{MaterialPair, MaterialProperties, VoxelMaterialError, VoxelMater
 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
 pub use step::resident::{ChannelPlane, ResidentChannel, ResidentStep};
 pub use step::{
-    AdaptiveCutCells, AdaptiveStepReport, AlignedWallLoad, BackwardStep, CutPressureResponse,
-    CutWallWork, ForcedCutReport, ForcedCutSimulation, FreeBody, FreeBodyStep, GeometricTank,
-    MatchedPressure, MomentTransfer, MovingCutStep, MovingCutTank, NormalPressure, OpenMomentum,
-    OpenSstSimulation, OscillatingInlet, RefinedCutCells, RefinedEnergy, RefinedEnergyStage,
-    RefinedOpenMomentum, RefinedStepReport, SubfacePressure, TemporalDifference, TemporalTolerance,
-    VoxelConstituents, VoxelMaterialConfig, VoxelMaterialPhysics, VoxelMaterialSimulation,
-    VoxelMaterialStage, VoxelMaterialStepReport, WallBlock,
+    AdaptiveCutCells, AdaptiveStepReport, AlignedWallLoad, BackwardStep, BodyLoad,
+    CutPressureResponse, CutWallWork, ForcedCutReport, ForcedCutSimulation, FreeBody, FreeBodyStep,
+    GeometricTank, MatchedPressure, MomentTransfer, MovingCutStep, MovingCutTank, NormalPressure,
+    OpenMomentum, OpenSstSimulation, OscillatingInlet, RefinedCutCells, RefinedEnergy,
+    RefinedEnergyStage, RefinedOpenMomentum, RefinedStepReport, SubfacePressure,
+    TemporalDifference, TemporalTolerance, VoxelConstituents, VoxelMaterialConfig,
+    VoxelMaterialPhysics, VoxelMaterialSimulation, VoxelMaterialStage, VoxelMaterialStepReport,
+    WallBlock,
 };
 pub use stokes::{CutStokesReport, CutStokesSimulation};
 pub use thermal::{OpenHeat, ThermalConfig, ThermalInput, ThermalReport};
