@@ -13,6 +13,7 @@
 use super::graph::Row;
 use super::reduction::Elimination;
 use super::{Budget, Error, FragmentInput, MAX_PARTS, Parts, checked, divide, multiply, sum};
+use crate::cut_cell::fragments::FragmentGeometry;
 #[cfg(any(
     test,
     all(feature = "cuda", target_os = "linux", target_arch = "x86_64")
@@ -373,7 +374,7 @@ pub(super) fn difference(a: Motion, b: Motion) -> Motion {
 /// patch recovers the displaced weight of a uniform fluid exactly.
 pub(in crate::voxel_material) fn hydrostatic_defect(
     state: &State,
-    fragments: FragmentInput<'_>,
+    fragments: Option<FragmentInput<'_>>,
     id: usize,
     pivot: [f64; 3],
     gravity: [f64; 3],
@@ -406,12 +407,9 @@ pub(in crate::voxel_material) fn hydrostatic_defect(
         }
         Ok(())
     };
-    let geometry = fragments.next;
     let split = |cell: usize| {
-        geometry
-            .cells()
-            .binary_search_by_key(&cell, |c| c.cell)
-            .ok()
+        let cells = fragments?.next.cells();
+        cells.binary_search_by_key(&cell, |c| c.cell).ok()
     };
     for (i, wall) in cut.walls().iter().enumerate() {
         if cut.wall_body(i) == Some(id) && split(wall.cell).is_none() {
@@ -425,15 +423,57 @@ pub(in crate::voxel_material) fn hydrostatic_defect(
             )?;
         }
     }
-    for wall in geometry.walls() {
+    for (parts, wall) in fragments
+        .iter()
+        .flat_map(|parts| parts.next.walls().iter().map(move |wall| (parts, wall)))
+    {
         let owner = wall.owner;
         if let Some(i) = split(owner.cell)
             && cut.cell_body(owner.cell) == Some(id)
         {
-            let rho = state
-                .materials()
-                .density(fragments.fractions[i][owner.part]);
+            let rho = state.materials().density(parts.fractions[i][owner.part]);
             add(owner.cell, wall.centroid_m, wall.area_vector_m2, rho, None)?;
+        }
+    }
+    Ok(total)
+}
+
+/// Load of a pressure field on every body about its own pivot. `parts`
+/// holds the pressures of separately resolved pockets.
+pub(in crate::voxel_material) fn pressure_loads(
+    cut: &CutCellGeometry,
+    pressure: &[f64],
+    parts: Option<(&FragmentGeometry, &[Parts])>,
+    walls: &[RigidWallVelocity],
+) -> Result<Vec<Motion>, Error> {
+    let mut total = vec![[0.; 6]; walls.len()];
+    let mut add = |id: Option<usize>, x, area, p: f64| -> Result<(), Error> {
+        let id = id.filter(|&id| id < walls.len());
+        let id = id.ok_or(Error::InvalidSolidMotion)?;
+        let g = column(x, area, walls[id].pivot_m)?;
+        for (t, g) in total[id].iter_mut().zip(g) {
+            *t = checked(*t - g * p)?;
+        }
+        Ok(())
+    };
+    let split = |cell: usize| {
+        let cells = parts?.0.cells();
+        cells.binary_search_by_key(&cell, |c| c.cell).ok()
+    };
+    for (i, wall) in cut.walls().iter().enumerate() {
+        if split(wall.cell).is_none() {
+            let p = pressure[wall.cell];
+            add(cut.wall_body(i), wall.centroid_m, wall.area_vector_m2, p)?;
+        }
+    }
+    if let Some((geometry, pressure)) = parts {
+        for wall in geometry.walls() {
+            let owner = wall.owner;
+            if let Some(i) = split(owner.cell) {
+                let body = cut.cell_body(owner.cell);
+                let p = pressure[i][owner.part];
+                add(body, wall.centroid_m, wall.area_vector_m2, p)?;
+            }
         }
     }
     Ok(total)

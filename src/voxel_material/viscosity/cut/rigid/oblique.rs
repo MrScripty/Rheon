@@ -1,7 +1,7 @@
 //! Wall shear in a narrow passage with no fully open sample cell.
 use super::{
-    Axis, CutCellGeometry, CutCellWall, Dof, Error, RigidWallVelocity, Row, State, Workspace,
-    checked, coordinate, divide, multiply,
+    Axis, CutCellGeometry, CutCellWall, Dof, Error, Mover, Row, State, Workspace, checked,
+    coordinate, divide, multiply,
 };
 use crate::voxel_material::viscosity::EMPTY;
 
@@ -145,7 +145,7 @@ impl Workspace {
         &mut self,
         state: &State,
         cut: &CutCellGeometry,
-        wall: RigidWallVelocity,
+        wall: Mover,
         patch: &CutCellWall,
         area: f64,
         mu: f64,

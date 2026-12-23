@@ -27,9 +27,11 @@ cargo run --release --features parallel --example voxel_free_body -- hull 32 0.5
 
 ## Method
 
-Each interval moves the mesh at the accepted velocity. At the new pose the
-solver applies gravity, external loads and viscous drag. It keeps the
-angular momentum while the inertia tensor turns with the body.
+Each interval moves the mesh at the accepted velocity. A first pressure
+solve makes room for the body on the way to its new pose. At that pose the
+solver applies gravity, external loads, viscous drag and the load of the
+first pressure. It keeps the angular momentum while the inertia tensor turns
+with the body.
 
 Let `S = M + hᵀh` hold the body mass and the momentum of the fluid tied to
 the wall. The end pressure `p` changes the body velocity `V` by
@@ -40,6 +42,28 @@ gradient solver therefore applies.
 Pressure is stored at cell centres and the wall lies elsewhere in the cell.
 An explicit term adds the weight of fluid between the two. In a uniform
 fluid this makes buoyancy exact at any position on the grid.
+
+## Loads
+
+After each accepted step `MovingCutTank::body_loads` returns one `BodyLoad`
+per body, also for prescribed motion.
+
+```rust
+tank.step_bodies_up_to(0.005, |_, _| rotor, |_| false)?;
+let load = tank.body_loads()[0];
+println!("{:?} N m, {} W", load.total().torque_n_m, -load.power_w());
+```
+
+| Field | Load on the body, with moments about `motion.pivot_m` |
+| --- | --- |
+| `transport_pressure` | First pressure solve, averaged over both poses. Holds most of the added mass of a driven body |
+| `pressure` | Second pressure solve, at the end pose |
+| `hydrostatic` | Weight of fluid between the cell centres and the surface |
+| `viscosity` | Friction and viscous normal stress |
+
+`FreeBodyStep` reports the same four loads. Single steps are noisy because
+faces of the grid open and close as a wall passes. Average over several
+steps before comparing with a measurement.
 
 ## Checks
 
@@ -53,6 +77,22 @@ results.
 | Block at half the density of water | Rests 0.17 mm from the exact level with 62.5 mm voxels |
 | Raft listing by 4° | Righting moment within 0.05% of `m g GM sin θ` and lift within 0.1% of the weight |
 | Rising sphere at 1% of the water density | No reversal of acceleration in 0.196 s |
+| Two fixed blocks in one tank | Each block reports its own buoyancy within 1e-6 |
+| Tilted octahedron coasting in a periodic tank, no gravity | See below |
+
+The last case tests Newton's third law. The octahedron has the density of
+water, starts at 1 m/s and coasts for 0.2 s. The table lists the change in the
+total momentum of body and water, in percent of the 13.8 kg m/s that the body
+had at the start.
+
+| Voxels per axis | 16 | 24 | 32 | 48 |
+| --- | --- | --- | --- | --- |
+| Both pressures act on the body | 4.8% | 5.2% | 4.6% | 5.8% |
+| Second pressure only | 16.6% | 19.6% | 20.9% | 22.1% |
+
+The solver used the second row up to commit 81120d94. An asymmetric body
+then turned too slowly once under way, by about half in this case. The
+[unit tests](../../src/voxel_material/step/rigid/load/tests.rs) cover 16 voxels.
 
 The example raft completed 4 s at 20, 24, 28 and 32 voxels/m. Its end walls
 start on grid planes at all four. The sphere completed 3 s at 24.
@@ -77,6 +117,10 @@ start on grid planes at all four. The sphere completed 3 s at 24.
   Prescribed motion with `step_bodies` has no such adjustment.
 - The pose is first order in time and drag acts explicitly. Use short steps
   for a very light body in a viscous fluid.
+- Body and water together do not keep their momentum exactly, as the table
+  above shows. The error does not shrink from 16 to 48 voxels. Transport loses
+  momentum on grid faces that a wall closes or blocks. Both pressure solves add
+  errors that partly cancel it.
 - One body and no contact with walls.
 - `CudaMultigrid` moves only the pressure iterations to the GPU. Cutting,
   transport and viscosity still run on the CPU. With 8 CPU threads, whole
