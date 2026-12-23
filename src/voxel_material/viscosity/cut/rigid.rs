@@ -69,6 +69,28 @@ fn strip_sample(cut: &CutCellGeometry, patch: &CutCellWall) -> Option<super::Sam
     plane_only.then_some((p, 0.5 * w))
 }
 
+/// One of the moving bodies and its velocity.
+#[derive(Clone, Copy)]
+struct Mover {
+    id: usize,
+    wall: RigidWallVelocity,
+}
+
+impl Mover {
+    fn of(walls: Walls<'_>, id: Option<usize>) -> Result<Self, Error> {
+        Ok(Self {
+            wall: walls.get(id)?,
+            id: id.ok_or(Error::InvalidSolidMotion)?,
+        })
+    }
+
+    /// The only body in a test.
+    #[cfg(test)]
+    fn only(wall: RigidWallVelocity) -> Self {
+        Self { id: 0, wall }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Row {
     Normal,
@@ -123,7 +145,7 @@ impl Workspace {
                 body,
                 fraction,
             } = result?;
-            let wall = wall.get(body)?;
+            let wall = Mover::of(wall, body)?;
             let area = patch_area(patch)?;
             let mu = state.materials.viscosity(fraction);
             if let Some((force, distance)) = self.cap_gap(state, cut, wall, patch, area, mu)? {
@@ -182,6 +204,14 @@ impl Workspace {
             .map(|(report, _, _)| report)
     }
 
+    /// Viscous load on each body in the last [Self::apply_rigid_wall], with
+    /// moments about the common solid centroid at the same pose.
+    pub(in crate::voxel_material) fn body_reactions(
+        &self,
+    ) -> &[crate::voxel_material::ForceTorque] {
+        &self.body_reactions
+    }
+
     // A cap inside the outermost layer has no full wet cell on its fluid
     // side. The upright prism certifies an open band from the cap to the
     // domain plane on both tangential faces. Approximate its velocity by
@@ -191,7 +221,7 @@ impl Workspace {
         &mut self,
         state: &State,
         cut: &CutCellGeometry,
-        wall: RigidWallVelocity,
+        wall: Mover,
         patch: &CutCellWall,
         area: f64,
         mu: f64,
@@ -264,7 +294,7 @@ impl Workspace {
         else {
             return self.strain(state, dofs, weight);
         };
-        let wall = walls.get(cut.face_body(Axis::ALL[blocked.axis], blocked.index))?;
+        let wall = Mover::of(walls, cut.face_body(Axis::ALL[blocked.axis], blocked.index))?;
         self.rigid_row(state, cut, wall, dofs, weight, Row::Normal)
             .map(|_| ())
     }
@@ -273,7 +303,7 @@ impl Workspace {
         &mut self,
         state: &State,
         cut: &CutCellGeometry,
-        wall: RigidWallVelocity,
+        wall: Mover,
         dofs: &[Dof],
         weight: f64,
         row: Row,
@@ -297,7 +327,7 @@ impl Workspace {
                 .grid
                 .face_position(axis, [k % nx, k / nx % ny, k / (nx * ny)])
                 .ok_or(Error::GeometryMismatch)?;
-            let speed = wall.speed(d, point)?;
+            let speed = wall.wall.speed(d, point)?;
             offsets[i] = if blocked { speed } else { -speed };
             arms[i] = Some(std::array::from_fn(|j| {
                 point[j] - cut.solid_centroid_m()[j]
@@ -315,8 +345,9 @@ impl Workspace {
                 let force = if row == Row::Normal { -value } else { value };
                 // A normal force at a short lever arm can produce a
                 // subnormal torque. Retain that linear contribution.
-                self.wall_reaction
-                    .apply_with(Axis::ALL[d], force, arm, finite, finite_product)?;
+                for load in [&mut self.wall_reaction, &mut self.body_reactions[wall.id]] {
+                    load.apply_with(Axis::ALL[d], force, arm, finite, finite_product)?;
+                }
                 self.prescribed_power = checked(
                     self.prescribed_power + self.power_roundoff.product(offsets[i], value)?,
                 )?;

@@ -443,12 +443,21 @@ fn neighboring_voxels_agree_on_a_wall_leaving_their_common_plane() {
 
 #[test]
 fn a_pose_shift_leaves_no_momentum() {
-    // Neutral buoyancy in still water. Any motion comes from the shift.
+    // Neutral buoyancy in water that moves with the body. A momentum from
+    // the shift would grow as the step shrinks. The remaining velocity is
+    // proportional to the spin and equal for all steps.
+    const SPIN: f64 = 1e-6;
     let mesh = block([0.25, 0.29, 0.25], [0.75, 0.64, 0.75]);
     for dt in [1e-2, 1e-3, 1e-4, 1e-5] {
         let mut body = FreeBody::uniform(&mesh, 1000.).unwrap();
         let mut tank = tank(16, &mesh, water(), 1.);
-        body.angular_velocity_rad_s[1] = 1e-6;
+        body.angular_velocity_rad_s[1] = SPIN;
+        let wall = RigidWallVelocity {
+            translation_m_s: [0.; 3],
+            angular_velocity_rad_s: body.angular_velocity_rad_s,
+            pivot_m: body.center_m,
+        };
+        tank.initialize_velocity(wall, |_, _| 0.).unwrap();
         let step = tank
             .step_free_body_up_to(dt, &mut body, none, |_| false)
             .unwrap();
@@ -456,12 +465,13 @@ fn a_pose_shift_leaves_no_momentum() {
         assert_eq!(step.fluid.dt, dt);
         assert!(step.adjustment_m.iter().all(|v| v.abs() > 1e-6));
         assert!(
-            body.velocity_m_s.iter().all(|v| v.abs() < 1e-11),
+            body.velocity_m_s.iter().all(|v| v.abs() < 1e-4 * SPIN),
             "{dt} s: {:?}",
             body.velocity_m_s
         );
         let spin = body.angular_velocity_rad_s;
-        assert!((spin[1] - 1e-6).abs() < 1e-9 && spin[0].abs().max(spin[2].abs()) < 1e-11);
+        assert!((spin[1] - SPIN).abs() < 2e-3 * SPIN);
+        assert!(spin[0].abs().max(spin[2].abs()) < 2e-3 * SPIN);
     }
 }
 

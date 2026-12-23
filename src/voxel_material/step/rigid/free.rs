@@ -31,6 +31,9 @@ pub struct FreeBody {
 #[derive(Debug, Clone, Copy)]
 pub struct FreeBodyStep {
     pub fluid: MovingCutStep,
+    /// Pressure that moves the fluid out of the way during the step. Mean
+    /// over both poses.
+    pub transport_pressure: ForceTorque,
     /// End pressure at the cell centres, solved with the velocity.
     pub pressure: ForceTorque,
     /// Weight of fluid between the cell centres and the actual surface.
@@ -180,7 +183,7 @@ impl FreeBody {
     }
 }
 
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -192,7 +195,7 @@ fn transpose(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     std::array::from_fn(|i| std::array::from_fn(|j| m[j][i]))
 }
 
-fn load(m: Motion) -> ForceTorque {
+pub(super) fn load(m: Motion) -> ForceTorque {
     let [a, b, c, d, e, f] = m;
     ForceTorque {
         force_n: [a, b, c],
@@ -206,6 +209,7 @@ pub(super) struct FreeTrial {
     adjustment: [f64; 3],
     applied: ForceTorque,
     end: FreeBody,
+    transport: ForceTorque,
     pressure: ForceTorque,
     hydrostatic: ForceTorque,
     viscosity: ForceTorque,
@@ -218,6 +222,7 @@ impl FreeTrial {
             adjustment,
             applied,
             end: start,
+            transport: ForceTorque::default(),
             pressure: ForceTorque::default(),
             hydrostatic: ForceTorque::default(),
             viscosity: ForceTorque::default(),
@@ -230,14 +235,15 @@ impl FreeTrial {
     }
 
     /// Velocity after all explicit impulses. `viscosity` acts about
-    /// `centroid`, and `hydrostatic` about the centre of mass.
+    /// `centroid`. The `transport` pressure and `hydrostatic` loads act
+    /// about the centre of mass.
     pub(super) fn predict(
         &mut self,
         dt: f64,
         gravity: [f64; 3],
         viscosity: ForceTorque,
         centroid: [f64; 3],
-        hydrostatic: Motion,
+        [transport, hydrostatic]: [Motion; 2],
     ) -> Result<FreeWall, Error> {
         let mut end = self.start.at_end(dt);
         for (x, shift) in end.center_m.iter_mut().zip(self.adjustment) {
@@ -249,6 +255,7 @@ impl FreeTrial {
             force_n: viscosity.force_n,
             torque_n_m: std::array::from_fn(|d| viscosity.torque_n_m[d] + shift[d]),
         };
+        self.transport = load(transport);
         self.hydrostatic = load(hydrostatic);
         let w = self.start.angular_velocity_rad_s;
         let mut impulse = [0.; 6];
@@ -256,9 +263,11 @@ impl FreeTrial {
             let force = end.mass_kg * gravity[d]
                 + self.applied.force_n[d]
                 + self.viscosity.force_n[d]
+                + self.transport.force_n[d]
                 + self.hydrostatic.force_n[d];
             let torque = self.applied.torque_n_m[d]
                 + self.viscosity.torque_n_m[d]
+                + self.transport.torque_n_m[d]
                 + self.hydrostatic.torque_n_m[d];
             // Conserve I ω while the tensor turns with the body.
             let spin: f64 = (0..3)
@@ -357,6 +366,7 @@ impl MovingCutTank {
         *body = trial.end;
         Ok(FreeBodyStep {
             fluid,
+            transport_pressure: trial.transport,
             pressure: trial.pressure,
             hydrostatic: trial.hydrostatic,
             viscosity: trial.viscosity,

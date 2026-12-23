@@ -285,8 +285,9 @@ fn an_unresolved_mac_height_uses_the_physical_gap_for_couette_shear_and_work() {
             let mut area = 0.;
             for patch in cut.walls() {
                 let a = patch_area(patch).unwrap();
-                if let Some((force, distance)) =
-                    workspace.cap_gap(&state, cut, wall, patch, a, MU).unwrap()
+                if let Some((force, distance)) = workspace
+                    .cap_gap(&state, cut, Mover::only(wall), patch, a, MU)
+                    .unwrap()
                 {
                     near(distance, g / 2.);
                     near(force[0], -MU * speed * a / g);
@@ -331,7 +332,7 @@ fn rigid_torque_retains_subnormal_moments_of_a_normal_force() {
     state.velocity[0][dof.index] = force;
     let cut = state.cut_cell_geometry().unwrap();
     workspace
-        .rigid_row(&state, cut, REST, &[dof], 1., Row::Tangential)
+        .rigid_row(&state, cut, Mover::only(REST), &[dof], 1., Row::Tangential)
         .unwrap();
     // x face at (4,3,7)/16, centroid at (8,8,8)/16.
     let reaction = workspace.wall_reaction;

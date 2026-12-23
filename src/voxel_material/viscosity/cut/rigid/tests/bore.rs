@@ -88,7 +88,7 @@ fn one_sided_samples_recover_linear_shear_and_ignore_the_exterior() {
         let mut work = Workspace::new(grid, LIMIT).unwrap();
         let mu = 0.75 * MU;
         let (force, distance) = work
-            .oblique_shear(&state, &cut, wall, &patch, area, mu)
+            .oblique_shear(&state, &cut, Mover::only(wall), &patch, area, mu)
             .unwrap();
         assert!(distance >= 0.5 * H);
         for d in 0..3 {
@@ -167,7 +167,7 @@ fn an_unresolved_bore_cannot_take_mac_samples_across_its_wall() {
     let area = patch_area(&patch).unwrap();
     let mut work = Workspace::new(state.geometry(), LIMIT).unwrap();
     assert_eq!(
-        work.oblique_shear(&state, cut, REST, &patch, area, MU),
+        work.oblique_shear(&state, cut, Mover::only(REST), &patch, area, MU),
         Err(Error::UnresolvedWallSample { cell: patch.cell })
     );
     assert_eq!(work.wall_reaction, ForceTorque::default());
