@@ -11,7 +11,9 @@ use super::{
 };
 use crate::Axis;
 use crate::voxel_material::{
-    coordinate, roundoff,
+    coordinate,
+    ordered::in_order,
+    roundoff,
     transport::{
         COURANT_LIMIT, Donor, PhaseDonors, donor, geometric, net_open_volume, phase, phase_volumes,
         scalar,
@@ -150,6 +152,24 @@ impl Inventory {
     }
 }
 
+/// Phase traces on the outlets of one row.
+struct Row {
+    /// Initial fraction, if the row needs the coupled solve.
+    implicit: Option<f64>,
+    courant: f64,
+    /// Number of traces found, in the order of the outgoing faces.
+    len: usize,
+}
+
+/// A voxel without patches has at most six faces.
+type Outlets = [(usize, usize, f64); 6];
+
+enum Found {
+    Row(Row, Outlets),
+    /// Needs the openings, which share one work allowance.
+    Shared,
+}
+
 struct Rows<'a, 'b> {
     state: &'a State,
     dt: f64,
@@ -162,10 +182,6 @@ impl Rows<'_, '_> {
         faces(self.state, self.q, self.graph, i)
     }
 
-    // A resolved donor can send the last of either phase because the
-    // staggered update handles large mass exports implicitly. When the
-    // volume exported reaches the old fluid volume, solve the coupled
-    // throughflow with all inflows included.
     fn traces(
         &self,
         next: &mut State,
@@ -173,112 +189,180 @@ impl Rows<'_, '_> {
         work: &mut Work,
         report: &mut MovingTransportReport,
         walls: super::Walls<'_>,
-        mut cancel: impl FnMut() -> bool,
+        cancel: impl FnMut() -> bool,
     ) -> Result<(), Error> {
         let mut openings = aperture::Openings::new(self.graph, walls, self.dt);
+        let mut shared = Vec::new();
+        // Both the loop and an opening may ask for a cancellation.
+        let cancel = std::cell::RefCell::new(cancel);
+        let mut poll = || (*cancel.borrow_mut())();
+        in_order(
+            &mut (next, flags, work),
+            self.graph.len(),
+            &mut poll,
+            |(next, _, _), i| {
+                if i >= self.graph.n || self.graph.contacts(i).next().is_some() {
+                    return Ok(Found::Shared);
+                }
+                let mut traces = [0.; 6];
+                let row = self.row(next, i, walls, &mut traces, |_, _| Ok(None))?;
+                let mut outlets = Outlets::default();
+                if row.len > 0 {
+                    let faces = self.edges(i).filter(|a| a.leaves());
+                    for ((out, a), trace) in outlets.iter_mut().zip(faces).zip(traces) {
+                        *out = (a.axis.index(), a.index, trace);
+                    }
+                }
+                Ok(Found::Row(row, outlets))
+            },
+            |(next, flags, work), i, found| {
+                let row = match found {
+                    Found::Row(row, outlets) => {
+                        for &(d, index, trace) in &outlets[..row.len] {
+                            next.velocity[d][index] = trace;
+                        }
+                        row
+                    }
+                    Found::Shared => {
+                        shared.clear();
+                        shared.resize(self.edges(i).count(), 0.);
+                        let opening = |face, plane| {
+                            let mut poll = || (*cancel.borrow_mut())();
+                            openings.trace(face, plane, self.graph, &mut poll)
+                        };
+                        let row = self.row(next, i, walls, &mut shared, opening)?;
+                        let faces = self.edges(i).filter(|a| a.leaves());
+                        for (a, &trace) in faces.zip(&shared[..row.len]) {
+                            work.store(next, a, trace);
+                        }
+                        row
+                    }
+                };
+                report.volume_courant = report.volume_courant.max(row.courant);
+                report.implicit_cells += usize::from(row.implicit.is_some());
+                work.mark(flags, i, row.implicit.is_some());
+                work.set(next, i, row.implicit.unwrap_or(0.));
+                Ok(())
+            },
+        )
+    }
+
+    // A resolved donor can send the last of either phase because the
+    // staggered update handles large mass exports implicitly. When the
+    // volume exported reaches the old fluid volume, solve the coupled
+    // throughflow with all inflows included.
+    fn row(
+        &self,
+        next: &State,
+        i: usize,
+        walls: super::Walls<'_>,
+        traces: &mut [f64],
+        mut opening: impl FnMut(Face, Option<geometric::PatchPlane>) -> Result<Option<f64>, Error>,
+    ) -> Result<Row, Error> {
         let state = self.state;
         let grid = state.geometry();
-        for i in 0..self.graph.len() {
-            if i % 1024 == 0 && cancel() {
-                return Err(Error::Cancelled);
-            }
-            let (old, new) = self.graph.volumes(state, next, i);
-            work.mark(flags, i, false);
-            work.set(next, i, 0.);
-            if old == 0. && new == 0. {
-                continue;
-            }
-            let mut outgoing = 0.;
-            let mut incoming = 0.;
-            let mut amounts = [[0.; 2]; 3];
-            for a in self.edges(i) {
-                let amount = self.dt * a.rate;
-                amounts[a.axis.index()][usize::from(a.high)] += amount;
-                if a.leaves() {
-                    outgoing += amount.abs();
-                } else {
-                    incoming += amount.abs();
-                }
-            }
-            let c = scalar(outgoing.max(incoming) / grid.cell_volume())?;
-            report.volume_courant = report.volume_courant.max(c);
-            if c > COURANT_LIMIT {
-                return Err(Error::Courant {
-                    actual: c,
-                    limit: COURANT_LIMIT,
-                });
-            }
-            let f = self.graph.initial(state, i);
-            if old == 0. || new == 0. || outgoing >= old * (1. - 64. * f64::EPSILON) {
-                work.mark(flags, i, true);
-                work.set(next, i, f);
-                report.implicit_cells += 1;
-                continue;
-            }
-            if outgoing == 0. {
-                continue;
-            }
-            let mut difference = 0.;
-            let out = || self.edges(i).filter(|a| a.leaves());
-            let mut record = |a: Face, trace: f64| {
-                work.store(next, a, trace);
-                difference += self.dt * a.rate.abs() * (trace - f);
-            };
-            let profile = outlet::Profile::fit(self, i, walls);
-            let normal = if i < self.graph.n {
-                let old_parts = self.graph.parts.as_ref().map(|p| p.old);
-                let plane = geometric::moving_plane(state, i, new, amounts, old_parts)?;
-                let patch = plane.patch_plane();
-                for a in out() {
-                    let trace = if let Some(value) = profile.and_then(|p| p.trace(self, a)) {
-                        value
-                    } else if let Some(value) = openings.trace(a, patch, self.graph, &mut cancel)? {
-                        value
-                    } else {
-                        plane.trace(a.axis, a.high, self.dt * a.rate.abs() / old)?
-                    };
-                    record(a, trace);
-                }
-                plane.normal()
-            } else if let Some(plane) = fragment::Plane::fit(self, i)? {
-                let patch = plane.patch_plane(new, amounts);
-                for a in out() {
-                    let trace = if let Some(value) = profile.and_then(|p| p.trace(self, a)) {
-                        value
-                    } else if let Some(value) =
-                        openings.trace(a, Some(patch), self.graph, &mut cancel)?
-                    {
-                        value
-                    } else {
-                        plane.trace(a, self.dt * a.rate.abs(), &patch)?
-                    };
-                    record(a, trace);
-                }
-                plane.normal()
+        let (old, new) = self.graph.volumes(state, next, i);
+        if old == 0. && new == 0. {
+            return Ok(Row {
+                implicit: None,
+                courant: 0.,
+                len: 0,
+            });
+        }
+        let mut outgoing = 0.;
+        let mut incoming = 0.;
+        let mut amounts = [[0.; 2]; 3];
+        for a in self.edges(i) {
+            let amount = self.dt * a.rate;
+            amounts[a.axis.index()][usize::from(a.high)] += amount;
+            if a.leaves() {
+                outgoing += amount.abs();
             } else {
-                for a in out() {
-                    record(a, profile.and_then(|p| p.trace(self, a)).unwrap_or(f));
-                }
-                [0.; 3]
-            };
-            let water = difference > 0.;
-            let phase = if water { f } else { 1. - f };
-            let headroom = (old - outgoing) * phase;
-            let bound = headroom * (1. - 64. * f64::EPSILON);
-            if difference.abs() > bound {
-                let export = geometric::Export::fit(
-                    normal,
-                    water,
-                    outgoing * phase + bound,
-                    out().map(|a| (a.axis.index(), self.dt * a.rate.abs(), work.trace(next, a))),
-                );
-                for a in out() {
-                    let trace = work.trace(next, a);
-                    work.store(next, a, export.trace(a.axis.index(), trace));
-                }
+                incoming += amount.abs();
             }
         }
-        Ok(())
+        let c = scalar(outgoing.max(incoming) / grid.cell_volume())?;
+        if c > COURANT_LIMIT {
+            return Err(Error::Courant {
+                actual: c,
+                limit: COURANT_LIMIT,
+            });
+        }
+        let mut row = Row {
+            implicit: None,
+            courant: c,
+            len: 0,
+        };
+        let f = self.graph.initial(state, i);
+        if old == 0. || new == 0. || outgoing >= old * (1. - 64. * f64::EPSILON) {
+            return Ok(Row {
+                implicit: Some(f),
+                ..row
+            });
+        }
+        if outgoing == 0. {
+            return Ok(row);
+        }
+        let mut difference = 0.;
+        let out = || self.edges(i).filter(|a| a.leaves());
+        let mut record = |a: Face, trace: f64| {
+            traces[row.len] = trace;
+            row.len += 1;
+            difference += self.dt * a.rate.abs() * (trace - f);
+        };
+        let profile = outlet::Profile::fit(self, i, walls);
+        let normal = if i < self.graph.n {
+            let old_parts = self.graph.parts.as_ref().map(|p| p.old);
+            let plane = geometric::moving_plane(state, i, new, amounts, old_parts)?;
+            let patch = plane.patch_plane();
+            for a in out() {
+                let trace = if let Some(value) = profile.and_then(|p| p.trace(self, a)) {
+                    value
+                } else if let Some(value) = opening(a, patch)? {
+                    value
+                } else {
+                    plane.trace(a.axis, a.high, self.dt * a.rate.abs() / old)?
+                };
+                record(a, trace);
+            }
+            plane.normal()
+        } else if let Some(plane) = fragment::Plane::fit(self, i)? {
+            let patch = plane.patch_plane(new, amounts);
+            for a in out() {
+                let trace = if let Some(value) = profile.and_then(|p| p.trace(self, a)) {
+                    value
+                } else if let Some(value) = opening(a, Some(patch))? {
+                    value
+                } else {
+                    plane.trace(a, self.dt * a.rate.abs(), &patch)?
+                };
+                record(a, trace);
+            }
+            plane.normal()
+        } else {
+            for a in out() {
+                record(a, profile.and_then(|p| p.trace(self, a)).unwrap_or(f));
+            }
+            [0.; 3]
+        };
+        let water = difference > 0.;
+        let phase = if water { f } else { 1. - f };
+        let headroom = (old - outgoing) * phase;
+        let bound = headroom * (1. - 64. * f64::EPSILON);
+        if difference.abs() > bound {
+            let export = geometric::Export::fit(
+                normal,
+                water,
+                outgoing * phase + bound,
+                out()
+                    .zip(&*traces)
+                    .map(|(a, &trace)| (a.axis.index(), self.dt * a.rate.abs(), trace)),
+            );
+            for (a, trace) in out().zip(traces) {
+                *trace = export.trace(a.axis.index(), *trace);
+            }
+        }
+        Ok(row)
     }
 
     fn mix(
@@ -362,54 +446,74 @@ impl Rows<'_, '_> {
         report: &mut MovingTransportReport,
         mut cancel: impl FnMut() -> bool,
     ) -> Result<(), Error> {
-        for i in 0..self.graph.len() {
-            if i % 1024 == 0 && cancel() {
-                return Err(Error::Cancelled);
-            }
-            let (v0, v1) = self.graph.volumes(self.state, next, i);
-            if v0 == 0. && v1 == 0. {
-                continue;
-            }
-            let mut parts = Inventory::new(v0, self.graph.initial(self.state, i));
-            let mut scale = v0 + v1;
-            for a in self.edges(i) {
-                let f = if !a.leaves()
-                    && let Donor::Reservoir(b) = a.incoming(self.state)?
-                {
-                    b.liquid_fraction
-                } else {
-                    work.trace(next, a)
-                };
-                let amount = self.dt * a.rate.abs();
-                parts.add(if a.leaves() { -amount } else { amount }, f);
-                scale += amount;
-            }
-            if !work.implicit(&workspace.mass_defect, i) {
-                let value = parts.fraction(i, roundoff(16, scale)?)?;
-                work.set(next, i, value);
-            }
-            let actual = phases(v1, work.get(next, i));
-            let difference = scalar(
-                (actual[0] - parts.volume[0])
-                    .abs()
-                    .max((actual[1] - parts.volume[1]).abs()),
-            )?;
-            let closure = if i < self.graph.n {
-                workspace.residual[i].abs()
-            } else {
-                report.max_fragment_error_m3
-            };
-            let budget = roundoff(128, scale)? + closure;
-            report.max_phase_error_m3 = report.max_phase_error_m3.max(difference);
-            if difference > budget {
-                return Err(Error::Balance {
-                    stage: "swept local phases",
-                    actual: difference,
-                    budget,
-                });
-            }
+        let fragment_error = report.max_fragment_error_m3;
+        in_order(
+            &mut (next, work),
+            self.graph.len(),
+            &mut cancel,
+            |(next, work), i| self.balance(next, workspace, work, fragment_error, i),
+            |(next, work), i, balance| {
+                if let Some((value, difference)) = balance {
+                    work.set(next, i, value);
+                    report.max_phase_error_m3 = report.max_phase_error_m3.max(difference);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// New fraction of one wet row and its largest phase error in m³.
+    fn balance(
+        &self,
+        next: &State,
+        workspace: &TransportWorkspace,
+        work: &Work,
+        fragment_error: f64,
+        i: usize,
+    ) -> Result<Option<(f64, f64)>, Error> {
+        let (v0, v1) = self.graph.volumes(self.state, next, i);
+        if v0 == 0. && v1 == 0. {
+            return Ok(None);
         }
-        Ok(())
+        let mut parts = Inventory::new(v0, self.graph.initial(self.state, i));
+        let mut scale = v0 + v1;
+        for a in self.edges(i) {
+            let f = if !a.leaves()
+                && let Donor::Reservoir(b) = a.incoming(self.state)?
+            {
+                b.liquid_fraction
+            } else {
+                work.trace(next, a)
+            };
+            let amount = self.dt * a.rate.abs();
+            parts.add(if a.leaves() { -amount } else { amount }, f);
+            scale += amount;
+        }
+        let value = if work.implicit(&workspace.mass_defect, i) {
+            work.get(next, i)
+        } else {
+            parts.fraction(i, roundoff(16, scale)?)?
+        };
+        let actual = phases(v1, value);
+        let difference = scalar(
+            (actual[0] - parts.volume[0])
+                .abs()
+                .max((actual[1] - parts.volume[1]).abs()),
+        )?;
+        let closure = if i < self.graph.n {
+            workspace.residual[i].abs()
+        } else {
+            fragment_error
+        };
+        let budget = roundoff(128, scale)? + closure;
+        if difference > budget {
+            return Err(Error::Balance {
+                stage: "swept local phases",
+                actual: difference,
+                budget,
+            });
+        }
+        Ok(Some((value, difference)))
     }
 }
 
