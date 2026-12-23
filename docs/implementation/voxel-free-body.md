@@ -87,10 +87,20 @@ had at the start.
 
 | Voxels per axis | 16 | 24 | 32 | 48 |
 | --- | --- | --- | --- | --- |
-| Both pressures act on the body | 4.8% | 5.2% | 4.6% | 5.8% |
+| Current solver | 6.7% | 1.4% | 2.7% | 1.8% |
+| Without the momentum of blocked faces | 4.8% | 5.2% | 4.6% | 5.9% |
 | Second pressure only | 16.6% | 19.6% | 20.9% | 22.1% |
 
-The solver used the second row up to commit 81120d94. An asymmetric body
+A wall sets the speed on the grid faces that it blocks. The water there had
+brought its own momentum. The current solver passes the difference to the open
+faces around the blocked one. Before, it was lost, up to commit 713b889d. At
+16 voxels that loss partly cancelled another error.
+
+If the same body keeps its speed instead, the reported impulse and the momentum
+that the water gains differ by 8.4%, 5.9%, 5.4% and 4.6%. Before, they differed
+by 6.5%, 13.1%, 10.0% and 11.7%.
+
+The solver used the last row up to commit 81120d94. An asymmetric body
 then turned too slowly once under way, by about half in this case. The
 [unit tests](../../src/voxel_material/step/rigid/load/tests.rs) cover 16 voxels.
 
@@ -118,9 +128,9 @@ start on grid planes at all four. The sphere completed 3 s at 24.
 - The pose is first order in time and drag acts explicitly. Use short steps
   for a very light body in a viscous fluid.
 - Body and water together do not keep their momentum exactly, as the table
-  above shows. The error does not shrink from 16 to 48 voxels. Transport loses
-  momentum on grid faces that a wall closes or blocks. Both pressure solves add
-  errors that partly cancel it.
+  above shows. The error shrinks on finer grids, but slowly and not at every
+  refinement. The rest comes from both pressure solves. They use the open area
+  of a face, but transport uses the volume beside it.
 - One body and no contact with walls.
 - `CudaMultigrid` moves only the pressure iterations to the GPU. Cutting,
   transport and viscosity still run on the CPU. With 8 CPU threads, whole
