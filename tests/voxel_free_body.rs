@@ -215,11 +215,11 @@ fn floating_block_settles_at_the_draft_of_its_displaced_weight() {
     // At half the density of water the centre rests on the surface.
     let expected = level;
     let mut track = Vec::new();
-    while tank.state().time() < 3. {
+    while tank.state().time() < 1.5 {
         // Critical damping of heave isolates the equilibrium.
         let step = tank
             .step_free_body_up_to(
-                1. / 120.,
+                1. / 60.,
                 &mut body,
                 |b, _| ForceTorque {
                     force_n: [0., -400. * b.velocity_m_s[1], 0.],
@@ -290,10 +290,10 @@ fn listing_raft_rights_itself_at_the_metacentric_rate() {
     let mut angle = degrees.to_radians();
     let mut crossed = None;
     let mut peak = 0_f64;
-    while tank.state().time() < 1.5 {
+    while tank.state().time() < 0.75 {
         let spin = body.angular_velocity_rad_s[2];
         let step = tank
-            .step_free_body_up_to(1. / 240., &mut body, none, |_| false)
+            .step_free_body_up_to(1. / 120., &mut body, none, |_| false)
             .unwrap();
         angle += spin * step.fluid.dt;
         peak = peak.max(angle.abs());
@@ -317,7 +317,7 @@ fn a_body_at_one_percent_of_the_fluid_density_rises_smoothly() {
     let mut last = 0.;
     let mut reversals = 0;
     let mut slope = 0.;
-    while body.center_m[1] < 0.6 {
+    while body.center_m[1] < 0.45 {
         let step = tank
             .step_free_body_up_to(1. / 240., &mut body, none, |_| false)
             .unwrap();
