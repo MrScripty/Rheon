@@ -42,12 +42,12 @@ pub use state::{MaterialPair, MaterialProperties, VoxelMaterialError, VoxelMater
 pub use step::resident::{ChannelPlane, ResidentChannel, ResidentStep};
 pub use step::{
     AdaptiveCutCells, AdaptiveStepReport, AlignedWallLoad, BackwardStep, CutPressureResponse,
-    CutWallWork, ForcedCutReport, ForcedCutSimulation, GeometricTank, MatchedPressure,
-    MomentTransfer, MovingCutStep, MovingCutTank, NormalPressure, OpenMomentum, OpenSstSimulation,
-    OscillatingInlet, RefinedCutCells, RefinedEnergy, RefinedEnergyStage, RefinedOpenMomentum,
-    RefinedStepReport, SubfacePressure, TemporalDifference, TemporalTolerance, VoxelConstituents,
-    VoxelMaterialConfig, VoxelMaterialPhysics, VoxelMaterialSimulation, VoxelMaterialStage,
-    VoxelMaterialStepReport, WallBlock,
+    CutWallWork, ForcedCutReport, ForcedCutSimulation, FreeBody, FreeBodyStep, GeometricTank,
+    MatchedPressure, MomentTransfer, MovingCutStep, MovingCutTank, NormalPressure, OpenMomentum,
+    OpenSstSimulation, OscillatingInlet, RefinedCutCells, RefinedEnergy, RefinedEnergyStage,
+    RefinedOpenMomentum, RefinedStepReport, SubfacePressure, TemporalDifference, TemporalTolerance,
+    VoxelConstituents, VoxelMaterialConfig, VoxelMaterialPhysics, VoxelMaterialSimulation,
+    VoxelMaterialStage, VoxelMaterialStepReport, WallBlock,
 };
 pub use stokes::{CutStokesReport, CutStokesSimulation};
 pub use thermal::{OpenHeat, ThermalConfig, ThermalInput, ThermalReport};

@@ -1,6 +1,7 @@
 //! Prescribed rigid motion in world coordinates. Each trial owns its
 //! endpoint mesh. No caller-visible pose or field changes before commit.
 mod fill;
+mod free;
 mod tag;
 use super::{
     MaterialPair, MomentumTransport, OccupiedSolid, PressureBackend, ProjectionReport, SolidMotion,
@@ -12,15 +13,16 @@ use super::{
 use crate::{
     Axis, CollisionMesh, CutCellGeometry, GridGeometry,
     voxel_material::{
-        FluidFragment, FragmentAperture, FragmentConnection, GasTagReport, MovingTransportReport,
-        RigidWallVelocity,
+        FluidFragment, ForceTorque, FragmentAperture, FragmentConnection, GasTagReport,
+        MovingTransportReport, RigidWallVelocity,
         moving::fragments::{Budget, Fragments, Interval, mean_fraction},
         moving::{Walls, next_pose},
-        pressure::FragmentProjection,
+        pressure::{FragmentProjection, coupling},
         sum,
         transport::{GasTag, Sweep},
     },
 };
+pub use free::{FreeBody, FreeBodyStep};
 
 /// An experimental world-fixed Cartesian tank with prescribed rigid
 /// cut meshes. Supply motion to [Self::step] or [Self::step_bodies].
@@ -430,7 +432,8 @@ impl MovingCutTank {
     /// As [Self::step_up_to] for all bodies in constructor order. The
     /// callback receives the body index and trial duration in seconds.
     /// Retry with half the duration for a stability limit, excessive
-    /// divergence, or an unresolved moving cut. All bodies and fields
+    /// divergence, or a moving cut that is unresolved or degenerate at
+    /// that pose. All bodies and fields
     /// advance together. A failed attempt leaves the accepted state
     /// unchanged. At most sixteen halvings are tried.
     pub fn step_bodies_up_to(
@@ -449,17 +452,32 @@ impl MovingCutTank {
             .body_count();
         let mut walls = [RigidWallVelocity::STATIONARY; crate::cut_cell::MAX_CUT_BODIES];
         let walls = walls.get_mut(..count).ok_or(Error::InvalidSolidMotion)?;
-        let mut dt = max_dt;
-        let mut retries = 0;
-        loop {
+        let (step, ()) = self.retry(max_dt, |tank, dt| {
             for (id, w) in walls.iter_mut().enumerate() {
                 *w = motion(id, dt);
             }
-            match self.step_bodies(dt, walls, &mut cancelled) {
-                Ok(mut step) => {
+            let step = tank.step_bodies(dt, walls, &mut cancelled)?;
+            Ok((step, ()))
+        })?;
+        Ok(step)
+    }
+
+    fn retry<T>(
+        &mut self,
+        max_dt: f64,
+        mut advance: impl FnMut(&mut Self, f64) -> Result<(MovingCutStep, T), Error>,
+    ) -> Result<(MovingCutStep, T), Error> {
+        if !max_dt.is_normal() || max_dt < 0. {
+            return Err(Error::InvalidTimeStep);
+        }
+        let mut dt = max_dt;
+        let mut retries = 0;
+        loop {
+            match advance(self, dt) {
+                Ok((mut step, extra)) => {
                     step.retries = retries;
                     self.report = Some(step);
-                    return Ok(step);
+                    return Ok((step, extra));
                 }
                 Err(
                     Error::Courant { .. }
@@ -467,7 +485,10 @@ impl MovingCutTank {
                     | Error::Divergence { .. }
                     | Error::MovingGeometry(
                         crate::CutCellError::UnresolvedCell { .. }
-                        | crate::CutCellError::BodyClearance,
+                        | crate::CutCellError::BodyClearance
+                        // A mesh edge can graze a grid plane at one pose
+                        // only. Another end pose usually resolves it.
+                        | crate::CutCellError::InsufficientPrecision,
                     ),
                 ) if retries < 16
                     && (dt * 0.5).is_normal()
@@ -512,6 +533,16 @@ impl MovingCutTank {
         &mut self,
         dt: f64,
         walls: &[RigidWallVelocity],
+        cancelled: impl FnMut(Stage) -> bool,
+    ) -> Result<MovingCutStep, Error> {
+        self.step_with(dt, walls, None, cancelled)
+    }
+
+    fn step_with(
+        &mut self,
+        dt: f64,
+        walls: &[RigidWallVelocity],
+        free: Option<&mut free::FreeTrial>,
         mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<MovingCutStep, Error> {
         let sim = &mut self.sim;
@@ -563,7 +594,10 @@ impl MovingCutTank {
             wall,
             dt,
             memory.used,
-            interval.as_mut().filter(|parts| parts.active()),
+            interval
+                .as_mut()
+                .filter(|parts| parts.active() || free.is_some()),
+            free,
             &mut cancelled,
         );
         let (report, reference, budgets) = match accepted {
@@ -627,6 +661,7 @@ fn endpoint_courant(state: &State, fragments: Option<&Fragments>, dt: f64) -> Re
     Ok(actual)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn attempt(
     sim: &mut Simulation,
     next: &CutCellGeometry,
@@ -634,6 +669,7 @@ fn attempt(
     dt: f64,
     used: usize,
     mut interval: Option<&mut Interval>,
+    free: Option<&mut free::FreeTrial>,
     cancelled: &mut impl FnMut(Stage) -> bool,
 ) -> Result<(MovingCutStep, [f64; 2], [f64; 2]), Error> {
     let time = checked(sim.state.time() + dt)?;
@@ -756,17 +792,40 @@ fn attempt(
     let trial = &mut sim.candidate;
     let projection = if let Some(data) = interval.as_mut() {
         data.next.add_predictor(trial)?;
-        let out = sim
-            .projection
-            .project_fragment_wall(
-                trial,
-                data.next.input(false, limit - used),
-                endpoint,
+        let input = data.next.input(false, limit - used);
+        let settings = sim.config.pressure;
+        let out = if let Some(body) = free {
+            let gravity = sim.config.gravity;
+            let pivot = endpoint.0[0].pivot_m;
+            let head = coupling::hydrostatic_defect(trial, input, 0, pivot, gravity)?;
+            let mut wall = body.predict(
                 dt,
-                sim.config.pressure,
-                || cancelled(Stage::Projection),
-            )
-            .map_err(|e| aggregate(e, used, limit))?;
+                gravity,
+                viscosity.wall_reaction,
+                next.solid_centroid_m(),
+                head,
+            )?;
+            let velocity = [wall.velocity];
+            let out = sim
+                .projection
+                .project_free_body(
+                    trial,
+                    input,
+                    Walls(&velocity),
+                    &mut wall,
+                    (dt, settings),
+                    || cancelled(Stage::Projection),
+                )
+                .map_err(|e| aggregate(e, used, limit))?;
+            body.finish(&wall);
+            out
+        } else {
+            sim.projection
+                .project_fragment_wall(trial, input, endpoint, dt, settings, || {
+                    cancelled(Stage::Projection)
+                })
+                .map_err(|e| aggregate(e, used, limit))?
+        };
         data.next.publish(&out.patches, &out.pressure);
         for axis in Axis::ALL {
             trial.velocity[axis.index()].copy_from_slice(&out.base.velocity[axis.index()]);

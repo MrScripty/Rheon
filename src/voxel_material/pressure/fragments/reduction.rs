@@ -10,6 +10,7 @@ mod connectivity;
 #[cfg(test)]
 mod tests;
 
+use super::coupling::{Motion, PartColumns};
 use super::graph::{Graph, Panel, Row};
 use super::{Budget, Error, MAX_PARTS, Parts, checked, divide, multiply, sum};
 use crate::operator::{OperatorError, PressureElimination};
@@ -149,6 +150,92 @@ impl<'a> Elimination<'a> {
             for (j, &b) in block.source.iter().enumerate() {
                 block.subtract(j, b, rhs)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Forward-substitute the body columns: h = H⁻¹ZᵀG for each jump,
+    /// in block order. Pass the result back to the methods below.
+    pub(super) fn body_columns(
+        &self,
+        columns: &PartColumns,
+        budget: &mut Budget,
+    ) -> Result<Vec<Motion>, Error> {
+        let count = self.blocks.iter().map(|b| b.size).sum();
+        let mut out = budget.array::<Motion>(count)?;
+        let mut start = 0;
+        for block in &self.blocks {
+            let n = block.size;
+            let part = &mut out[start..start + n];
+            for i in 0..n {
+                let r = block.indices[i];
+                let z = &self.rows[r].basis[i - self.rows[r].local];
+                let mut h = [0.; 6];
+                for (z, g) in z.iter().zip(columns.part(r)) {
+                    for (h, g) in h.iter_mut().zip(g) {
+                        *h += z * g;
+                    }
+                }
+                for (j, known) in part[..i].iter().enumerate() {
+                    for (h, k) in h.iter_mut().zip(known) {
+                        *h -= block.lower[i * n + j] * k;
+                    }
+                }
+                for h in &mut h {
+                    *h = divide(*h, block.lower[i * n + i])?;
+                }
+                part[i] = h;
+            }
+            start += n;
+        }
+        Ok(out)
+    }
+
+    pub(super) fn coupled_cells(&self) -> usize {
+        self.blocks.iter().map(|b| 2 * b.pairs.len()).sum()
+    }
+
+    /// Visit −E h by cell, the part of the body columns moved to the
+    /// Cartesian graph by eliminating the jumps.
+    pub(super) fn couple(
+        &self,
+        local: &[Motion],
+        mut visit: impl FnMut(usize, Motion),
+    ) -> Result<(), Error> {
+        let mut start = 0;
+        for block in &self.blocks {
+            let part = &local[start..start + block.size];
+            for (edge, &[a, b]) in block.pairs.iter().enumerate() {
+                let mut g = [0.; 6];
+                for (j, h) in part.iter().enumerate() {
+                    let w = block.columns[j * block.width + edge];
+                    for (g, h) in g.iter_mut().zip(h) {
+                        *g = checked(*g + w * h)?;
+                    }
+                }
+                visit(a, g.map(|v| -v));
+                visit(b, g);
+            }
+            start += block.size;
+        }
+        Ok(())
+    }
+
+    pub(super) fn sources(&self) -> impl Iterator<Item = f64> + '_ {
+        self.blocks.iter().flat_map(|b| b.source.iter().copied())
+    }
+
+    /// Account for a change of body velocity over `dt` in the jumps.
+    pub(super) fn shift(
+        &mut self,
+        local: &[Motion],
+        change: &Motion,
+        dt: f64,
+    ) -> Result<(), Error> {
+        let sources = self.blocks.iter_mut().flat_map(|b| &mut b.source);
+        for (s, h) in sources.zip(local) {
+            let rate = h.iter().zip(change).map(|(h, v)| h * v).sum::<f64>();
+            *s = checked(*s + divide(rate, dt)?)?;
         }
         Ok(())
     }

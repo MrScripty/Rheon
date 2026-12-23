@@ -101,7 +101,8 @@ For a submerged object start with `MovingCutTank::new_with_fragmented_shell`
 or `new_with_fragmented_bodies`. Use `initialize_liquid_half_space` or
 `initialize_fragment_fractions` before the first step. Use `step_up_to` or
 `step_bodies_up_to` to resample prescribed motion on a shorter interval
-if needed. The [live paddle](voxel-live.md#paddle) uses a rigid blade.
+if needed. A [free body](voxel-free-body.md) instead follows the fluid
+forces. The [live paddle](voxel-live.md#paddle) uses a rigid blade.
 
 This experimental path requires resolved watertight shells with at
 least a cell of clearance at exterior boundaries, up to four controls

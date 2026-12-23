@@ -44,6 +44,13 @@ pub(super) struct Graph {
     pub panels: Vec<Panel>,
 }
 
+impl Row {
+    pub(super) fn add_source(&mut self, part: usize, rate: f64) -> Result<(), Error> {
+        self.source[part] = checked(self.source[part] + rate)?;
+        Ok(())
+    }
+}
+
 impl FragmentInput<'_> {
     pub(super) fn check(self, old: &CutCellGeometry, next: &CutCellGeometry) -> Result<(), Error> {
         if !self.old.matches_pose(old) || !self.next.matches_pose(next) {
