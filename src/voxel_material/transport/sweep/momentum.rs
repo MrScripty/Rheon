@@ -216,7 +216,7 @@ impl TransportWorkspace {
                     // A fixed internal velocity enters the neighboring
                     // dual control as a prescribed rigid-wall sample.
                     let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
-                    initial[i] = sweep.wall.get(cut.face_body(a, i))?.speed(d, x)?;
+                    initial[i] = sweep.momentum_wall.get(cut.face_body(a, i))?.speed(d, x)?;
                 }
                 next.velocity[d][i] = initial[i];
             }

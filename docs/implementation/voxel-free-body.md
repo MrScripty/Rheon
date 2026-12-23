@@ -65,7 +65,9 @@ start on grid planes at all four. The sphere completed 3 s at 24.
   divided by four boxes aligned with the grid.
 - A face that barely leaves a grid plane can create slivers below rounding.
   The step then moves the body by up to 0.001 voxel widths and reports the
-  shift in `adjustment_m`. In a survey of 128 small motions of a raft with
+  shift in `adjustment_m`. The fluid makes room for the shift, but neither
+  the fluid nor the body gains momentum from it. A shifted step needs one
+  more pressure solve. In a survey of 128 small motions of a raft with
   walls on grid planes, 92 failed without the shift and none with it. Guided
   axes never shift, so a fully guided body can still fail there.
   Prescribed motion with `step_bodies` has no such adjustment.

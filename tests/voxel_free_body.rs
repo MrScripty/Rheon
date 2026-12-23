@@ -430,3 +430,27 @@ fn neighboring_voxels_agree_on_a_wall_leaving_their_common_plane() {
             .unwrap_or_else(|e| panic!("{translation:?} {yaw}: {e:?}"));
     }
 }
+
+#[test]
+fn a_pose_shift_leaves_no_momentum() {
+    // Neutral buoyancy in still water. Any motion comes from the shift.
+    let mesh = block([0.25, 0.29, 0.25], [0.75, 0.64, 0.75]);
+    for dt in [1e-2, 1e-3, 1e-4, 1e-5] {
+        let mut body = FreeBody::uniform(&mesh, 1000.).unwrap();
+        let mut tank = tank(16, &mesh, water(), 1.);
+        body.angular_velocity_rad_s[1] = 1e-6;
+        let step = tank
+            .step_free_body_up_to(dt, &mut body, none, |_| false)
+            .unwrap();
+        // The shortest step displaces the wall at 0.6 m/s.
+        assert_eq!(step.fluid.dt, dt);
+        assert!(step.adjustment_m.iter().all(|v| v.abs() > 1e-6));
+        assert!(
+            body.velocity_m_s.iter().all(|v| v.abs() < 1e-11),
+            "{dt} s: {:?}",
+            body.velocity_m_s
+        );
+        let spin = body.angular_velocity_rad_s;
+        assert!((spin[1] - 1e-6).abs() < 1e-9 && spin[0].abs().max(spin[2].abs()) < 1e-11);
+    }
+}

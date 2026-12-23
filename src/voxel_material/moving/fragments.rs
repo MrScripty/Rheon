@@ -185,6 +185,7 @@ impl Interval {
             fractions: &self.old.fraction,
             velocity_m_s: &self.old.velocity,
             homogeneous: true,
+            moving_frame: false,
             scratch_limit,
         }
     }
@@ -257,6 +258,7 @@ impl Fragments {
             fractions: &self.fraction,
             velocity_m_s: &self.velocity,
             homogeneous,
+            moving_frame: false,
             scratch_limit,
         }
     }

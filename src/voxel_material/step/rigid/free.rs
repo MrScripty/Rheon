@@ -224,6 +224,11 @@ impl FreeTrial {
         }
     }
 
+    /// Part of the wall velocity that only serves the pose shift.
+    pub(super) fn shift_velocity(&self, dt: f64) -> [f64; 3] {
+        self.adjustment.map(|x| x / dt)
+    }
+
     /// Velocity after all explicit impulses. `viscosity` acts about
     /// `centroid`, and `hydrostatic` about the centre of mass.
     pub(super) fn predict(
