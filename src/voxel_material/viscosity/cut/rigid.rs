@@ -130,10 +130,6 @@ impl Workspace {
         {
             return Err(Error::InvalidSettings);
         }
-        #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
-        if self.gpu.is_some() {
-            return Err(Error::InvalidSettings);
-        }
         self.reset();
         self.assemble_bulk_with_wall(state, Region::Whole, Some(wall), &mut cancelled)?;
         // Searching the samples needs lines of sight through the mesh. Find

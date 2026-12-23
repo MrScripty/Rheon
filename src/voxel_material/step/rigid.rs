@@ -70,7 +70,7 @@ pub struct MovingCutStep {
 impl MovingCutTank {
     /// Adopt a fresh isothermal cut-cell simulation configured with
     /// [SolidMotion::Fixed] on the world grid. Requires donor momentum
-    /// and host transport and viscosity. The pressure backend is retained.
+    /// and host transport. The pressure and viscosity backends are retained.
     /// No local subcycling, refinement, diffusion, thermal coupling,
     /// interfacial tension, ramped inlets or alternative traction rules.
     pub fn new(mut sim: Simulation) -> Result<Self, Error> {
@@ -89,7 +89,6 @@ impl MovingCutTank {
             || sim.state.developed_axis.is_some()
             || sim.strips.is_some()
             || sim.response.is_some()
-            || sim.uses_cuda_viscosity()
             || sim.uses_cuda_momentum()
         {
             return Err(Error::InvalidSettings);
@@ -106,6 +105,17 @@ impl MovingCutTank {
             fragments: None,
             loads: Vec::new(),
         })
+    }
+
+    /// Assemble the bulk viscosity on the first visible GPU. The host adds
+    /// the friction of every wall. The device limit covers the pressure and
+    /// viscosity arrays together. Failure keeps the current backend.
+    pub fn enable_cuda_viscosity(&mut self, device_limit: usize) -> Result<(), Error> {
+        self.sim.enable_cuda_viscosity(device_limit)
+    }
+
+    pub fn uses_cuda_viscosity(&self) -> bool {
+        self.sim.uses_cuda_viscosity()
     }
 
     /// Resolve two disjoint fluid pockets in the same voxel around an

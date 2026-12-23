@@ -1,6 +1,6 @@
 //! A rigid body driven by the fluid around it.
 use rheon::{
-    CollisionMesh, GridGeometry, MeshPolicy, PressureSettings,
+    Axis, CollisionMesh, GridGeometry, MeshPolicy, PressureSettings,
     voxel_material::{
         ForceTorque, FreeBody, MaterialPair, MaterialProperties, MovingCutTank, PressureBackend,
         RigidWallVelocity, VoxelMaterialConfig, VoxelMaterialPhysics,
@@ -567,5 +567,44 @@ fn cuda_moves_a_sharp_hull_like_the_cpu() {
     let fractions = [&host, &device].map(|t| t.state().liquid_fraction());
     for (x, y) in fractions[0].iter().zip(fractions[1]) {
         assert!((x - y).abs() < 1e-6, "{x} and {y}");
+    }
+}
+
+#[test]
+#[ignore = "requires the cuda feature and a CUDA device"]
+fn cuda_viscosity_turns_a_hull_in_oil_like_the_cpu() {
+    // Friction dominates, so a missing or doubled wall term shows.
+    let oil = MaterialProperties::new(900., 5.).unwrap();
+    let air = MaterialProperties::new(1.2, 1.8e-5).unwrap();
+    let mesh = hull([0.5, 0.52, 0.5], 0.2);
+    let run = |device: bool| {
+        let materials = MaterialPair::new(oil, air);
+        let mut tank = tank_on(PressureBackend::Multigrid, 32, &mesh, materials, 0.5);
+        if device {
+            tank.enable_cuda_viscosity(1 << 30).unwrap();
+        }
+        assert_eq!(tank.uses_cuda_viscosity(), device);
+        for _ in 0..4 {
+            let speed = |_: usize, _: f64| RigidWallVelocity {
+                translation_m_s: [0.2, 0., 0.1],
+                angular_velocity_rad_s: [0.3, 1., 0.],
+                pivot_m: [0.5, 0.52, 0.5],
+            };
+            tank.step_bodies_up_to(1. / 256., speed, |_| false).unwrap();
+        }
+        tank
+    };
+    let (host, device) = (run(false), run(true));
+    let [a, b] = [&host, &device].map(|t| t.body_loads()[0].viscosity);
+    let size = a.force_n.iter().map(|f| f.abs()).fold(0., f64::max);
+    assert!(size > 0.1, "{a:?}");
+    for (x, y) in a.force_n.into_iter().zip(b.force_n) {
+        assert!((x - y).abs() < 1e-6 * size, "{a:?} and {b:?}");
+    }
+    for axis in [Axis::X, Axis::Y, Axis::Z] {
+        let speeds = [&host, &device].map(|t| t.state().velocity(axis));
+        for (x, y) in speeds[0].iter().zip(speeds[1]) {
+            assert!((x - y).abs() < 1e-7, "{x} and {y}");
+        }
     }
 }

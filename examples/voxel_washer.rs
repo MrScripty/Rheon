@@ -143,12 +143,14 @@ fn measure(state: &VoxelMaterialState) -> Water {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let (args, backend) = match args.as_slice() {
-        [args @ .., last] if last == "cuda-mg" => (args, PressureBackend::CudaMultigrid),
-        args => (args, PressureBackend::Multigrid),
+    // `cuda` also assembles the viscosity on the device.
+    let (args, backend, device) = match args.as_slice() {
+        [args @ .., last] if last == "cuda" => (args, PressureBackend::CudaMultigrid, true),
+        [args @ .., last] if last == "cuda-mg" => (args, PressureBackend::CudaMultigrid, false),
+        args => (args, PressureBackend::Multigrid, false),
     };
     let [cells, seconds] = args else {
-        return Err("expected cells per metre, seconds and [cuda-mg]".into());
+        return Err("expected cells per metre, seconds and [cuda-mg|cuda]".into());
     };
     let n = cells.parse::<u32>()?;
     let seconds = seconds.parse::<f64>()?;
@@ -201,6 +203,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         backend,
         &[&tub, &blades],
     )?;
+    if device {
+        tank.enable_cuda_viscosity(16 << 30)?;
+    }
     let angle = |t: f64| 0.5 * SWING * (1. - (TAU * FREQUENCY * t).cos());
     println!(
         "s,dt,retries,angle_rad,angular_momentum_kg_m2_s,kinetic_energy_j,torque_n_m,power_w,top_m,spilled_m3,water_error_m3,iterations"
