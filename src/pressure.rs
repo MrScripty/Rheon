@@ -162,6 +162,29 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     }))
 }
 
+/// Compensated sum of `term(0) + ... + term(count - 1)` over fixed blocks.
+/// Blocks can run on any thread. Their size depends on the count alone, so
+/// the result does not depend on the number of threads.
+fn block_sum(count: usize, term: impl Fn(usize) -> f64 + Sync) -> f64 {
+    const BLOCKS: usize = 256;
+    let block = count.div_ceil(BLOCKS).max(4096);
+    let mut totals = [0.0; BLOCKS];
+    let used = &mut totals[..count.div_ceil(block)];
+    let sum = |i: usize| compensated_sum((i * block..count.min((i + 1) * block)).map(&term));
+    #[cfg(feature = "parallel")]
+    if used.len() > 1 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        used.par_iter_mut()
+            .enumerate()
+            .for_each(|(i, total)| *total = sum(i));
+        return compensated_sum(used.iter().copied());
+    }
+    for (i, total) in used.iter_mut().enumerate() {
+        *total = sum(i);
+    }
+    compensated_sum(used.iter().copied())
+}
+
 pub(crate) fn validate_pressure_settings(
     dt: f64,
     settings: PressureSettings,
@@ -298,6 +321,14 @@ impl Preconditioned {
             Self::Wavefront(v) => v[i].store(value.to_bits(), std::sync::atomic::Ordering::Relaxed),
         }
     }
+    fn serial(&self) -> &[f64] {
+        match self {
+            Self::Serial(v) => v,
+            #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
+            Self::Wavefront(_) => unreachable!("Jacobi retains ordinary f64 storage"),
+        }
+    }
+
     fn serial_mut(&mut self) -> &mut [f64] {
         match self {
             Self::Serial(v) => v,
@@ -572,6 +603,15 @@ impl PressureWorkspace {
         )
     }
 
+    /// The established methods keep their serial sums to the bit.
+    fn dot(&self, a: &[f64], b: &[f64]) -> f64 {
+        if self.multigrid.is_some() {
+            block_sum(a.len().min(b.len()), |i| a[i] * b[i])
+        } else {
+            dot(a, b)
+        }
+    }
+
     fn precondition(&mut self, operator: &PressureOperator<'_>) -> Result<f64, PressureError> {
         if let Some(hierarchy) = &mut self.multigrid {
             hierarchy.apply(
@@ -580,7 +620,7 @@ impl PressureWorkspace {
                 self.preconditioned.serial_mut(),
                 &mut self.product,
             )?;
-            return Ok(self.preconditioned.dot(&self.residual));
+            return Ok(self.dot(self.preconditioned.serial(), &self.residual));
         }
         match self.implementation {
             PressureImplementation::JacobiPcgV1 => self.precondition_jacobi(operator),
@@ -769,7 +809,7 @@ impl PressureWorkspace {
             if let Some(cell) = gauge {
                 self.product[cell] = 0.0;
             }
-            let curvature = dot(&self.direction, &self.product);
+            let curvature = self.dot(&self.direction, &self.product);
             if !curvature.is_finite() || curvature <= 0.0 || !rz.is_finite() || rz <= 0.0 {
                 return Err(PressureError::Breakdown { iteration });
             }
@@ -787,7 +827,7 @@ impl PressureWorkspace {
                     *residual -= alpha * self.product[i];
                 },
             );
-            let recursive_l2 = dot(&self.residual, &self.residual).sqrt();
+            let recursive_l2 = self.dot(&self.residual, &self.residual).sqrt();
             let candidate = recursive_l2 <= threshold;
             // Checking true residuals must not discard conjugate directions
             // solely because the physical divergence needs more iterations.
@@ -855,6 +895,28 @@ impl PressureWorkspace {
 #[cfg(test)]
 mod comparison_tests {
     use super::*;
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn block_sums_do_not_depend_on_the_thread_count() {
+        let term = |i: usize| (((i * 7919) % 1009) as f64 - 504.) / 3. * 10f64.powi((i % 9) as i32);
+        for count in [0, 1, 4096, 4097, 300_000, 1_500_000] {
+            let sum = |threads| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+                    .install(|| block_sum(count, term))
+            };
+            assert_eq!(sum(1).to_bits(), sum(4).to_bits());
+            let scale = compensated_sum((0..count).map(|i| term(i).abs()));
+            let error = sum(1) - compensated_sum((0..count).map(term));
+            assert!(
+                error.abs() <= 4. * f64::EPSILON * scale,
+                "{count}: {error:e}"
+            );
+        }
+    }
 
     #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
     #[test]

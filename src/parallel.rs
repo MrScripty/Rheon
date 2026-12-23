@@ -64,6 +64,17 @@ fn minimum_parallel_values(stage: CalculationStage) -> usize {
     }
 }
 
+/// Whether every value passes a cheap test.
+pub(crate) fn all<T: Sync>(values: &[T], test: impl Fn(&T) -> bool + Sync) -> bool {
+    #[cfg(feature = "parallel")]
+    if values.len() >= MIN_PARALLEL_VALUES && rayon::current_num_threads() > 1 {
+        return values
+            .par_chunks(4 * CHUNK_VALUES)
+            .all(|values| values.iter().all(&test));
+    }
+    values.iter().all(test)
+}
+
 pub(crate) fn for_each_mut<T: Send>(
     values: &mut [T],
     offset: usize,

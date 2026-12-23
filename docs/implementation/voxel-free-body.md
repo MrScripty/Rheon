@@ -78,5 +78,7 @@ start on grid planes at all four. The sphere completed 3 s at 24.
 - The pose is first order in time and drag acts explicitly. Use short steps
   for a very light body in a viscous fluid.
 - One body, no contact with walls, and CPU pressure only.
-- The example advanced about 0.1 million cells per second on a 24-thread
-  CPU while other jobs were running. Treat this as an order of magnitude.
+- On 16 threads of a 24-thread CPU the raft example advances about 0.28
+  million cells per second at 64 voxels/m, and the hull about 0.1 million at
+  32 voxels/m. These are short runs on a mostly idle machine. The results do
+  not depend on the number of threads.

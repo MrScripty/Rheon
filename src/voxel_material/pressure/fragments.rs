@@ -2,6 +2,7 @@
 use super::{MaterialProjectionWorkspace, SweepProjection};
 use crate::cut_cell::{MAX_PARTS, fragments::FragmentGeometry};
 use crate::voxel_material::moving::Walls;
+use crate::voxel_material::ordered::in_order;
 use crate::voxel_material::{VoxelMaterialError as Error, VoxelMaterialState as State};
 use crate::{CutCellGeometry, PressureSettings};
 
@@ -360,12 +361,16 @@ impl MaterialProjectionWorkspace {
         let local = graph.correct(&sweep, views, &mut cancel)?;
         let aggregate = if endpoint {
             // Sum rates before division by a possibly tiny wet volume.
-            for (i, v) in self.divergence.iter_mut().enumerate() {
-                if i % 1024 == 0 && cancel() {
-                    return Err(Error::Cancelled);
-                }
-                *v = sweep.imbalance(i, rates)?;
-            }
+            in_order(
+                &mut self.divergence[..],
+                self.grid.cell_len(),
+                &mut cancel,
+                |_, i| sweep.imbalance(i, rates),
+                |out, i, value| {
+                    out[i] = value;
+                    Ok(())
+                },
+            )?;
             wall.add_displacement(
                 state,
                 &mut self.divergence,

@@ -1516,7 +1516,7 @@ impl<'a> PressureOperator<'a> {
         if values.len() != self.grid.cell_len() {
             return Err(OperatorError::LengthMismatch);
         }
-        if values.iter().any(|x| !x.is_finite()) {
+        if !crate::parallel::all(values, |x| x.is_finite()) {
             return Err(OperatorError::NonFiniteInput);
         }
         Ok(())

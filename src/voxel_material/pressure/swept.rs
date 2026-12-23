@@ -6,11 +6,10 @@ use super::{
     RigidWallVelocity, SweepProjection, open_boundary, projection_error,
 };
 use crate::cut_cell::fragments::SweptAperture;
-use crate::periodic::lower_plane;
 use crate::pressure::validate_pressure_settings;
 use crate::voxel_material::{
-    VoxelMaterialError as Error, VoxelMaterialState as State, checked, coordinate, divide,
-    moving::Walls, multiply, roundoff, sum, sum_checked,
+    Compensated, VoxelMaterialError as Error, VoxelMaterialState as State, checked, coordinate,
+    divide, moving::Walls, multiply, ordered::in_order, roundoff, sum,
 };
 use crate::{Axis, CutCellGeometry, PressureError, PressureOperator, PressureSettings};
 pub(super) use openings::Openings;
@@ -158,15 +157,20 @@ impl Sweep<'_> {
     ) -> Result<f64, Error> {
         let grid = self.state.geometry();
         let mut changed = 0;
-        let residual = sum_checked(rhs.iter_mut().enumerate().map(|(i, value)| {
-            if i % 1024 == 0 && cancelled() {
-                return Err(Error::Cancelled);
-            }
-            *value = divide(self.imbalance(i, rates)?, self.dt)?;
-            let (a, b) = self.volumes(i);
-            changed += usize::from(a != b);
-            Ok(a - b)
-        }))?;
+        let mut residual = Compensated::default();
+        in_order(
+            rhs,
+            grid.cell_len(),
+            cancelled,
+            |_, i| divide(self.imbalance(i, rates)?, self.dt),
+            |rhs, i, value| {
+                rhs[i] = value;
+                let (a, b) = self.volumes(i);
+                changed += usize::from(a != b);
+                residual.add(a - b)
+            },
+        )?;
+        let residual = residual.total()?;
         if residual.abs() > roundoff(256, grid.cell_volume() * changed as f64)? {
             return Err(Error::InvalidSolidMotion);
         }
@@ -292,119 +296,158 @@ impl Sweep<'_> {
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), Error> {
         let grid = self.state.geometry();
-        let h = grid.spacing();
         for axis in Axis::ALL {
             let d = axis.index();
             let periodic = self.state.periodic;
             let count = grid.counts()[d];
-            let full = h[(d + 1) % 3] * h[(d + 2) % 3];
             let shift = self.displacement(d)?;
-            let old = self.old.open_areas(axis);
-            let next = self.next.open_areas(axis);
-            for (line, mut p) in lower_plane(grid, d).enumerate() {
-                if line % 32 == 0 && cancelled() {
-                    return Err(Error::Cancelled);
+            let length = count + usize::from(!periodic.0[d]);
+            let dims = std::array::from_fn(|a| if a == d { 1 } else { grid.counts()[a] });
+            let lines = dims.into_iter().product::<usize>();
+            let point = |line: usize, n: usize| {
+                let [nx, ny, _]: [usize; 3] = dims;
+                let mut p = [line % nx, line / nx % ny, line / (nx * ny)];
+                p[d] = n;
+                p
+            };
+            let mut fields = (&mut rates[d], &mut field[d]);
+            if let Some(delta) = shift {
+                // Each area depends on the volumes lower in its line.
+                for line in 0..lines {
+                    if line % 32 == 0 && cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let mut prefix = 0.;
+                    for n in 0..length {
+                        let p = point(line, n);
+                        if n != 0 {
+                            let mut low = p;
+                            low[d] = n - 1;
+                            let (a, b) = self.volumes(grid.cell_unchecked(low));
+                            prefix = checked(prefix + (a - b))?;
+                        }
+                        let axial = (n != 0 && n != count).then_some((delta, prefix));
+                        let i = grid.face_unchecked(axis, p);
+                        [fields.0[i], fields.1[i]] =
+                            self.face_flow(axis, p, axial, pressure, cancelled)?;
+                    }
                 }
-                let mut prefix = 0.;
-                for n in 0..=count {
-                    if n == count && periodic.0[d] {
-                        break;
-                    }
-                    p[d] = n;
-                    let i = grid.face_unchecked(axis, p);
-                    let mut lo = p;
-                    let mut hi = p;
-                    if n == 0 && periodic.0[d] {
-                        lo[d] = count - 1;
-                    } else {
-                        lo[d] = n.saturating_sub(1);
-                        hi[d] = n.min(count - 1);
-                    }
-                    let left = grid.cell_unchecked(lo);
-                    let right = grid.cell_unchecked(hi);
-                    if n != 0 && shift.is_some() {
-                        let (a, b) = self.volumes(left);
-                        prefix = checked(prefix + (a - b))?;
-                    }
-                    // A partitioned opening is assembled independently for
-                    // each patch, including its own density and predictor.
-                    let blocked = old[i] == 0. && next[i] == 0.;
-                    let partial = old[i] != full || next[i] != full;
-                    let crosses = self
-                        .apertures
-                        .as_ref()
-                        .filter(|s| (partial && !blocked) || s.may_cross(axis, i, blocked));
-                    if (partial || crosses.is_some())
-                        && (self.partition(left).is_some() || self.partition(right).is_some())
-                    {
-                        rates[d][i] = 0.;
-                        field[d][i] = 0.;
-                        continue;
-                    }
-                    if blocked {
-                        // A temporary opening between two blocked poses
-                        // is absent from the union graph. Split the time
-                        // interval so the opening has a real endpoint.
-                        if let Some(sweep) = crosses
-                            && sweep.face(axis, i).map_err(Error::MovingGeometry)?.area_m2 > 0.
-                        {
-                            return Err(Error::MovingGeometry(
-                                crate::CutCellError::UnresolvedCell { cell: left },
-                            ));
-                        }
-                        rates[d][i] = 0.;
-                        field[d][i] = 0.;
-                        continue;
-                    }
-                    let mut area = 0.5 * old[i] + 0.5 * next[i];
-                    let mut opening = None;
-                    if let Some(sweep) = crosses {
-                        let measure = sweep.face(axis, i).map_err(Error::MovingGeometry)?;
-                        area = checked(measure.area_m2)?;
-                        if area <= 0. {
-                            return Err(Error::MovingGeometry(
-                                crate::CutCellError::InsufficientPrecision,
-                            ));
-                        }
-                        opening = Some(measure);
-                    } else if let Some(delta) = shift
-                        && n != 0
-                        && n != count
-                    {
-                        // A_hi − A_lo = (V_old − V_next) / displacement
-                        // with a fully open low end. At precision loss keep
-                        // any endpoint link in the connected union graph.
-                        let axial = checked(full + divide(prefix, delta)?)?;
-                        if axial > 0. {
-                            area = axial.min(full);
-                        }
-                    }
-                    let mut speed = if old[i] > 0. {
-                        self.state.velocity[d][i]
-                    } else if let (Some(measure), Some(sweep)) = (opening, crosses) {
-                        let wall = self.wall.get(sweep.body(axis, i))?;
-                        self.opening_speed(d, measure, wall)?
-                    } else {
-                        self.wall.single()?.speed(
-                            d,
-                            grid.face_position(axis, p).ok_or(Error::GeometryMismatch)?,
-                        )?
-                    };
-                    let rho_h = multiply(self.density(left, right, cancelled)?, h[d])?;
-                    field[d][i] = if let Some(pressure) = pressure {
-                        let jump = self.pressure_jump(pressure, d, n, left, right);
-                        speed = checked(speed + divide(multiply(self.dt, jump)?, rho_h)?)?;
-                        speed
-                    } else {
-                        divide(area, rho_h)?
-                    };
-                    rates[d][i] = multiply(area, speed)?;
-                }
+            } else {
+                let position = |k: usize| point(k / length, k % length);
+                in_order(
+                    &mut fields,
+                    lines * length,
+                    cancelled,
+                    |_, k| self.face_flow(axis, position(k), None, pressure, &mut || false),
+                    |fields, k, [rate, value]| {
+                        let i = grid.face_unchecked(axis, position(k));
+                        (fields.0[i], fields.1[i]) = (rate, value);
+                        Ok(())
+                    },
+                )?;
             }
             periodic.copy_seam(grid, axis, &mut rates[d]);
             periodic.copy_seam(grid, axis, &mut field[d]);
         }
         Ok(())
+    }
+
+    /// Rate and field value of one face. `axial` holds the displacement of
+    /// an axial translation and the volume uncovered lower in the line.
+    fn face_flow(
+        &self,
+        axis: Axis,
+        p: [usize; 3],
+        axial: Option<(f64, f64)>,
+        pressure: Option<&[f64]>,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<[f64; 2], Error> {
+        let grid = self.state.geometry();
+        let h = grid.spacing();
+        let d = axis.index();
+        let n = p[d];
+        let periodic = self.state.periodic;
+        let count = grid.counts()[d];
+        let full = h[(d + 1) % 3] * h[(d + 2) % 3];
+        let old = self.old.open_areas(axis);
+        let next = self.next.open_areas(axis);
+        let i = grid.face_unchecked(axis, p);
+        let mut lo = p;
+        let mut hi = p;
+        if n == 0 && periodic.0[d] {
+            lo[d] = count - 1;
+        } else {
+            lo[d] = n.saturating_sub(1);
+            hi[d] = n.min(count - 1);
+        }
+        let left = grid.cell_unchecked(lo);
+        let right = grid.cell_unchecked(hi);
+        // A partitioned opening is assembled independently for
+        // each patch, including its own density and predictor.
+        let blocked = old[i] == 0. && next[i] == 0.;
+        let partial = old[i] != full || next[i] != full;
+        let crosses = self
+            .apertures
+            .as_ref()
+            .filter(|s| (partial && !blocked) || s.may_cross(axis, i, blocked));
+        if (partial || crosses.is_some())
+            && (self.partition(left).is_some() || self.partition(right).is_some())
+        {
+            return Ok([0.; 2]);
+        }
+        if blocked {
+            // A temporary opening between two blocked poses
+            // is absent from the union graph. Split the time
+            // interval so the opening has a real endpoint.
+            if let Some(sweep) = crosses
+                && sweep.face(axis, i).map_err(Error::MovingGeometry)?.area_m2 > 0.
+            {
+                return Err(Error::MovingGeometry(crate::CutCellError::UnresolvedCell {
+                    cell: left,
+                }));
+            }
+            return Ok([0.; 2]);
+        }
+        let mut area = 0.5 * old[i] + 0.5 * next[i];
+        let mut opening = None;
+        if let Some(sweep) = crosses {
+            let measure = sweep.face(axis, i).map_err(Error::MovingGeometry)?;
+            area = checked(measure.area_m2)?;
+            if area <= 0. {
+                return Err(Error::MovingGeometry(
+                    crate::CutCellError::InsufficientPrecision,
+                ));
+            }
+            opening = Some(measure);
+        } else if let Some((delta, prefix)) = axial {
+            // A_hi − A_lo = (V_old − V_next) / displacement
+            // with a fully open low end. At precision loss keep
+            // any endpoint link in the connected union graph.
+            let mean = checked(full + divide(prefix, delta)?)?;
+            if mean > 0. {
+                area = mean.min(full);
+            }
+        }
+        let mut speed = if old[i] > 0. {
+            self.state.velocity[d][i]
+        } else if let (Some(measure), Some(sweep)) = (opening, crosses) {
+            let wall = self.wall.get(sweep.body(axis, i))?;
+            self.opening_speed(d, measure, wall)?
+        } else {
+            self.wall.single()?.speed(
+                d,
+                grid.face_position(axis, p).ok_or(Error::GeometryMismatch)?,
+            )?
+        };
+        let rho_h = multiply(self.density(left, right, cancelled)?, h[d])?;
+        let value = if let Some(pressure) = pressure {
+            let jump = self.pressure_jump(pressure, d, n, left, right);
+            speed = checked(speed + divide(multiply(self.dt, jump)?, rho_h)?)?;
+            speed
+        } else {
+            divide(area, rho_h)?
+        };
+        Ok([multiply(area, speed)?, value])
     }
 
     // A shared signed rate on each face gives the same binary64 input to
@@ -436,16 +479,24 @@ impl Sweep<'_> {
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<f64, Error> {
         let mut peak: f64 = 0.;
-        for i in 0..self.state.geometry().cell_len() {
-            if i % 1024 == 0 && cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let (old, next) = self.volumes(i);
-            let volume = old.max(next);
-            if volume > 0. {
-                peak = peak.max(divide(self.imbalance(i, rates)?.abs(), volume)?);
-            }
-        }
+        in_order(
+            &mut peak,
+            self.state.geometry().cell_len(),
+            cancelled,
+            |_, i| {
+                let (old, next) = self.volumes(i);
+                let volume = old.max(next);
+                if volume > 0. {
+                    divide(self.imbalance(i, rates)?.abs(), volume)
+                } else {
+                    Ok(0.)
+                }
+            },
+            |peak, _, value| {
+                *peak = peak.max(value);
+                Ok(())
+            },
+        )?;
         Ok(peak)
     }
 }
@@ -453,6 +504,7 @@ impl Sweep<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::periodic::lower_plane;
     use crate::solid_mask::OccupiedSolid;
     use crate::voxel_material::{Inflow, MaterialPair, OpenFace, PressureBackend};
     use crate::{CollisionMesh, GridGeometry, MeshPolicy};

@@ -5,6 +5,23 @@ use super::{
     multiply,
 };
 
+/// A value that only its exclusive owner can use. The device handle cannot
+/// be shared between threads. This wrapper lets many threads read the host
+/// fields beside it. It never locks.
+pub(super) struct Exclusive<T>(std::sync::Mutex<T>);
+
+impl<T> Exclusive<T> {
+    fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    fn get_mut(&mut self) -> &mut T {
+        self.0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 fn failure(error: rheon_cuda::Error) -> VoxelMaterialError {
     VoxelMaterialError::CudaViscosityFailure(error.to_string())
 }
@@ -12,10 +29,19 @@ fn failure(error: rheon_cuda::Error) -> VoxelMaterialError {
 impl MaterialViscosityWorkspace {
     pub(crate) fn enable_cuda(&mut self, bytes: usize) -> Result<(), VoxelMaterialError> {
         if self.gpu.is_none() {
-            self.gpu =
-                Some(rheon_cuda::CutWorkspace::new(self.grid.counts(), bytes).map_err(failure)?);
+            let device =
+                rheon_cuda::CutWorkspace::new(self.grid.counts(), bytes).map_err(failure)?;
+            self.gpu = Some(Exclusive::new(device));
         }
         Ok(())
+    }
+
+    pub(in crate::voxel_material) fn uses_device(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    pub(in crate::voxel_material) fn device(&mut self) -> Option<&mut rheon_cuda::CutWorkspace> {
+        self.gpu.as_mut().map(Exclusive::get_mut)
     }
 
     pub(super) fn assemble_cuda(
@@ -62,6 +88,7 @@ impl MaterialViscosityWorkspace {
             .gpu
             .as_mut()
             .expect("CUDA selected")
+            .get_mut()
             .assemble(
                 self.grid.spacing(),
                 state.periodic.0,
