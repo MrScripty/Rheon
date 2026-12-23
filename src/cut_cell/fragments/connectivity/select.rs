@@ -109,7 +109,7 @@ impl Search<'_, '_> {
         Ok(if any { Child::Wet(minimum) } else { Child::Dry })
     }
 
-    fn fit(&mut self, bounds: Bounds, limit: usize) -> Result<Option<Layout>> {
+    fn fit(&mut self, bounds: Bounds, limit: usize, root: bool) -> Result<Option<Layout>> {
         let mut best = None;
         let mut pending = [None; cuts::LIMIT];
         let mut n = 0;
@@ -120,10 +120,7 @@ impl Search<'_, '_> {
             }
             self.remaining -= 1;
             let [low, high] = plane.split(bounds);
-            let status = [
-                self.inspect(low, limit == MAX_PARTS)?,
-                self.inspect(high, limit == MAX_PARTS)?,
-            ];
+            let status = [self.inspect(low, root)?, self.inspect(high, root)?];
             match status {
                 [Child::Wet(a), Child::Wet(b)] => {
                     accepted += 1;
@@ -164,7 +161,7 @@ impl Search<'_, '_> {
                 for (i, child) in branch.plane.split(bounds).into_iter().enumerate() {
                     halves[i] = match branch.status[i] {
                         Child::Wet(v) => Some(Layout::leaf(child, v)),
-                        Child::Divide => self.fit(child, child_limit)?,
+                        Child::Divide => self.fit(child, child_limit, false)?,
                         Child::Dry => None,
                     };
                     if halves[i].is_none() {
@@ -184,9 +181,11 @@ impl Search<'_, '_> {
     }
 }
 
-pub(super) fn choose(
+/// At most `limit` boxes.
+pub(in crate::cut_cell::fragments) fn choose(
     sections: &[Section<'_>],
     cell: usize,
+    limit: usize,
     path: Option<&Passage>,
 ) -> Result<([Bounds; MAX_PARTS], usize)> {
     let mut search = Search {
@@ -196,7 +195,7 @@ pub(super) fn choose(
         path,
     };
     let layout = search
-        .fit(Bounds::CELL, MAX_PARTS)?
+        .fit(Bounds::CELL, limit, true)?
         .ok_or(Error::UnresolvedCell { cell })?;
     Ok((layout.leaves, layout.n))
 }

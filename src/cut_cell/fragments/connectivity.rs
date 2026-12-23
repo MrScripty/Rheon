@@ -5,24 +5,12 @@ use super::{Axis, Bounds, Error, Point, ROUND, Result, Split, shell::Section};
 use crate::cut_cell::WetPlane;
 use std::array;
 
+pub(super) mod groups;
 mod select;
 #[cfg(test)]
 mod tests;
 
-pub(super) fn partition(
-    sections: &[Section<'_>],
-    cell: usize,
-) -> Result<([Bounds; crate::cut_cell::MAX_PARTS], usize)> {
-    interval(sections, cell, None)
-}
-
-pub(super) fn interval(
-    sections: &[Section<'_>],
-    cell: usize,
-    path: Option<&super::layout::Passage>,
-) -> Result<([Bounds; crate::cut_cell::MAX_PARTS], usize)> {
-    select::choose(sections, cell, path)
-}
+pub(super) use select::choose;
 
 struct Walls {
     // Corners strictly on the wet side of every interior wall.

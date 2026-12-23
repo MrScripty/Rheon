@@ -181,6 +181,9 @@ pub(crate) struct FragmentFace {
     pub face: usize,
     pub low: FragmentOwner,
     pub high: FragmentOwner,
+    /// Boxes of the two partitions that meet here. A pocket made of
+    /// several boxes can own more than one patch of the same face.
+    boxes: [u8; 2],
     pub area_m2: f64,
     pub centroid_m: Point,
 }
@@ -190,6 +193,7 @@ pub(crate) struct FragmentLink {
     pub cell: usize,
     /// The normal points from the first control to the second.
     pub parts: [usize; 2],
+    boxes: [u8; 2],
     pub axis: Axis,
     pub distance_m: f64,
     pub area_m2: f64,

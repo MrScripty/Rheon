@@ -1,6 +1,7 @@
 //! Publish sparse controls and one list of shared patches. Cell, Cartesian
 //! face and internal link slots remain in the same order at every pose.
 use super::integral::Integral;
+use super::layout::MAX_BOXES;
 use super::{
     Axis, Bounds, Budget, CutCellGeometry, Error, FragmentCell, FragmentFace, FragmentGeometry,
     FragmentLayout, FragmentLink, FragmentOwner, FragmentWall, MAX_PARTS, Point, ROUND, Result,
@@ -73,12 +74,13 @@ impl FragmentGeometry {
     pub(crate) fn fixed_patch(&self, index: usize) -> Result<super::Patch> {
         if let Some(face) = self.faces.get(index) {
             let mut bounds = Bounds::CELL;
-            for (owner, side) in [(face.low, 1), (face.high, 0)] {
+            for (owner, side, index) in [(face.low, 1, 0), (face.high, 0, 1)] {
                 let row = self
                     .cells
                     .binary_search_by_key(&owner.cell, |c| c.cell)
                     .ok();
-                if !self.restrict_face(&mut bounds, face.axis, row, owner.part, side) {
+                let index = usize::from(face.boxes[index]);
+                if !self.restrict_face(&mut bounds, face.axis, row, index, side) {
                     return Err(Error::UnresolvedCell { cell: owner.cell });
                 }
             }
@@ -97,7 +99,7 @@ impl FragmentGeometry {
                 .binary_search_by_key(&link.cell, |c| c.cell)
                 .map_err(|_| Error::UnresolvedCell { cell: link.cell })?;
             let (axis, at, bounds) = self.partitions[row]
-                .window(link.parts)
+                .window(link.boxes.map(usize::from))
                 .ok_or(Error::UnresolvedCell { cell: link.cell })?;
             Ok(super::Patch {
                 axis,
@@ -118,17 +120,32 @@ impl FragmentGeometry {
         let full = self.grid.cell_volume();
         let mut volumes = [0.; MAX_PARTS];
         let mut centers = [[0.; 3]; MAX_PARTS];
-        for (part, &bounds) in partition.boxes[..partition.count].iter().enumerate() {
-            column.check_part(bounds, cell)?;
+        let mut wet = [false; MAX_BOXES];
+        let mut middle = [[0.; 3]; MAX_BOXES];
+        for (index, &bounds) in partition.boxes[..partition.count].iter().enumerate() {
+            let part = partition.part(index);
+            if partition.proven(index) {
+                column.check_part(bounds, cell)?;
+            }
             let volume = column.volume(bounds)?;
-            volumes[part] = volume.value * full;
-            centers[part] = volume.center();
+            let size = volume.value * full;
+            middle[index] = volume.center();
             if volume.value == 0. {
                 continue;
             }
-            if !volumes[part].is_normal() || volumes[part] <= 0. {
+            if !size.is_normal() || size <= 0. {
                 return Err(Error::InsufficientPrecision);
             }
+            wet[index] = true;
+            // Volume-weighted mean over the boxes of this pocket.
+            let sum = volumes[part] + size;
+            centers[part] = if volumes[part] == 0. {
+                middle[index]
+            } else {
+                let w = size / sum;
+                array::from_fn(|d| centers[part][d] + w * (middle[index][d] - centers[part][d]))
+            };
+            volumes[part] = sum;
             let owner = FragmentOwner { cell, part };
             column.walls(bounds, |n, patch| {
                 let area_vector_m2 = array::from_fn(|j| patch.value * n[j] * pose.scale.face[j]);
@@ -149,29 +166,40 @@ impl FragmentGeometry {
         // the largest part, retaining the direct integrals of thin wedges.
         let target = pose.cut.fluid_volumes()[cell];
         let large =
-            (1..partition.count).fold(0, |i, j| if volumes[j] > volumes[i] { j } else { i });
+            (1..partition.parts).fold(0, |i, j| if volumes[j] > volumes[i] { j } else { i });
         volumes[large] = residual(target, volumes.iter().sum(), volumes[large], full)?;
         for low in 0..partition.count {
             for high in 0..partition.count {
-                let parts = [low, high];
-                let Some((axis, at, bounds)) = partition.window(parts) else {
+                let parts = [low, high].map(|i| partition.part(i));
+                if parts[0] == parts[1] {
+                    continue;
+                }
+                let Some((axis, at, bounds)) = partition.window([low, high]) else {
                     continue;
                 };
                 let d = axis.index();
                 let through = column.aperture(bounds, axis, at)?;
-                let both = volumes[low] > 0. && volumes[high] > 0.;
+                let both = wet[low] && wet[high];
                 if (through.value > 0. && !both)
                     || (split.single_strip()
                         && ((is_split && !both) || (through.value > 0.) != (!is_split && both)))
                 {
                     return Err(Error::UnresolvedCell { cell });
                 }
-                let distance_m = pose.scale.h[d]
+                let mut distance_m = pose.scale.h[d]
                     * if both {
-                        centers[high][d] - centers[low][d]
+                        middle[high][d] - middle[low][d]
                     } else {
                         (partition.boxes[high].hi[d] - partition.boxes[low].lo[d]) * 0.5
                     };
+                if partition.count > partition.parts && both {
+                    // The fluid of a whole pocket accelerates through this
+                    // opening, not only the small boxes next to it.
+                    let span = (0..3).fold(0f64, |s, k| {
+                        s.hypot(pose.scale.h[k] * (centers[parts[1]][k] - centers[parts[0]][k]))
+                    });
+                    distance_m = distance_m.max(span);
+                }
                 if !distance_m.is_normal() || distance_m <= 0. {
                     return Err(Error::InsufficientPrecision);
                 }
@@ -182,6 +210,7 @@ impl FragmentGeometry {
                     FragmentLink {
                         cell,
                         parts,
+                        boxes: [low as u8, high as u8],
                         axis,
                         distance_m,
                         area_m2: physical_area(through, pose.scale.face[d])?,
@@ -193,7 +222,7 @@ impl FragmentGeometry {
         self.cells.push(FragmentCell {
             cell,
             face_start: 0,
-            parts: partition.count,
+            parts: partition.parts,
             volume_m3: volumes,
             centroid_m: centers.map(|q| pose.world(p, q)),
             is_split,
@@ -229,7 +258,7 @@ impl FragmentGeometry {
                 let start = self.faces.len();
                 let mut sum = 0.;
                 let mut largest = start;
-                let [n, m] = owners.map(|(_, row)| row.map_or(1, |i| self.cells[i].parts));
+                let [n, m] = owners.map(|(_, row)| row.map_or(1, |i| self.partitions[i].count));
                 for low in 0..n {
                     for high in 0..m {
                         let mut bounds = Bounds::CELL;
@@ -238,10 +267,12 @@ impl FragmentGeometry {
                         {
                             continue;
                         }
+                        let parts = [(owners[0].1, low), (owners[1].1, high)]
+                            .map(|(row, index)| row.map_or(0, |i| self.partitions[i].part(index)));
                         let patch = column.aperture(bounds, axis, side as f64)?;
                         let area_m2 = physical_area(patch, pose.scale.face[d])?;
                         if area_m2 > 0. {
-                            for ((_, row), part) in owners.into_iter().zip([low, high]) {
+                            for ((_, row), part) in owners.into_iter().zip(parts) {
                                 if row.is_some_and(|i| self.cells[i].volume_m3[part] == 0.) {
                                     return Err(Error::UnresolvedCell { cell });
                                 }
@@ -256,12 +287,13 @@ impl FragmentGeometry {
                                 face,
                                 low: FragmentOwner {
                                     cell: owners[0].0,
-                                    part: low,
+                                    part: parts[0],
                                 },
                                 high: FragmentOwner {
                                     cell: owners[1].0,
-                                    part: high,
+                                    part: parts[1],
                                 },
+                                boxes: [low as u8, high as u8],
                                 area_m2,
                                 centroid_m: pose.world(p, center),
                             },
@@ -288,13 +320,14 @@ impl FragmentGeometry {
         b: &mut Bounds,
         axis: Axis,
         index: Option<usize>,
-        part: usize,
+        member: usize,
         side: usize,
     ) -> bool {
         let Some(i) = index else {
-            return part == 0;
+            return member == 0;
         };
-        let Some(&part) = self.partitions[i].boxes[..self.cells[i].parts].get(part) else {
+        let partition = &self.partitions[i];
+        let Some(&part) = partition.boxes[..partition.count].get(member) else {
             return false;
         };
         let d = axis.index();

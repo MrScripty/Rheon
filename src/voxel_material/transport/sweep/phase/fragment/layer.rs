@@ -4,9 +4,9 @@
 use super::{Error, FragmentOwner, MAX_PARTS, Plane, Point, Result};
 
 const ROUND_OFF: f64 = 4096. * f64::EPSILON;
-// Each Cartesian side can see every part of one adjacent voxel. Each
-// sibling can share at most one internal opening with this control.
-const CONTACTS: usize = 6 * MAX_PARTS + (MAX_PARTS - 1);
+// Each side can see every part of one adjacent voxel and every sibling.
+// Patches between the same two controls on one side share a sample.
+const CONTACTS: usize = 6 * MAX_PARTS + 6 * (MAX_PARTS - 1);
 
 struct Sample {
     axis: usize,
@@ -16,10 +16,18 @@ struct Sample {
     fraction: f64,
 }
 
-#[derive(Default)]
 pub(super) struct Samples {
     data: [Option<Sample>; CONTACTS],
     len: usize,
+}
+
+impl Default for Samples {
+    fn default() -> Self {
+        Self {
+            data: [const { None }; CONTACTS],
+            len: 0,
+        }
+    }
 }
 
 impl Samples {
@@ -31,6 +39,14 @@ impl Samples {
         other: FragmentOwner,
         fraction: f64,
     ) -> Result<()> {
+        if let Some(s) = self.data[..self.len]
+            .iter_mut()
+            .flatten()
+            .find(|s| s.axis == axis && s.high == high && s.other == other)
+        {
+            s.area += area;
+            return Ok(());
+        }
         *self.data.get_mut(self.len).ok_or(Error::GeometryMismatch)? = Some(Sample {
             axis,
             high,

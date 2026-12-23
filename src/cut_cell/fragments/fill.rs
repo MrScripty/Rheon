@@ -82,20 +82,36 @@ impl Plane {
 
     fn fraction(&self, shell: &Shell<'_>, p: [usize; 3], bounds: Bounds, wet: f64) -> Result<f64> {
         let k = self.local(p);
+        if wet == 1. && bounds == Bounds::CELL && k > self.low && k < self.high {
+            return Ok(self.full_cell(k));
+        }
+        self.pocket(shell, p, std::iter::once(bounds), wet)
+    }
+
+    /// Fraction over disjoint boxes that together hold `wet`.
+    fn pocket(
+        &self,
+        shell: &Shell<'_>,
+        p: [usize; 3],
+        boxes: impl Iterator<Item = Bounds>,
+        wet: f64,
+    ) -> Result<f64> {
+        let k = self.local(p);
         if wet == 0. || k <= self.low {
             return Ok(0.);
         }
         if k >= self.high {
             return Ok(1.);
         }
-        if wet == 1. && bounds == Bounds::CELL {
-            return Ok(self.full_cell(k));
-        }
         // Measure both sides so the smaller phase is resolved directly
         // and their sum can be checked against the accepted wet volume.
         let section = shell.local(p)?;
-        let water = section.clip_volume(bounds, self.n, k)?;
-        let air = section.clip_volume(bounds, self.n.map(|x| -x), -k)?;
+        let mut water = 0.;
+        let mut air = 0.;
+        for bounds in boxes {
+            water += section.clip_volume(bounds, self.n, k)?;
+            air += section.clip_volume(bounds, self.n.map(|x| -x), -k)?;
+        }
         let volume = water + air;
         if !volume.is_normal() || (volume - wet).abs() > 16. * ROUND {
             return Err(Error::InsufficientPrecision);
@@ -135,7 +151,7 @@ impl CutCellGeometry {
                 let mut water = Sum::default();
                 for (j, f) in row.iter_mut().enumerate() {
                     let wet = c.volume_m3[j] / full;
-                    *f = plane.fraction(&shell, p, partition.boxes[j], wet)?;
+                    *f = plane.pocket(&shell, p, partition.members(j), wet)?;
                     water.add(*f * wet);
                 }
                 let expected = cells[c.cell] * (self.fluid_volumes()[c.cell] / full);

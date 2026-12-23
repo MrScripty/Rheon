@@ -17,11 +17,12 @@ hull. Set `free_translation` and `free_rotation` to guide the motion
 along world axes. The closure supplies external loads such as a tow line
 or thrust. It receives the accepted body and may run again on a retry.
 
-Run the example with a dropped sphere or a loaded raft.
+Run the example with a dropped sphere, a loaded raft or a boat hull.
 
 ```sh
 cargo run --release --features parallel --example voxel_free_body -- ball 32 2
 cargo run --release --features parallel --example voxel_free_body -- raft 32 2
+cargo run --release --features parallel --example voxel_free_body -- hull 32 0.5
 ```
 
 ## Method
@@ -58,11 +59,14 @@ start on grid planes at all four. The sphere completed 3 s at 24.
 
 ## Limits
 
-- **Sharp tilted hulls do not work yet.** A V-shaped hull with a pointed bow
-  completed none of 24 combinations of pose and resolution over 0.5 s. In 21
-  the step stopped with `UnresolvedCell`, and three reached a limit of 240 s
-  of run time. Two pockets separated by a thin tilted edge cannot be
-  divided by four boxes aligned with the grid.
+- **Sharp hulls are slow.** A V-shaped hull with a pointed bow completed 24
+  of 24 combinations of pose and resolution over 0.5 s, at about 0.02 million
+  cells per second with eight runs sharing 24 threads. Runs at 24 and 32
+  voxels/m differ by up to 7 mm in position and 6% in roll rate, so 24 is not
+  converged.
+- Next to an edge that a wall sweeps past, up to 1/256 of a voxel of water or
+  air per step may be assigned to the wrong side. Larger crossings, such as a
+  plate moving by more than its thickness, take a shorter step.
 - A face that barely leaves a grid plane can create slivers below rounding.
   The step then moves the body by up to 0.001 voxel widths and reports the
   shift in `adjustment_m`. The fluid makes room for the shift, but neither

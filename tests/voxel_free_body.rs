@@ -454,3 +454,67 @@ fn a_pose_shift_leaves_no_momentum() {
         assert!((spin[1] - 1e-6).abs() < 1e-9 && spin[0].abs().max(spin[2].abs()) < 1e-11);
     }
 }
+
+/// V-shaped hull with a pointed bow, rolled about its long X axis.
+fn hull(center: [f64; 3], roll: f64) -> CollisionMesh {
+    let mut points = Vec::new();
+    for x in [-0.25, 0.12] {
+        points.extend([
+            [x, 0.05, -0.11],
+            [x, 0.05, 0.11],
+            [x, -0.05, 0.0385],
+            [x, -0.05, -0.0385],
+        ]);
+    }
+    points.extend([[0.28, 0.05, 0.], [0.2, -0.05, 0.]]);
+    let (s, c) = roll.sin_cos();
+    let vertices = points
+        .into_iter()
+        .map(|[x, y, z]| {
+            [
+                center[0] + x,
+                center[1] + c * y - s * z,
+                center[2] + s * y + c * z,
+            ]
+        })
+        .collect();
+    let mut faces = vec![
+        [0, 1, 2],
+        [0, 2, 3],
+        [4, 8, 5],
+        [7, 6, 9],
+        [5, 8, 9],
+        [5, 9, 6],
+        [8, 4, 7],
+        [8, 7, 9],
+    ];
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        faces.extend([[i, i + 4, j + 4], [i, j + 4, j]]);
+    }
+    CollisionMesh::new(vertices, faces, MeshPolicy::TwoSidedSurface).unwrap()
+}
+
+#[test]
+fn a_sharp_tilted_hull_can_move() {
+    // Four boxes cannot separate the pockets at the tilted edges here.
+    let mesh = hull([0.5, 0.531, 0.5], 0.12);
+    let mut body = FreeBody::uniform(&mesh, 400.).unwrap();
+    let weight = body.mass_kg * G;
+    let mut tank = tank(32, &mesh, MaterialPair::water_air(), 0.5);
+    for _ in 0..2 {
+        let step = tank
+            .step_free_body_up_to(1. / 128., &mut body, none, |_| false)
+            .unwrap();
+        let lift = (step.pressure.force_n[1] + step.hydrostatic.force_n[1]) / weight;
+        // Released high in the water, it accelerates down below gravity.
+        assert!(lift > 0.4 && lift < 0.8, "{lift}");
+        assert!(
+            step.fluid
+                .cumulative_phase_errors_m3
+                .iter()
+                .all(|e| e.abs() < 1e-12)
+        );
+    }
+    assert!(body.velocity_m_s[1] < 0.);
+}

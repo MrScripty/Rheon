@@ -1,8 +1,8 @@
 //! Rigid bodies carried by water and air in a closed tank.
 //! Run with `cargo run --release --features parallel --example voxel_free_body -- ball 32 1`.
 //! `ball` drops a sphere at 60% of the density of water from above the
-//! surface. `raft` releases a listing raft with an off-centre load. Hulls with sharp
-//! tilted edges are not supported yet; see the voxel material README.
+//! surface. `raft` releases a listing raft with an off-centre load. `hull`
+//! launches a listing V-shaped boat hull with an off-centre load.
 use rheon::{
     CollisionMesh, GridGeometry, MeshPolicy, PressureSettings,
     voxel_material::{
@@ -86,10 +86,56 @@ fn raft(center: [f64; 3], half: [f64; 3], roll: f64) -> Result<CollisionMesh, Bo
     )?)
 }
 
+/// Extruded V section with a pointed bow, rolled about its long X axis.
+fn hull(center: [f64; 3], roll: f64) -> Result<CollisionMesh, Box<dyn Error>> {
+    let section = |x: f64, w: f64| {
+        [
+            [x, 0.05, -w],
+            [x, 0.05, w],
+            [x, -0.05, 0.35 * w],
+            [x, -0.05, -0.35 * w],
+        ]
+    };
+    let mut points = Vec::new();
+    points.extend(section(-0.25, 0.11));
+    points.extend(section(0.12, 0.11));
+    points.extend([[0.28, 0.05, 0.], [0.2, -0.05, 0.]]);
+    let (s, c) = roll.sin_cos();
+    let vertices = points
+        .into_iter()
+        .map(|[x, y, z]| {
+            [
+                center[0] + x,
+                center[1] + c * y - s * z,
+                center[2] + s * y + c * z,
+            ]
+        })
+        .collect();
+    let mut faces = vec![
+        [0, 1, 2],
+        [0, 2, 3],
+        [4, 8, 5],
+        [7, 6, 9],
+        [5, 8, 9],
+        [5, 9, 6],
+        [8, 4, 7],
+        [8, 7, 9],
+    ];
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        faces.extend([[i, i + 4, j + 4], [i, j + 4, j]]);
+    }
+    Ok(CollisionMesh::new(
+        vertices,
+        faces,
+        MeshPolicy::TwoSidedSurface,
+    )?)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let [case, cells, seconds] = args.as_slice() else {
-        return Err("expected ball or raft, cells per metre and seconds".into());
+        return Err("expected ball, raft or hull, cells per metre and seconds".into());
     };
     let n = cells.parse::<u64>()?;
     let seconds = seconds.parse::<f64>()?;
@@ -99,7 +145,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (mesh, density, load) = match case.as_str() {
         "ball" => (ball([0.5, 0.72, 0.5], 0.12)?, 600., 0.),
         "raft" => (raft([0.5, 0.5, 0.5], [0.25, 0.06, 0.2], 0.1)?, 500., 0.01),
-        _ => return Err("choose ball or raft".into()),
+        "hull" => (hull([0.5, 0.52, 0.5], 0.2)?, 400., 0.02),
+        _ => return Err("choose ball, raft or hull".into()),
     };
     let grid = GridGeometry::new([n; 3], [1. / n as f64; 3], [0.; 3])?;
     let mut tank = MovingCutTank::new_with_fragmented_shell(
@@ -133,7 +180,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if limit < 1e-9 {
             break;
         }
-        // A passenger at a constant offset in Z rolls the raft.
+        // A passenger at a constant offset in Z rolls the raft or hull.
         let r = tank.step_free_body_up_to(
             limit,
             &mut body,

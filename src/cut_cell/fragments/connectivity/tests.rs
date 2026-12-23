@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     CollisionMesh, GridGeometry, MeshPolicy,
-    cut_cell::{Scale, fragments::shell::Shell},
+    cut_cell::{MAX_PARTS, Scale, fragments::shell::Shell},
 };
 
 fn scale() -> Scale {
@@ -124,7 +124,7 @@ fn four_disconnected_corners_cannot_share_two_controls() -> Result<()> {
         classify(&section, 444),
         Err(Error::UnresolvedCell { cell: 444 })
     );
-    let (boxes, n) = partition(std::slice::from_ref(&section), 444)?;
+    let (boxes, n) = choose(std::slice::from_ref(&section), 444, MAX_PARTS, None)?;
     assert_eq!(n, 4);
     for &bounds in &boxes[..n] {
         // Each uncovered corner is a triangular prism with legs 0.4.
@@ -151,7 +151,7 @@ fn one_partition_tracks_three_distinct_pockets_through_translation() -> Result<(
     });
     let at = |mesh| Shell::new(mesh, &scale())?.local([4; 3]);
     let poses = [at(&shapes[0])?, at(&shapes[1])?];
-    let (boxes, n) = partition(&poses, 444)?;
+    let (boxes, n) = choose(&poses, 444, MAX_PARTS, None)?;
     assert_eq!(n, 3);
     let mut volume = 0.;
     for (i, &b) in boxes[..n].iter().enumerate() {
@@ -190,7 +190,7 @@ fn five_open_notches_must_not_share_four_controls() -> Result<()> {
     let mesh = prism(&ring, [3., 6.], false);
     let section = Shell::new(&mesh, &scale())?.local([4; 3])?;
     assert!(matches!(
-        partition(&[section], 444),
+        choose(&[section], 444, MAX_PARTS, None),
         Err(Error::UnresolvedCell { cell: 444 })
     ));
     Ok(())
@@ -233,7 +233,7 @@ fn a_tilted_plate_needs_a_blocked_slice_at_every_depth() -> Result<()> {
             classify(&section, 444),
             Err(Error::UnresolvedCell { cell: 444 })
         );
-        let (boxes, n) = partition(std::slice::from_ref(&section), 444)?;
+        let (boxes, n) = choose(std::slice::from_ref(&section), 444, MAX_PARTS, None)?;
         assert_eq!(n, 4);
         let mut wet = [0.; 2];
         for &b in &boxes[..n] {
