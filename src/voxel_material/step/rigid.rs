@@ -3,6 +3,7 @@
 mod carried;
 mod fill;
 mod free;
+mod load;
 mod tag;
 use super::{
     MaterialPair, MomentumTransport, OccupiedSolid, PressureBackend, ProjectionReport, SolidMotion,
@@ -25,6 +26,7 @@ use crate::{
 };
 use carried::Carried;
 pub use free::{FreeBody, FreeBodyStep};
+pub use load::BodyLoad;
 
 /// An experimental world-fixed Cartesian tank with prescribed rigid
 /// cut meshes. Supply motion to [Self::step] or [Self::step_bodies].
@@ -33,6 +35,7 @@ pub struct MovingCutTank {
     sim: Simulation,
     report: Option<MovingCutStep>,
     fragments: Option<Fragments>,
+    loads: Vec<BodyLoad>,
 }
 
 /// Diagnostics of one accepted interval for a moving solid.
@@ -101,6 +104,7 @@ impl MovingCutTank {
             sim,
             report: None,
             fragments: None,
+            loads: Vec::new(),
         })
     }
 
@@ -196,10 +200,23 @@ impl MovingCutTank {
         backend: PressureBackend,
         build: impl FnOnce(&GridGeometry, usize) -> Result<CutCellGeometry, crate::CutCellError>,
     ) -> Result<Self, Error> {
-        if backend == PressureBackend::Cuda
-            || physics.surface_tension_n_m != 0.
-            || physics.periodic_axes.contains(&true)
-        {
+        if physics.periodic_axes.contains(&true) {
+            return Err(Error::UnsupportedCutCellPhysics);
+        }
+        Self::with_fragments_in(grid, materials, initial, config, physics, backend, build)
+    }
+
+    // Tests of the momentum balance use a tank without outer walls.
+    fn with_fragments_in(
+        grid: GridGeometry,
+        materials: MaterialPair,
+        initial: &[f64],
+        config: VoxelMaterialConfig,
+        physics: VoxelMaterialPhysics<'_>,
+        backend: PressureBackend,
+        build: impl FnOnce(&GridGeometry, usize) -> Result<CutCellGeometry, crate::CutCellError>,
+    ) -> Result<Self, Error> {
+        if backend == PressureBackend::Cuda || physics.surface_tension_n_m != 0. {
             return Err(Error::UnsupportedCutCellPhysics);
         }
         let mut budget = Budget {
@@ -604,7 +621,7 @@ impl MovingCutTank {
             free,
             &mut cancelled,
         );
-        let (report, reference, budgets) = match accepted {
+        let (report, reference, budgets, loads) = match accepted {
             Ok(accepted) => accepted,
             Err(err) => {
                 sim.candidate.set_cut_pose(&start);
@@ -624,6 +641,7 @@ impl MovingCutTank {
         if let Some(tag) = &mut sim.transport.gas_tag {
             tag.commit();
         }
+        self.loads = loads;
         self.report = Some(report);
         Ok(report)
     }
@@ -665,6 +683,9 @@ fn endpoint_courant(state: &State, fragments: Option<&Fragments>, dt: f64) -> Re
     Ok(actual)
 }
 
+/// Report, reference volumes, their budgets and the load on each body.
+type Accepted = (MovingCutStep, [f64; 2], [f64; 2], Vec<BodyLoad>);
+
 #[expect(clippy::too_many_arguments)]
 fn attempt(
     sim: &mut Simulation,
@@ -675,7 +696,7 @@ fn attempt(
     mut interval: Option<&mut Interval>,
     free: Option<&mut free::FreeTrial>,
     cancelled: &mut impl FnMut(Stage) -> bool,
-) -> Result<(MovingCutStep, [f64; 2], [f64; 2]), Error> {
+) -> Result<Accepted, Error> {
     let time = checked(sim.state.time() + dt)?;
     if time <= sim.state.time() {
         return Err(Error::ClockOverflow);
@@ -755,6 +776,12 @@ fn attempt(
         let flows = carried.as_ref().map_or(&patches, |c| &c.patches);
         data.next.store_relative_velocity(flows)?;
     }
+    let sweep_loads = if let Some(carried) = &mut carried {
+        std::mem::take(&mut carried.loads)
+    } else {
+        let parts = interval.as_deref().map(|data| (data, pressure.as_slice()));
+        load::sweep(&sim.state, next, parts, sweep.pressure, wall, dt)?
+    };
     let transport_used = used
         .checked_add(allocated_bytes)
         .ok_or(Error::CapacityOverflow)?;
@@ -812,7 +839,9 @@ fn attempt(
             ..start.at(dt)?
         };
     }
-    let endpoint = Walls(&poses[..wall.0.len()]);
+    let count = wall.0.len();
+    let start_poses = poses;
+    let endpoint = Walls(&start_poses[..count]);
     let viscosity = sim.viscosity.apply_rigid_wall(
         &mut sim.candidate,
         endpoint,
@@ -832,13 +861,13 @@ fn attempt(
         let out = if let Some(body) = free {
             let gravity = sim.config.gravity;
             let pivot = endpoint.0[0].pivot_m;
-            let head = coupling::hydrostatic_defect(trial, input, 0, pivot, gravity)?;
+            let head = coupling::hydrostatic_defect(trial, Some(input), 0, pivot, gravity)?;
             let mut wall = body.predict(
                 dt,
                 gravity,
                 viscosity.wall_reaction,
                 next.solid_centroid_m(),
-                head,
+                [sweep_loads[0], head],
             )?;
             let velocity = [wall.velocity];
             let out = sim
@@ -853,6 +882,7 @@ fn attempt(
                 )
                 .map_err(|e| aggregate(e, used, limit))?;
             body.finish(&wall);
+            poses[0] = wall.velocity;
             out
         } else {
             sim.projection
@@ -882,7 +912,15 @@ fn attempt(
         trial.pressure.copy_from_slice(projected.pressure());
         projected.report()
     };
-    let endpoint_courant = endpoint_courant(trial, interval.map(|data| &data.next), dt)?;
+    let fragments = interval.map(|data| &data.next);
+    let endpoint_courant = endpoint_courant(trial, fragments, dt)?;
+    let loads = load::measure(
+        trial,
+        fragments,
+        &poses[..count],
+        (&sweep_loads, sim.viscosity.body_reactions()),
+        sim.config.gravity,
+    )?;
     trial.pressure_available = true;
     trial.time = time;
     trial.generation = generation;
@@ -906,5 +944,6 @@ fn attempt(
         },
         reference,
         budgets,
+        loads,
     ))
 }

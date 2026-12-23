@@ -1,7 +1,7 @@
 //! Wall-relative shear in resolved portions of a narrow rectilinear slot.
 use super::{
-    Axis, CutCellGeometry, CutCellWall, Dof, Error, RigidWallVelocity, Row, State, Workspace,
-    coordinate, divide, multiply,
+    Axis, CutCellGeometry, CutCellWall, Dof, Error, Mover, Row, State, Workspace, coordinate,
+    divide, multiply,
 };
 use crate::voxel_material::viscosity::EMPTY;
 
@@ -149,7 +149,7 @@ impl Workspace {
         &mut self,
         state: &State,
         cut: &CutCellGeometry,
-        wall: RigidWallVelocity,
+        wall: Mover,
         patch: &CutCellWall,
         area: f64,
         mu: f64,

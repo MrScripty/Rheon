@@ -1,7 +1,8 @@
 use super::*;
 use crate::solid_mask::OccupiedSolid;
 use crate::voxel_material::{
-    ForceTorque, Inflow, MaterialPair, MaterialProperties, OpenFace, moving::Walls,
+    ForceTorque, Inflow, MaterialPair, MaterialProperties, OpenFace, RigidWallVelocity,
+    moving::Walls,
 };
 use crate::{CollisionMesh, GridGeometry, MeshPolicy};
 
@@ -91,7 +92,9 @@ fn one_open_face_and_two_open_faces_carry_the_same_total_panel_stiffness() {
     let patch = panel(cut, p, 0, true);
     let mut work = Workspace::new(grid, LIMIT).unwrap();
     let area = patch.area_vector_m2[0];
-    let (force, distance) = work.slot_shear(&state, cut, WALL, patch, area, MU).unwrap();
+    let (force, distance) = work
+        .slot_shear(&state, cut, Mover::only(WALL), patch, area, MU)
+        .unwrap();
     let expected = MU * area / (H / 8.);
     near(distance, H / 8.);
     near(force[0], 0.);
@@ -128,7 +131,14 @@ fn an_opening_beyond_the_solid_end_is_not_a_visible_shear_sample() {
         ..WALL
     };
     let (force, _) = work
-        .slot_shear(&state, cut, wall, patch, patch.area_vector_m2[0], MU)
+        .slot_shear(
+            &state,
+            cut,
+            Mover::only(wall),
+            patch,
+            patch.area_vector_m2[0],
+            MU,
+        )
         .unwrap();
     assert!(force[1] < 0.);
     assert_eq!(work.ku[1][other], 0.);
@@ -164,7 +174,9 @@ fn a_vanishing_end_layer_uses_the_continuing_wet_channel() {
     let patch = panel(cut, [3, 3, 3], 1, false);
     let mut work = Workspace::new(state.geometry(), LIMIT).unwrap();
     let area = -patch.area_vector_m2[1];
-    let (force, distance) = work.slot_shear(&state, cut, WALL, patch, area, MU).unwrap();
+    let (force, distance) = work
+        .slot_shear(&state, cut, Mover::only(WALL), patch, area, MU)
+        .unwrap();
     near(distance, 0.5 * (1. + delta) * H);
     near(force[2], 0.5 * MU * area / distance);
     for k in [3, 4] {
@@ -230,7 +242,14 @@ fn a_thin_plate_cannot_use_a_face_shared_by_disconnected_regions() {
     for positive in [false, true] {
         let patch = panel(cut, [3, 2, 3], 0, positive);
         assert!(cut.has_split_cell(patch.cell));
-        let result = work.slot_shear(&state, cut, WALL, patch, patch.area_vector_m2[0].abs(), MU);
+        let result = work.slot_shear(
+            &state,
+            cut,
+            Mover::only(WALL),
+            patch,
+            patch.area_vector_m2[0].abs(),
+            MU,
+        );
         assert_eq!(
             result,
             Err(Error::UnresolvedWallSample { cell: patch.cell })
