@@ -1517,23 +1517,21 @@ impl VoxelMaterialSimulation {
             };
         for axis in Axis::ALL {
             let d = axis.index();
-            let dims = self.candidate.grid.face_counts(axis);
-            for k in 0..dims[2] {
-                for j in 0..dims[1] {
-                    for i in 0..dims[0] {
-                        let p = [i, j, k];
-                        if !self.candidate.face_active(axis, p) {
-                            continue;
-                        }
-                        let index = self.candidate.grid.face_unchecked(axis, p);
-                        let mass =
-                            face_mass(&self.candidate, &self.candidate.liquid_fraction, axis, p)?;
-                        let impulse = multiply(dt, multiply(mass, self.config.gravity[d])?)?;
-                        self.candidate.velocity[d][index] =
-                            checked(self.candidate.velocity[d][index] + divide(impulse, mass)?)?;
-                    }
+            let gravity = self.config.gravity[d];
+            let [nx, ny, _] = self.candidate.grid.face_counts(axis);
+            let mut velocity = std::mem::take(&mut self.candidate.velocity[d]);
+            let state = &self.candidate;
+            let result = super::ordered::update(&mut velocity, &mut || false, |i, speed| {
+                let p = [i % nx, i / nx % ny, i / (nx * ny)];
+                if state.face_active(axis, p) {
+                    let mass = face_mass(state, &state.liquid_fraction, axis, p)?;
+                    let impulse = multiply(dt, multiply(mass, gravity)?)?;
+                    *speed = checked(*speed + divide(impulse, mass)?)?;
                 }
-            }
+                Ok(())
+            });
+            self.candidate.velocity[d] = velocity;
+            result?;
             self.candidate.periodic.copy_seam(
                 &self.candidate.grid,
                 axis,

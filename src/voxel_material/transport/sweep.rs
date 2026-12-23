@@ -14,6 +14,7 @@ use crate::{
     voxel_material::{
         MovingTransportReport,
         moving::{Walls, fragments::Budget},
+        ordered::{fill, in_blocks},
     },
 };
 
@@ -28,6 +29,16 @@ pub(in crate::voxel_material) struct Sweep<'a> {
         &'a mut crate::voxel_material::moving::fragments::Interval,
         &'a mut [crate::voxel_material::pressure::FragmentFlow],
     )>,
+}
+
+/// Volume errors of a block of cells.
+#[derive(Default)]
+struct Closure {
+    scale: f64,
+    absolute: f64,
+    largest: f64,
+    new_fluid: usize,
+    new_dry: usize,
 }
 
 impl TransportWorkspace {
@@ -98,20 +109,19 @@ impl TransportWorkspace {
             q.copy_from_slice(rate);
         }
         let change = |cell: usize| end.fluid_volumes()[cell] - start.fluid_volumes()[cell];
-        for (i, residual) in self.residual.iter_mut().enumerate() {
-            *residual = divide(change(i), dt)?;
-            let p = coordinate(&self.grid, i);
+        let (grid, q) = (&self.grid, &self.q);
+        fill(&mut self.residual, &mut cancel, |i| {
+            let p = coordinate(grid, i);
+            let mut residual = divide(change(i), dt)?;
             for a in Axis::ALL {
                 let d = a.index();
                 let mut high = p;
                 high[d] += 1;
-                *residual = checked(
-                    *residual
-                        + (self.q[d][self.grid.face_unchecked(a, high)]
-                            - self.q[d][self.grid.face_unchecked(a, p)]),
-                )?;
+                let [high, low] = [high, p].map(|p| q[d][grid.face_unchecked(a, p)]);
+                residual = checked(residual + (high - low))?;
             }
-        }
+            Ok(residual)
+        })?;
         let initial = sum(self.residual.iter().map(|x| x.abs()))?;
         let mut max_rate = 0f64;
         let roots = tree.outlet_span.map_or(1, |d| self.grid.counts()[d]);
@@ -143,18 +153,36 @@ impl TransportWorkspace {
         }
         let mut scale = 0.;
         let mut absolute = 0.;
-        for i in 0..self.grid.cell_len() {
-            let (net, magnitude) = self.cell_flux(&self.q, coordinate(&self.grid, i))?;
-            let error = checked(change(i) + multiply(dt, net)?)?;
-            self.residual[i] = error;
-            scale = checked(scale + dt * magnitude + change(i).abs())?;
-            absolute = checked(absolute + error.abs())?;
-            report.max_volume_error_m3 = report.max_volume_error_m3.max(error.abs());
-            report.new_fluid_cells +=
-                usize::from(start.fluid_volumes()[i] == 0. && end.fluid_volumes()[i] > 0.);
-            report.new_dry_cells +=
-                usize::from(start.fluid_volumes()[i] > 0. && end.fluid_volumes()[i] == 0.);
-        }
+        let mut residual = std::mem::take(&mut self.residual);
+        let wet = [start, end].map(CutCellGeometry::fluid_volumes);
+        let result = in_blocks(
+            &mut residual,
+            &mut vec![(); self.grid.cell_len()], // takes no memory
+            &mut cancel,
+            Closure::default,
+            |part, i, residual, ()| {
+                let (net, magnitude) = self.cell_flux(&self.q, coordinate(&self.grid, i))?;
+                let error = checked(change(i) + multiply(dt, net)?)?;
+                *residual = error;
+                part.scale = checked(part.scale + dt * magnitude + change(i).abs())?;
+                part.absolute = checked(part.absolute + error.abs())?;
+                part.largest = part.largest.max(error.abs());
+                let [before, after] = wet.map(|volumes| volumes[i] > 0.);
+                part.new_fluid += usize::from(!before && after);
+                part.new_dry += usize::from(before && !after);
+                Ok(())
+            },
+            |part| {
+                scale = checked(scale + part.scale)?;
+                absolute = checked(absolute + part.absolute)?;
+                report.max_volume_error_m3 = report.max_volume_error_m3.max(part.largest);
+                report.new_fluid_cells += part.new_fluid;
+                report.new_dry_cells += part.new_dry;
+                Ok(())
+            },
+        );
+        self.residual = residual;
+        result?;
         // The sealed root inherits the clipping error of the two poses.
         // Volume errors are checked again against each transported phase.
         let geometry = start.solid_volume_m3() + end.solid_volume_m3();
