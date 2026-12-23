@@ -16,7 +16,7 @@ pub(super) struct Partition {
     part: [u8; MAX_BOXES],
     /// One bit per box without a connectivity proof. Such a box has
     /// reached the smallest size at a sharp edge.
-    unproven: u64,
+    unproven: u128,
     /// Number of boxes in use.
     pub count: usize,
     /// Number of pockets, at most `MAX_PARTS`.
@@ -24,7 +24,7 @@ pub(super) struct Partition {
 }
 
 /// Bound the storage of one divided voxel and the work of its patches.
-pub(super) const MAX_BOXES: usize = 48;
+pub(super) const MAX_BOXES: usize = 128;
 
 impl Partition {
     fn halves(axis: Axis, at: f64) -> Self {
@@ -52,7 +52,7 @@ impl Partition {
 
     pub(super) fn assign(&mut self, index: usize, part: usize, proven: bool) {
         self.part[index] = part as u8;
-        self.unproven |= u64::from(!proven) << index;
+        self.unproven |= u128::from(!proven) << index;
     }
 
     pub(super) fn proven(&self, index: usize) -> bool {
