@@ -83,3 +83,59 @@ fn cuda_multigrid_solves_160_million_cells_across_the_largest_axis() {
     );
     assert!(error < 1e-5, "{error}");
 }
+
+/// Water below air in a tank with an open top.
+fn tank_iterations([nx, ny, nz]: [usize; 3]) -> usize {
+    let n = nx * ny * nz;
+    let stride = [1, nx, nx * ny];
+    let cell = |i: usize| [i % nx, i / nx % ny, i / (nx * ny)];
+    let density = |j: usize| if 2 * j < ny { 1000.0 } else { 1.2 };
+    let mut diagonal = vec![0.0; n];
+    let mut fixed = vec![0.0; n];
+    let mut lower = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
+    let mut rhs = vec![0.0; n];
+    for i in 0..n {
+        let p = cell(i);
+        for d in 0..3 {
+            if p[d] > 0 {
+                let below = density(p[1] - usize::from(d == 1));
+                let w = 2.0 / (density(p[1]) + below);
+                lower[d][i] = w;
+                diagonal[i] += w;
+                diagonal[i - stride[d]] += w;
+            }
+        }
+        if p[1] + 1 == ny {
+            fixed[i] = 2.0 / density(p[1]);
+            diagonal[i] += fixed[i];
+        }
+        rhs[i] = (p[0] as f64 / nx as f64 - 0.4) * (p[2] as f64 / nz as f64 - 0.3);
+    }
+    let norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let mut workspace = Workspace::with_multigrid([nx, ny, nz]).unwrap();
+    let mut solve = workspace
+        .begin(
+            Stencil {
+                diagonal: &diagonal,
+                dirichlet: &fixed,
+                lower: [&lower[0], &lower[1], &lower[2]],
+            },
+            &rhs,
+        )
+        .unwrap();
+    for iteration in 1..200 {
+        if solve.advance().unwrap() <= 1e-9 * norm {
+            return iteration;
+        }
+        solve.continue_with(None).unwrap();
+    }
+    panic!("no convergence");
+}
+
+#[test]
+#[ignore = "requires CUDA and a supported NVIDIA device"]
+fn cuda_iterations_stay_low_on_a_large_grid() {
+    let [small, large, thin] = [[64; 3], [256, 128, 128], [1000, 16, 16]].map(tank_iterations);
+    eprintln!("{small}, {large} and {thin} iterations");
+    assert!(large <= small, "{small} to {large}");
+}

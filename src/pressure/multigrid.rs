@@ -1,4 +1,4 @@
-//! Symmetric V-cycle for the integrated, variable-density voxel operator.
+//! Symmetric W-cycle for the integrated, variable-density voxel operator.
 //! P assigns one pressure per 2x2x2 aggregate of fluid cells. Pᵀ sums
 //! integrated residuals. In PᵀAP internal edges cancel and every crossing
 //! edge retains its original conductance, including periodic seam edges.
@@ -10,6 +10,17 @@ const COARSE_SWEEPS: usize = 16;
 // Piecewise constant prolongation concentrates the gradient on one face
 // in two. A positive correction scale preserves symmetry and definiteness.
 const CORRECTION: f64 = 1.6;
+// Visits of each coarser level. With one visit, the error of the piecewise
+// constant transfers grows with the number of levels. A second visit adds
+// little work, because a level has an eighth of the cells of the one above.
+//
+// Two equal visits keep the cycle symmetric. It also stays positive definite
+// if every level below the first is visited twice. Let the preconditioned
+// spectrum of a level reach at most 1, which holds for the coarsest one. The
+// scaled correction raises it to at most CORRECTION on the next level. The
+// second visit maps each value v to 1 - (1 - v)^2, which lies in (0, 1] for
+// v < 2. With single visits in between, the factors multiply beyond 2.
+const VISITS: usize = 2;
 
 #[derive(Clone, Copy, Default)]
 struct Row {
@@ -322,8 +333,10 @@ fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &
             level.smooth();
         }
     } else {
-        level.multiply();
-        correct(level.counts, &level.rhs, &level.work, &mut level.x, rest);
+        for _ in 0..VISITS {
+            level.multiply();
+            correct(level.counts, &level.rhs, &level.work, &mut level.x, rest);
+        }
         level.smooth();
     }
     let (coarse, values) = (level.counts, &level.x);
@@ -470,5 +483,82 @@ mod tests {
                 .install(run)
         };
         assert_eq!(cycle(1), cycle(4));
+    }
+
+    #[test]
+    fn iterations_barely_grow_with_the_grid() {
+        use crate::{PressureSettings, PressureWorkspace};
+        let solve = |n: usize| {
+            let grid = GridGeometry::new([n as u64; 3], [1. / n as f64; 3], [0.0; 3]).unwrap();
+            // Water below air, with the density ratio of a real surface.
+            let density = Axis::ALL.map(|axis| {
+                let [nx, ny, nz] = grid.face_counts(axis);
+                (0..nz)
+                    .flat_map(|_| 0..ny)
+                    .flat_map(|j| std::iter::repeat_n(if 2 * j < n { 1000. } else { 1.2 }, nx))
+                    .collect::<Vec<_>>()
+            });
+            let op = PressureOperator::with_periodic_face_densities(
+                &grid,
+                density.each_ref().map(Vec::as_slice),
+                PeriodicAxes([false; 3]),
+            )
+            .unwrap();
+            let mut weights = Axis::ALL.map(|axis| vec![0.0; grid.face_len(axis)]);
+            let mut diagonal = vec![0.0; grid.cell_len()];
+            let prepared = op
+                .prepare_box(weights.each_mut().map(Vec::as_mut_slice), &mut diagonal)
+                .unwrap();
+            // Equal and opposite sources in two corners.
+            let mut rhs = vec![0.0; grid.cell_len()];
+            rhs[0] = 1.0;
+            rhs[grid.cell_len() - 1] = -1.0;
+            let mut workspace = PressureWorkspace::with_multigrid(&grid, 1 << 30).unwrap();
+            let settings = PressureSettings {
+                relative_residual: 1e-9,
+                absolute_residual: 0.0,
+                divergence_limit: f64::MAX,
+                max_iterations: 200,
+            };
+            workspace
+                .solve_rhs(&prepared, &rhs, 1.0, settings, || false)
+                .unwrap()
+                .iterations
+        };
+        let [coarse, fine] = [16, 64].map(solve);
+        println!("{coarse} and {fine} iterations");
+        assert!(fine <= coarse + coarse / 2, "{coarse} to {fine}");
+    }
+
+    #[test]
+    fn a_solve_at_the_rounding_floor_stops_early() {
+        use crate::{PressureError, PressureSettings, PressureWorkspace};
+        let grid = GridGeometry::new([12; 3], [0.1; 3], [0.0; 3]).unwrap();
+        let density = Axis::ALL.map(|axis| vec![1000.; grid.face_len(axis)]);
+        let op = PressureOperator::with_periodic_face_densities(
+            &grid,
+            density.each_ref().map(Vec::as_slice),
+            PeriodicAxes([false; 3]),
+        )
+        .unwrap();
+        let mut weights = Axis::ALL.map(|axis| vec![0.0; grid.face_len(axis)]);
+        let mut diagonal = vec![0.0; grid.cell_len()];
+        let prepared = op
+            .prepare_box(weights.each_mut().map(Vec::as_mut_slice), &mut diagonal)
+            .unwrap();
+        let mut rhs = vec![0.0; grid.cell_len()];
+        (rhs[0], rhs[1000]) = (1.0, -1.0);
+        let settings = PressureSettings {
+            relative_residual: 1e-10,
+            absolute_residual: 0.0,
+            // No rounded pressure can satisfy this.
+            divergence_limit: 1e-30,
+            max_iterations: 5000,
+        };
+        let mut workspace = PressureWorkspace::with_multigrid(&grid, 1 << 30).unwrap();
+        match workspace.solve_rhs(&prepared, &rhs, 1.0, settings, || false) {
+            Err(PressureError::Breakdown { iteration }) => assert!(iteration < 200, "{iteration}"),
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -436,7 +436,7 @@ impl<'a> PressureOperator<'a> {
         self.pack_cuda_stencil(lower, dirichlet, self.has_gauge())
     }
 
-    /// The V-cycle operates on the compatible full Laplacian. The device
+    /// The multigrid cycle operates on the compatible full Laplacian. The device
     /// eliminates the selected reference only in the Krylov recurrence.
     #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn cuda_multigrid_stencil<'s>(
