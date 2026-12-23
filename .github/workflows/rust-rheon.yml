@@ -68,15 +68,18 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# A newer push supersedes an unfinished pull request run. Every other run has its
+# own group, so runs on main are neither cancelled nor dropped from the queue.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 jobs:
   feature-contracts:
     name: Feature contracts (${{ matrix.mode }})
     runs-on: ubuntu-24.04
     # Full ordinary desktop contracts exceeded the prior outer job budget.
-    # Test commands, per-case bounds and all acceptance gates stay unchanged.
+    # Per-case bounds and all acceptance gates stay unchanged.
     timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: '1'
     strategy:
       fail-fast: false
       matrix:
@@ -98,9 +101,21 @@ jobs:
     - name: Strict lints for selected features
       run: |
         cargo clippy --locked ${{ matrix.flags }} --all-targets -- -D warnings
+    - name: Install pinned test runner
+      run: |
+        curl --fail --location --retry 3 --proto '=https' --tlsv1.2 \
+          https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz \
+          -o "$RUNNER_TEMP/cargo-nextest.tar.gz"
+        # SHA256 of the official 0.9.154 Linux x86_64 release asset.
+        printf '%s  %s\n' 4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31 "$RUNNER_TEMP/cargo-nextest.tar.gz" | sha256sum --check --strict
+        mkdir "$RUNNER_TEMP/cargo-nextest"
+        tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "$RUNNER_TEMP/cargo-nextest"
+        echo "$RUNNER_TEMP/cargo-nextest" >> "$GITHUB_PATH"
     - name: Contract tests for selected features
       run: |
-        cargo test --locked ${{ matrix.flags }}
+        # nextest runs tests from every binary side by side, but not doctests.
+        cargo nextest run --locked --no-fail-fast ${{ matrix.flags }}
+        cargo test --locked ${{ matrix.flags }} --doc
     - name: Inspect core-only dependency tree
       if: matrix.mode == 'core-only'
       run: |
@@ -108,8 +123,6 @@ jobs:
   executable-contracts:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: '1'
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       with:
