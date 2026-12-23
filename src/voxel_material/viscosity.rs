@@ -66,7 +66,7 @@ impl VoxelMaterialState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct WorkRoundoff {
     tiny: f64,
 }
@@ -110,6 +110,13 @@ impl WorkRoundoff {
             };
             self.product(weight, square)
         }
+    }
+
+    fn absorb(&mut self, other: Self) -> Result<(), VoxelMaterialError> {
+        if other.tiny != 0.0 {
+            self.tiny = upper(self.tiny + other.tiny)?;
+        }
+        Ok(())
     }
 
     fn budget(mut self, operations: usize, scale: f64) -> Result<f64, VoxelMaterialError> {
@@ -205,6 +212,139 @@ fn panel_stiffness(
     // Each tangential sample owns half a wall panel and is half a cell from it.
     multiply(mu, divide(divide(grid.cell_volume(), h)?, h)?)
 }
+
+/// One strain sample with its integrated viscosity.
+#[derive(Clone, Copy)]
+struct Strain {
+    dofs: [Dof; 4],
+    len: usize,
+    weight: f64,
+    /// Uses the velocity of a moving wall.
+    wall: bool,
+    response: Response,
+}
+
+impl Strain {
+    /// A strain between stationary walls is evaluated here. The one of a
+    /// moving wall also needs the shared wall totals.
+    fn new(
+        state: &VoxelMaterialState,
+        dofs: [Dof; 4],
+        len: usize,
+        weight: f64,
+        wall: bool,
+    ) -> Result<Self, VoxelMaterialError> {
+        let response = if wall {
+            Response::default()
+        } else {
+            Response::new::<false>(state, &dofs[..len], weight, 0.0, None)?
+        };
+        Ok(Self {
+            dofs,
+            len,
+            weight,
+            wall,
+            response,
+        })
+    }
+}
+
+/// Force, power and stability bound of one strain sample, before they are
+/// added to those of other samples.
+#[derive(Clone, Copy, Default)]
+struct Response {
+    empty: bool,
+    strain: f64,
+    dissipation: f64,
+    work_scale: f64,
+    trace_work: f64,
+    force: [f64; 4],
+    /// Bound of a free velocity, or the power of a prescribed one.
+    bound: [f64; 4],
+    roundoff: WorkRoundoff,
+}
+
+impl Response {
+    fn new<const SOLID: bool>(
+        state: &VoxelMaterialState,
+        dofs: &[Dof],
+        weight: f64,
+        trace: f64,
+        offsets: Option<&[f64; 4]>,
+    ) -> Result<Self, VoxelMaterialError> {
+        let mut out = Self::default();
+        if weight == 0.0 {
+            out.empty = true;
+            return Ok(out);
+        }
+        let mut strain = trace;
+        let mut absolute_strain = trace.abs();
+        let mut alpha = [0.0; 4];
+        let mut alpha_sum = 0.0;
+        for (i, dof) in dofs.iter().enumerate() {
+            let stored = state.velocity[dof.axis][dof.index];
+            let offset = offsets.map_or(0., |v| v[i]);
+            if dof.mass == 0.0 && stored == 0.0 && offset == 0.0 {
+                continue;
+            }
+            let speed = if offset == 0. {
+                stored
+            } else {
+                state.viscous_sum(stored + offset)?
+            };
+            let term = state.strain_product(dof.coefficient, speed)?;
+            strain = viscous_value(strain + term)?;
+            let scale = if offset == 0. {
+                term.abs()
+            } else {
+                state.strain_product(
+                    dof.coefficient.abs(),
+                    (stored.abs() + offset.abs()).next_up(),
+                )?
+            };
+            if scale != 0. || absolute_strain != 0. {
+                let magnitude = if scale == 0. { 0. } else { scale.next_up() };
+                absolute_strain = viscous_value((absolute_strain + magnitude).next_up())?;
+            }
+            if dof.mass > 0.0 {
+                let root = dof.mass.sqrt().next_down();
+                alpha[i] = upper(divide(dof.coefficient.abs(), root)?)?;
+                alpha_sum = upper(alpha_sum + alpha[i])?;
+            }
+        }
+        out.strain = strain;
+        out.dissipation = out.roundoff.square(weight, strain, false)?;
+        // T = sum |c_i u_i| bounds cancellation inside a strain and in its
+        // force-work contributions. W*T^2 also covers the sensitivity of the
+        // stored strain, unlike the small signed final u.Ku or W*strain^2.
+        out.work_scale = upper(out.roundoff.square(weight, absolute_strain, true)?)?;
+        if trace != 0.0 {
+            out.trace_work = out
+                .roundoff
+                .product(trace, state.viscous_product(weight, strain)?)?;
+        }
+        for (i, dof) in dofs.iter().enumerate() {
+            let speed = state.velocity[dof.axis][dof.index];
+            if dof.mass == 0.0 && !SOLID && speed == 0.0 {
+                continue;
+            }
+            let value = state.strain_product(multiply(weight, dof.coefficient)?, strain)?;
+            out.force[i] = value;
+            if dof.mass > 0.0 {
+                out.bound[i] = upper(multiply(upper(multiply(weight, alpha[i])?)?, alpha_sum)?)?;
+            } else if speed != 0.0 {
+                out.bound[i] = out.roundoff.product(speed, value)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// At most one strain for each axis at a point.
+type Strains = [Option<Strain>; 3];
+
+// Points evaluated together. This bounds the scratch to 4 MB on any grid.
+const STRAIN_BATCH: usize = 4096;
 
 pub(crate) struct MaterialViscosityWorkspace {
     grid: GridGeometry,
@@ -302,86 +442,47 @@ impl MaterialViscosityWorkspace {
         trace: f64,
         offsets: Option<&[f64; 4]>,
     ) -> Result<f64, VoxelMaterialError> {
-        if weight == 0.0 {
-            return Ok(0.);
+        let response = Response::new::<SOLID>(state, dofs, weight, trace, offsets)?;
+        self.add_response::<SOLID>(state, dofs, &response)?;
+        Ok(response.strain)
+    }
+
+    /// Add the parts of one strain to the shared fields and totals. These
+    /// sums round, so every caller must keep a fixed order of the strains.
+    fn add_response<const SOLID: bool>(
+        &mut self,
+        state: &VoxelMaterialState,
+        dofs: &[Dof],
+        response: &Response,
+    ) -> Result<(), VoxelMaterialError> {
+        if response.empty {
+            return Ok(());
         }
-        let mut strain = trace;
-        let mut absolute_strain = trace.abs();
-        let mut alpha = [0.0; 4];
-        let mut alpha_sum = 0.0;
-        for (i, dof) in dofs.iter().enumerate() {
-            let stored = state.velocity[dof.axis][dof.index];
-            let offset = offsets.map_or(0., |v| v[i]);
-            if dof.mass == 0.0 && stored == 0.0 && offset == 0.0 {
-                continue;
-            }
-            let speed = if offset == 0. {
-                stored
-            } else {
-                state.viscous_sum(stored + offset)?
-            };
-            let term = state.strain_product(dof.coefficient, speed)?;
-            strain = viscous_value(strain + term)?;
-            let scale = if offset == 0. {
-                term.abs()
-            } else {
-                state.strain_product(
-                    dof.coefficient.abs(),
-                    (stored.abs() + offset.abs()).next_up(),
-                )?
-            };
-            if scale != 0. || absolute_strain != 0. {
-                let magnitude = if scale == 0. { 0. } else { scale.next_up() };
-                absolute_strain = viscous_value((absolute_strain + magnitude).next_up())?;
-            }
-            if dof.mass > 0.0 {
-                let root = dof.mass.sqrt().next_down();
-                alpha[i] = upper(divide(dof.coefficient.abs(), root)?)?;
-                alpha_sum = upper(alpha_sum + alpha[i])?;
-            }
-        }
-        self.dissipation =
-            checked(self.dissipation + self.power_roundoff.square(weight, strain, false)?)?;
-        // T = sum |c_i u_i| bounds cancellation inside a strain and in its
-        // force-work contributions. W*T^2 also covers the sensitivity of the
-        // stored strain, unlike the small signed final u.Ku or W*strain^2.
-        self.strain_work_scale = upper(
-            self.strain_work_scale
-                + upper(self.power_roundoff.square(weight, absolute_strain, true)?)?,
-        )?;
-        if trace != 0.0 {
-            let work = self
-                .power_roundoff
-                .product(trace, state.viscous_product(weight, strain)?)?;
-            self.prescribed_power = checked(self.prescribed_power + work)?;
+        self.power_roundoff.absorb(response.roundoff)?;
+        self.dissipation = checked(self.dissipation + response.dissipation)?;
+        self.strain_work_scale = upper(self.strain_work_scale + response.work_scale)?;
+        if response.trace_work != 0.0 {
+            self.prescribed_power = checked(self.prescribed_power + response.trace_work)?;
         }
         for (i, dof) in dofs.iter().enumerate() {
+            let (d, k, value) = (dof.axis, dof.index, response.force[i]);
             if dof.mass == 0.0 {
-                let speed = state.velocity[dof.axis][dof.index];
-                if SOLID || speed != 0.0 {
-                    let value = state.strain_product(multiply(weight, dof.coefficient)?, strain)?;
-                    if SOLID {
-                        // A fixed sample can carry a force even at zero
-                        // velocity. Record the same transpose that would
-                        // have acted on a free mass, without applying it.
-                        let total = &mut self.constrained_solid_shear_n[dof.axis];
-                        *total = state.viscous_sum(*total + value)?;
-                    }
-                    if speed != 0.0 {
-                        self.prescribed_power = checked(
-                            self.prescribed_power + self.power_roundoff.product(speed, value)?,
-                        )?;
-                    }
+                if SOLID {
+                    // A fixed sample can carry a force even at zero
+                    // velocity. Record the same transpose that would
+                    // have acted on a free mass, without applying it.
+                    let total = &mut self.constrained_solid_shear_n[d];
+                    *total = state.viscous_sum(*total + value)?;
+                }
+                if state.velocity[d][k] != 0.0 {
+                    self.prescribed_power = checked(self.prescribed_power + response.bound[i])?;
                 }
                 continue;
             }
-            let value = state.strain_product(multiply(weight, dof.coefficient)?, strain)?;
-            self.ku[dof.axis][dof.index] = viscous_value(self.ku[dof.axis][dof.index] + value)?;
-            let bound = upper(multiply(upper(multiply(weight, alpha[i])?)?, alpha_sum)?)?;
-            self.row_bound[dof.axis][dof.index] =
-                upper(self.row_bound[dof.axis][dof.index] + bound)?;
+            self.ku[d][k] = viscous_value(self.ku[d][k] + value)?;
+            self.row_bound[d][k] = upper(self.row_bound[d][k] + response.bound[i])?;
         }
-        Ok(strain)
+        Ok(())
     }
     fn assemble(
         &mut self,
@@ -469,6 +570,149 @@ impl MaterialViscosityWorkspace {
         self.assemble_bulk_with_wall(state, region, None, cancelled)
     }
 
+    /// Find the strains of each point in parallel. Add them in the order of
+    /// the points, so the result does not depend on the thread count.
+    fn apply_strains(
+        &mut self,
+        state: &VoxelMaterialState,
+        moving: Option<super::moving::Walls<'_>>,
+        dims: [usize; 3],
+        cancelled: &mut impl FnMut() -> bool,
+        find: impl Fn(&Self, [usize; 3], &mut Strains) -> Result<(), VoxelMaterialError> + Sync,
+    ) -> Result<(), VoxelMaterialError> {
+        let count = dims.into_iter().product::<usize>();
+        let mut batch = Vec::new();
+        batch
+            .try_reserve_exact(count.min(STRAIN_BATCH))
+            .map_err(|_| VoxelMaterialError::AllocationFailed)?;
+        batch.resize(count.min(STRAIN_BATCH), [None; 3]);
+        for first in (0..count).step_by(STRAIN_BATCH) {
+            if cancelled() {
+                return Err(VoxelMaterialError::Cancelled);
+            }
+            let used = &mut batch[..(count - first).min(STRAIN_BATCH)];
+            let this = &*self;
+            crate::parallel::try_for_each_costly_chunk_mut(used, 128, |start, points| {
+                for (i, rows) in points.iter_mut().enumerate() {
+                    let i = first + start + i;
+                    let p = [i % dims[0], i / dims[0] % dims[1], i / (dims[0] * dims[1])];
+                    *rows = [None; 3];
+                    find(this, p, rows)?;
+                }
+                Ok::<(), VoxelMaterialError>(())
+            })?;
+            for row in used.iter().flatten().flatten() {
+                if let (Some(wall), true) = (moving, row.wall) {
+                    let pair = [row.dofs[0], row.dofs[1]];
+                    self.rigid_normal(state, wall, &pair, row.weight)?;
+                } else {
+                    self.add_response::<false>(state, &row.dofs[..row.len], &row.response)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn normal_strains(
+        &self,
+        state: &VoxelMaterialState,
+        region: Region,
+        moving: bool,
+        p: [usize; 3],
+        rows: &mut Strains,
+    ) -> Result<(), VoxelMaterialError> {
+        if region.covered(p) || state.solid_cell(p) {
+            return Ok(());
+        }
+        let h = self.grid.spacing();
+        let cell = self.grid.cell_unchecked(p);
+        let mu = checked(self.bulk_viscosity(state, cell))?;
+        for (d, row) in rows.iter_mut().enumerate() {
+            let mut hi = p;
+            hi[d] += 1;
+            let a = divide(1.0, h[d])?;
+            let mut dofs = [EMPTY; 4];
+            dofs[0] = region.sample(state, d, p, -a)?;
+            dofs[1] = region.sample(state, d, hi, a)?;
+            let volume = state.wet_volume(cell);
+            let weight = multiply(2.0, multiply(mu, volume)?)?;
+            let wall = moving && dofs[..2].iter().any(|sample| sample.mass == 0.);
+            *row = Some(Strain::new(state, dofs, 2, weight, wall)?);
+        }
+        Ok(())
+    }
+
+    fn shear_strain(
+        &self,
+        state: &VoxelMaterialState,
+        region: Region,
+        (a, b): (usize, usize),
+        p: [usize; 3],
+    ) -> Result<Option<Strain>, VoxelMaterialError> {
+        let n = self.grid.counts();
+        let h = self.grid.spacing();
+        if !state.periodic.active_face(a, p[a], n[a]) || !state.periodic.active_face(b, p[b], n[b])
+        {
+            return Ok(None);
+        }
+        let previous_a = state.periodic.previous(a, p[a], n[a]);
+        let previous_b = state.periodic.previous(b, p[b], n[b]);
+        let mut cells = [p; 4];
+        cells[1][a] = previous_a;
+        cells[2][b] = previous_b;
+        cells[3][a] = previous_a;
+        cells[3][b] = previous_b;
+        if cells
+            .into_iter()
+            .any(|p| region.covered(p) || state.solid_cell(p))
+        {
+            return Ok(None);
+        }
+        // On cut cells take the harmonic mean of integrated
+        // coefficients. Each contribution then vanishes with
+        // the volume supporting its strain sample.
+        let cut = state.cut_cell_geometry();
+        let mut mu = [0.0; 4];
+        for (coefficient, cell) in mu.iter_mut().zip(cells) {
+            let i = self.grid.cell_unchecked(cell);
+            let viscosity = self.bulk_viscosity(state, i);
+            *coefficient = match cut {
+                Some(g) => multiply(viscosity, g.fluid_volumes()[i])?,
+                None => viscosity,
+            };
+        }
+        let minimum = mu.iter().copied().fold(f64::INFINITY, f64::min);
+        let harmonic = if minimum == 0.0 {
+            0.0
+        } else {
+            let mut denominator = 0.0;
+            for x in mu {
+                denominator = checked(denominator + divide(minimum, x)?)?;
+            }
+            multiply(minimum, divide(4.0, denominator)?)?
+        };
+        let mut pa = p;
+        pa[b] = previous_b;
+        let mut pb = p;
+        pb[a] = previous_a;
+        let ca = divide(1.0, h[b])?;
+        let cb = divide(1.0, h[a])?;
+        let mut dofs = [EMPTY; 4];
+        dofs[0] = region.sample(state, a, pa, -ca)?;
+        dofs[1] = region.sample(state, a, p, ca)?;
+        dofs[2] = region.sample(state, b, pb, -cb)?;
+        dofs[3] = region.sample(state, b, p, cb)?;
+        let weight = if cut.is_some() {
+            if dofs.iter().any(|dof| dof.mass == 0.0) {
+                return Ok(None);
+            }
+            harmonic
+        } else {
+            multiply(harmonic, self.grid.cell_volume())?
+        };
+        Strain::new(state, dofs, 4, weight, false).map(Some)
+    }
+
     fn assemble_bulk_with_wall(
         &mut self,
         state: &VoxelMaterialState,
@@ -490,114 +734,17 @@ impl MaterialViscosityWorkspace {
             return self.assemble_developed(state, axis, cancelled);
         }
         let n = self.grid.counts();
-        let h = self.grid.spacing();
-        let v = self.grid.cell_volume();
-        for k in 0..n[2] {
-            if cancelled() {
-                return Err(VoxelMaterialError::Cancelled);
-            }
-            for j in 0..n[1] {
-                for i in 0..n[0] {
-                    let p = [i, j, k];
-                    if region.covered(p) || state.solid_cell(p) {
-                        continue;
-                    }
-                    let mu = checked(self.bulk_viscosity(state, self.grid.cell_unchecked(p)))?;
-                    for d in 0..3 {
-                        let mut hi = p;
-                        hi[d] += 1;
-                        let a = divide(1.0, h[d])?;
-                        let dofs = [
-                            region.sample(state, d, p, -a)?,
-                            region.sample(state, d, hi, a)?,
-                        ];
-                        let volume = state.wet_volume(self.grid.cell_unchecked(p));
-                        let weight = multiply(2.0, multiply(mu, volume)?)?;
-                        if let Some(wall) = moving
-                            && dofs.iter().any(|sample| sample.mass == 0.)
-                        {
-                            self.rigid_normal(state, wall, &dofs, weight)?;
-                        } else {
-                            self.strain(state, &dofs, weight)?;
-                        }
-                    }
-                }
-            }
-        }
+        self.apply_strains(state, moving, n, cancelled, |this, p, rows| {
+            this.normal_strains(state, region, moving.is_some(), p, rows)
+        })?;
         for (a, b) in [(0, 1), (0, 2), (1, 2)] {
             let mut dims = n;
             dims[a] += 1;
             dims[b] += 1;
-            for k in 0..dims[2] {
-                if cancelled() {
-                    return Err(VoxelMaterialError::Cancelled);
-                }
-                for j in 0..dims[1] {
-                    for i in 0..dims[0] {
-                        let p = [i, j, k];
-                        if !state.periodic.active_face(a, p[a], n[a])
-                            || !state.periodic.active_face(b, p[b], n[b])
-                        {
-                            continue;
-                        }
-                        let previous_a = state.periodic.previous(a, p[a], n[a]);
-                        let previous_b = state.periodic.previous(b, p[b], n[b]);
-                        let mut cells = [p; 4];
-                        cells[1][a] = previous_a;
-                        cells[2][b] = previous_b;
-                        cells[3][a] = previous_a;
-                        cells[3][b] = previous_b;
-                        if cells
-                            .into_iter()
-                            .any(|p| region.covered(p) || state.solid_cell(p))
-                        {
-                            continue;
-                        }
-                        // On cut cells take the harmonic mean of integrated
-                        // coefficients. Each contribution then vanishes with
-                        // the volume supporting its strain sample.
-                        let cut = state.cut_cell_geometry();
-                        let mut mu = [0.0; 4];
-                        for (coefficient, cell) in mu.iter_mut().zip(cells) {
-                            let i = self.grid.cell_unchecked(cell);
-                            let viscosity = self.bulk_viscosity(state, i);
-                            *coefficient = match cut {
-                                Some(g) => multiply(viscosity, g.fluid_volumes()[i])?,
-                                None => viscosity,
-                            };
-                        }
-                        let minimum = mu.iter().copied().fold(f64::INFINITY, f64::min);
-                        let harmonic = if minimum == 0.0 {
-                            0.0
-                        } else {
-                            let mut denominator = 0.0;
-                            for x in mu {
-                                denominator = checked(denominator + divide(minimum, x)?)?;
-                            }
-                            multiply(minimum, divide(4.0, denominator)?)?
-                        };
-                        let mut pa = p;
-                        pa[b] = previous_b;
-                        let mut pb = p;
-                        pb[a] = previous_a;
-                        let ca = divide(1.0, h[b])?;
-                        let cb = divide(1.0, h[a])?;
-                        let mut dofs = [EMPTY; 4];
-                        dofs[0] = region.sample(state, a, pa, -ca)?;
-                        dofs[1] = region.sample(state, a, p, ca)?;
-                        dofs[2] = region.sample(state, b, pb, -cb)?;
-                        dofs[3] = region.sample(state, b, p, cb)?;
-                        if cut.is_some() {
-                            if dofs.iter().any(|dof| dof.mass == 0.0) {
-                                continue;
-                            }
-                            self.strain(state, &dofs, harmonic)?;
-                        } else {
-                            self.strain(state, &dofs, multiply(harmonic, v)?)?;
-                        }
-                    }
-                }
-            }
+            self.apply_strains(state, None, dims, cancelled, |this, p, rows| {
+                rows[0] = this.shear_strain(state, region, (a, b), p)?;
+                Ok(())
+            })?;
         }
         Ok(())
     }

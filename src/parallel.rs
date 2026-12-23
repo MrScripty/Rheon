@@ -54,6 +54,24 @@ pub(crate) fn try_for_each_chunk_mut<T: Send, E: Send>(
     operation(0, values)
 }
 
+/// Like [try_for_each_chunk_mut] for items that each cost far more than a
+/// scheduler handoff, such as a cut cell. The caller sets the chunk size.
+pub(crate) fn try_for_each_costly_chunk_mut<T: Send, E: Send>(
+    values: &mut [T],
+    chunk: usize,
+    operation: impl Fn(usize, &mut [T]) -> Result<(), E> + Send + Sync,
+) -> Result<(), E> {
+    #[cfg(feature = "parallel")]
+    if values.len() > chunk && rayon::current_num_threads() > 1 {
+        return values
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .try_for_each(|(i, values)| operation(i * chunk, values));
+    }
+    let _ = chunk;
+    operation(0, values)
+}
+
 #[cfg(feature = "parallel")]
 fn minimum_parallel_values(stage: CalculationStage) -> usize {
     // Neighbor searches do substantially more work per item than grid vector
