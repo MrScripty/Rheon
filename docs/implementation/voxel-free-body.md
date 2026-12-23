@@ -87,23 +87,59 @@ had at the start.
 
 | Voxels per axis | 16 | 24 | 32 | 48 |
 | --- | --- | --- | --- | --- |
-| Both pressures act on the body | 4.8% | 5.2% | 4.6% | 5.8% |
+| Current solver | 6.7% | 1.4% | 2.7% | 1.8% |
+| Without the momentum of blocked faces | 4.8% | 5.2% | 4.6% | 5.9% |
 | Second pressure only | 16.6% | 19.6% | 20.9% | 22.1% |
 
-The solver used the second row up to commit 81120d94. An asymmetric body
+A wall sets the speed on the grid faces that it blocks. The water there had
+brought its own momentum. The current solver passes the difference to the open
+faces around the blocked one. Before, it was lost, up to commit 713b889d. At
+16 voxels that loss partly cancelled another error.
+
+If the same body keeps its speed instead, the reported impulse and the momentum
+that the water gains differ by 8.4%, 5.9%, 5.4% and 4.6%. Before, they differed
+by 6.5%, 13.1%, 10.0% and 11.7%.
+
+The solver used the last row up to commit 81120d94. An asymmetric body
 then turned too slowly once under way, by about half in this case. The
 [unit tests](../../src/voxel_material/step/rigid/load/tests.rs) cover 16 voxels.
 
 The example raft completed 4 s at 20, 24, 28 and 32 voxels/m. Its end walls
 start on grid planes at all four. The sphere completed 3 s at 24.
 
+## Resolution of a hull
+
+The example hull is 0.1 m high and floats about 0.04 m deep. Its off-centre
+load capsizes it. The table gives the angle it has turned.
+
+| Voxels/m | 24 | 32 | 48 |
+| --- | --- | --- | --- |
+| Voxels of draft | 1.0 | 1.3 | 1.9 |
+| After 0.1 s | 0.26 rad | 0.26 rad | 0.25 rad |
+| After 0.25 s | 0.92 rad | 0.83 rad | 0.76 rad |
+| After 0.5 s | 2.48 rad | 1.92 rad | 1.58 rad |
+
+None of the three is converged. Half the time step changes the angle after
+0.3 s by less than 1%, so the voxel size causes the difference. One short
+step from rest shows a part of it. The impulse of the water gives the added
+mass of the hull at 0.5 m water depth, without gravity.
+
+| Voxels/m | 24 | 32 | 48 | 64 | 96 | 128 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Heave, kg | 2.16 | 2.06 | 2.02 | 2.05 | 2.01 | 2.02 |
+| Sway, kg | 0.25 | 0.46 | 0.37 | 0.36 | 0.36 | 0.37 |
+| Roll, 1e-4 kg m² | 2.37 | 2.24 | 2.59 | 2.88 | 2.79 | 3.06 |
+
+Heave is within 7% on all grids. Sway needs 48 voxels/m. Roll is 15 to 27%
+too low up to 48 compared with 128 voxels/m, where it still changes.
+
 ## Limits
 
 - **Sharp hulls are slow.** A V-shaped hull with a pointed bow completed 24
   of 24 combinations of pose and resolution over 0.5 s, at about 0.02 million
-  cells per second with eight runs sharing 24 threads. Runs at 24 and 32
-  voxels/m differ by up to 7 mm in position and 6% in roll rate, so 24 is not
-  converged.
+  cells per second with eight runs sharing 24 threads.
+- **Small hulls roll too fast.** See [below](#resolution-of-a-hull). Compare
+  at least two grids. The roll inertia still changes at five voxels of draft.
 - Next to an edge that a wall sweeps past, up to 1/256 of a voxel of water or
   air per step may be assigned to the wrong side. Larger crossings, such as a
   plate moving by more than its thickness, take a shorter step.
@@ -118,12 +154,13 @@ start on grid planes at all four. The sphere completed 3 s at 24.
 - The pose is first order in time and drag acts explicitly. Use short steps
   for a very light body in a viscous fluid.
 - Body and water together do not keep their momentum exactly, as the table
-  above shows. The error does not shrink from 16 to 48 voxels. Transport loses
-  momentum on grid faces that a wall closes or blocks. Both pressure solves add
-  errors that partly cancel it.
+  above shows. The error shrinks on finer grids, but slowly and not at every
+  refinement. The rest comes from both pressure solves. They use the open area
+  of a face, but transport uses the volume beside it.
 - One body and no contact with walls.
-- `CudaMultigrid` moves only the pressure iterations to the GPU. Cutting,
-  transport and viscosity still run on the CPU. With 8 CPU threads, whole
+- `CudaMultigrid` moves the pressure iterations to the GPU, and
+  `MovingCutTank::enable_cuda_viscosity` the viscosity between free faces.
+  Cutting, transport and wall friction still run on the CPU. With 8 CPU threads, whole
   steps of the raft and hull at 64 to 96 voxels/m took about 15 to 25% less
   time on a busy machine. The Jacobi backend `Cuda`
   does not support split voxels.

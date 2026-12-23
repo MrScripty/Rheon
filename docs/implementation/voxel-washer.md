@@ -54,4 +54,9 @@ particular machine.
 With 6 CPU threads and an RTX 5090 Laptop on a busy machine, the runs took
 8 and 26 minutes, or 0.02 to 0.03 million voxels per second. A profile at 64
 voxels/m puts most of the time into cutting the moving mesh, wall friction and
-the two pressure solves. Only the pressure iterations use the GPU.
+the two pressure solves. Only the pressure iterations used the GPU.
+
+The argument `cuda` instead of `cuda-mg` also assembles the bulk viscosity on
+the GPU. At 128 voxels/m (about 420,000 voxels) with 8 CPU threads, five steps
+then took 8.5 instead of 9.4 s, the median of three runs each. The printed
+results were identical.
