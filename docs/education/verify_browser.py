@@ -128,6 +128,9 @@ def exercise_browser(base_url, render_pdf=False, artifact_dir=None):
         mobile.wait_for_selector('#metrics dd')
         require(mobile.evaluate('document.documentElement.scrollWidth <= innerWidth+1'),
                 'Mobile laboratory has horizontal overflow')
+        # Cheapest stage first: a broken native hub is refused in seconds, not after
+        # the long lesson traversals.
+        native = qualify_native(page, mobile, load, check_errors, metadata(HERE.parents[1]), base_url)
         teaching = qualify_teaching(page, mobile, load, check_errors,
                                    artifact_dir=Path(artifact_dir)/'teaching-evidence' if render_pdf and artifact_dir is not None else None)
         transport = qualify_transport(page, mobile, load, check_errors,
@@ -136,7 +139,6 @@ def exercise_browser(base_url, render_pdf=False, artifact_dir=None):
                                     artifact_dir=Path(artifact_dir)/'timestep-evidence' if render_pdf and artifact_dir is not None else None)
         flow = qualify_flow(page, mobile, load, check_errors,
                             artifact_dir=Path(artifact_dir)/'flow-evidence' if render_pdf and artifact_dir is not None else None)
-        native = qualify_native(page, mobile, load, check_errors, metadata(HERE.parents[1]), base_url)
         obstacle = qualify_obstacle(page, mobile, load, check_errors)
         obstacle_flow = qualify_obstacle_flow(page, mobile, load, check_errors)
         packet_dir = Path(artifact_dir)/'aligned-strain-packet' if artifact_dir is not None else HERE/'_site/aligned-strain-packet'

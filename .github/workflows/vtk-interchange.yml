@@ -29,6 +29,11 @@ on:
       - '.github/workflows/vtk-interchange.yml'
 permissions:
   contents: read
+# A newer push supersedes an unfinished pull request run. Every other run has its
+# own group, so runs on main are neither cancelled nor dropped from the queue.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 jobs:
   vtk-reader-roundtrip:
     runs-on: ubuntu-latest
