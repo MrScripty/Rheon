@@ -119,6 +119,9 @@ pub struct MovingTransportReport {
     pub momentum_iterations: usize,
     /// Maximum discrepancy between dual mass change and net mass inflow in kg.
     pub dual_mass_error_kg: f64,
+    /// Momentum of the fluid that a wall took up because no open face was
+    /// near enough to receive it. Not part of the reported loads.
+    pub wall_momentum_kg_m_s: [f64; 3],
 }
 
 /// Bound the whole path, including a rotation with coincident endpoints.
