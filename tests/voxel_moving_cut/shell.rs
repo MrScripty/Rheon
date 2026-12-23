@@ -412,8 +412,10 @@ fn reentrant_tip_repartitions_and_balances_relative_flux_in_every_control() {
             assert!(part.pressure_pa.unwrap().is_finite());
         }
     }
-    assert_eq!(most, 4);
-    assert!(connected_flux > 1e-8);
+    // The water around the tip forms two pockets, whatever number of boxes
+    // describes them. An internal opening still joins them in some poses.
+    assert_eq!(most, 2);
+    assert!(connected_flux > 1e-8, "{connected_flux}");
 }
 
 #[test]

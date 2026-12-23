@@ -2,8 +2,8 @@
 //! moves through the dry core of an upright prism is the only exception.
 mod crossing;
 use super::{
-    Axis, Bounds, Budget, CutCellGeometry, Error, FragmentLayout, ROUND, Result, Scale, Source,
-    Split, connectivity, piece::Piece, shell::Section,
+    Axis, Bounds, Budget, CutCellGeometry, Error, FragmentLayout, MAX_PARTS, ROUND, Result, Scale,
+    Source, Split, connectivity, piece::Piece, shell::Section,
 };
 use crate::cut_cell::{coordinate, swept::BodyMotion};
 pub(super) use crossing::Passage;
@@ -256,21 +256,26 @@ impl Separator {
     }
 }
 
-/// Prefer one box per pocket. It has the fewest patches to integrate.
+/// Two boxes have the fewest patches to integrate. Otherwise join small
+/// boxes into pockets. That costs far less than a search for three or four
+/// boxes, which often fails, so the search comes last.
 fn divide(sections: &[Section<'_>], cell: usize, path: Option<&Passage>) -> Result<Partition> {
-    let simple = match path {
-        None if sections.len() == 1 => connectivity::partition(sections, cell),
-        _ => connectivity::interval(sections, cell, path),
-    };
-    match simple {
-        Ok((boxes, count)) => {
+    let boxes = |limit| {
+        connectivity::choose(sections, cell, limit, path).map(|(boxes, count)| {
             let mut all = [Bounds::CELL; MAX_BOXES];
             all[..count].copy_from_slice(&boxes[..count]);
-            Ok(Partition::separate(all, count))
-        }
-        Err(Error::UnresolvedCell { .. }) => connectivity::groups::choose(sections, cell, path),
-        Err(err) => Err(err),
+            Partition::separate(all, count)
+        })
+    };
+    let unresolved = |r: &Result<Partition>| matches!(r, Err(Error::UnresolvedCell { .. }));
+    let mut result = boxes(2);
+    if unresolved(&result) {
+        result = connectivity::groups::choose(sections, cell, path);
     }
+    if unresolved(&result) {
+        result = boxes(MAX_PARTS);
+    }
+    result
 }
 
 /// A plate entering a cell can create a pocket behind it. Centering the
