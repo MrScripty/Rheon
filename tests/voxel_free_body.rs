@@ -608,3 +608,26 @@ fn cuda_viscosity_turns_a_hull_in_oil_like_the_cpu() {
         }
     }
 }
+
+#[cfg(feature = "parallel")]
+#[test]
+fn cutting_solids_does_not_depend_on_the_number_of_threads() {
+    use rheon::CutCellGeometry;
+
+    let grid = GridGeometry::new([64; 3], [1. / 64.; 3], [0.; 3]).unwrap();
+    // Each triangle of the slab covers far more cells than one of the ball.
+    let slab = block([0.052, 0.061, 0.053], [0.948, 0.347, 0.951]);
+    let ball = sphere([0.5, 0.67, 0.5], 0.213, 24);
+    let run = |threads, limit| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| CutCellGeometry::from_closed_bodies(&grid, &[&slab, &ball], limit))
+    };
+    let one = run(1, 1 << 30).unwrap();
+    assert!(one == run(5, 1 << 30).unwrap());
+    let small = 6 << 20;
+    let error = run(1, small).unwrap_err();
+    assert_eq!(error, run(5, small).unwrap_err());
+}

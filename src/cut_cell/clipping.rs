@@ -12,6 +12,8 @@ type Result<T> = std::result::Result<T, CutCellError>;
 // convex triangle. No allocation in the clipping loop.
 const MAX_VERTICES: usize = 3 + 6;
 pub(super) const MAX_CLIPPED_PARTS: usize = 8_000_000;
+/// Triangles with more parts are clipped on the calling thread.
+const MAX_HELD_PARTS: usize = 512;
 
 pub(super) struct Patch<'a> {
     pub points: &'a [Point],
@@ -89,13 +91,8 @@ pub(super) fn rasterize<R: Send>(
     find: impl Fn([usize; 3], Patch<'_>) -> R + Sync,
     mut emit: impl FnMut(R) -> Result<()>,
 ) -> Result<()> {
-    let room = *work;
-    in_order_by(
-        2,
-        work,
-        mesh.triangles().len(),
-        &mut || false,
-        |_, i| {
+    let clip =
+        |i: usize, work: &mut usize, emit: &mut dyn FnMut([usize; 3], Patch<'_>) -> Result<()>| {
             let [a, mut b, mut c] = mesh.triangles()[i].map(|i| scale.lattice(mesh.vertices()[i]));
             let n = cross(sub(b, a), sub(c, a));
             if reversed {
@@ -106,18 +103,34 @@ pub(super) fn rasterize<R: Send>(
                 poly.push(p)?;
             }
             let normal = if reversed { n.map(|v| -v) } else { n };
-            let mut left = room;
+            poly.split(0, [0; 3], normal, work, &mut |p, patch| emit(p, patch))
+        };
+    in_order_by(
+        2,
+        work,
+        mesh.triangles().len(),
+        &mut || false,
+        |_, i| {
+            // The caller limits work and memory only in `emit`. Bound what
+            // the threads can hold until then.
             let mut found = Vec::new();
-            poly.split(0, [0; 3], normal, &mut left, &mut |p, patch| {
+            let mut left = MAX_HELD_PARTS;
+            let result = clip(i, &mut left, &mut |p, patch| {
                 found
                     .try_reserve(1)
                     .map_err(|_| CutCellError::AllocationFailed)?;
                 found.push(find(p, patch));
                 Ok(())
-            })?;
-            Ok((found, room - left))
+            });
+            match result {
+                Err(CutCellError::RasterizationLimit) => Ok(None),
+                result => result.map(|()| Some((found, MAX_HELD_PARTS - left))),
+            }
         },
-        |work, _, (found, parts)| {
+        |work, i, held| {
+            let Some((found, parts)) = held else {
+                return clip(i, work, &mut |p, patch| emit(find(p, patch)));
+            };
             *work = work
                 .checked_sub(parts)
                 .ok_or(CutCellError::RasterizationLimit)?;
