@@ -3,6 +3,7 @@
 use super::{
     Axis, Error, MovingTransportReport, State, Sweep, TransportWorkspace, checked, roundoff,
 };
+use crate::voxel_material::moving::fragments::Budget;
 use crate::voxel_material::ordered::in_order;
 use crate::voxel_material::transport::{MomentumFluxes, adjacent_cell, face_side};
 
@@ -113,8 +114,23 @@ impl Dual<'_> {
         weights: &[f64],
         values: &[f64],
     ) -> Result<f64, Error> {
+        let (delta, _) = self.received(i, p, initial, weights, values)?;
+        transported_speed(initial[i], delta, weights[i].abs())
+    }
+
+    /// Momentum in kg m/s that the incoming fluid adds relative to the
+    /// initial speed of this control, and its mass in kg.
+    fn received(
+        &self,
+        i: usize,
+        p: Point,
+        initial: &[f64],
+        weights: &[f64],
+        values: &[f64],
+    ) -> Result<(f64, f64), Error> {
         let u = initial[i];
         let mut delta = 0.;
+        let mut incoming = 0.;
         self.visit(p, |a, upper, mass| {
             if mass <= 0. {
                 return;
@@ -147,8 +163,9 @@ impl Dual<'_> {
                 )
             };
             delta += mass * (speed - u);
+            incoming += mass;
         })?;
-        transported_speed(u, delta, weights[i].abs())
+        Ok((delta, incoming))
     }
 }
 
@@ -165,6 +182,69 @@ fn transported_speed(old: f64, impulse: f64, mass: f64) -> Result<f64, Error> {
     checked(speed)
 }
 
+/// Momentum in kg m/s of a control whose face the wall blocks.
+struct Excess {
+    face: usize,
+    momentum: f64,
+    /// Fluid that carries it in kg.
+    mass: f64,
+}
+
+/// The wall sets the speed on a blocked face, but the fluid there still has
+/// the momentum it carried in. Pass the difference to the open faces around
+/// it. They change by no more than the speed the wall took away. A wall
+/// without enough fluid nearby keeps the rest. Returns that momentum.
+fn hand_over(next: &mut State, a: Axis, excess: &[Excess]) -> Result<f64, Error> {
+    let d = a.index();
+    let dims = next.geometry().face_counts(a);
+    let n = next.geometry().counts()[d];
+    let mut kept = 0.;
+    for item in excess {
+        let p = position(dims, item.face);
+        let mut open = [(0, 0.); 6];
+        let mut total = 0.;
+        for (k, slot) in open.iter_mut().enumerate() {
+            let (b, high) = (k / 2, k % 2 == 1);
+            let length = if b == d { n } else { dims[b] };
+            let mut q = p;
+            q[b] = if high {
+                if p[b] + 1 < length {
+                    p[b] + 1
+                } else if next.periodic.0[b] {
+                    0
+                } else {
+                    continue;
+                }
+            } else if p[b] > 0 {
+                p[b] - 1
+            } else if next.periodic.0[b] {
+                length - 1
+            } else {
+                continue;
+            };
+            if next.interior_face(a, q) {
+                let mass = dual_mass(next, a, q);
+                *slot = (next.geometry().face_unchecked(a, q), mass);
+                total += mass;
+            }
+        }
+        let share = if total < item.mass {
+            total / item.mass
+        } else {
+            1.
+        };
+        if total > 0. {
+            let change = share * item.momentum / total;
+            for (face, _) in open.into_iter().filter(|&(_, mass)| mass > 0.) {
+                let u = &mut next.velocity[d][face];
+                *u = transported_speed(*u, change, 1.)?;
+            }
+        }
+        kept += (1. - share) * item.momentum;
+    }
+    checked(kept)
+}
+
 impl TransportWorkspace {
     pub(super) fn sweep_momentum(
         &mut self,
@@ -172,10 +252,13 @@ impl TransportWorkspace {
         next: &mut State,
         sweep: &mut Sweep<'_>,
         report: &mut MovingTransportReport,
+        memory: &mut Budget,
         mut cancel: impl FnMut() -> bool,
     ) -> Result<(), Error> {
         let grid = state.geometry();
         let cut = state.cut_cell_geometry().ok_or(Error::GeometryMismatch)?;
+        let end = next.cut_cell_geometry().ok_or(Error::GeometryMismatch)?;
+        let end = end.clone(); // shares the geometry
         for a in Axis::ALL {
             let d = a.index();
             let dims = grid.face_counts(a);
@@ -287,6 +370,43 @@ impl TransportWorkspace {
                     Ok(())
                 },
             )?;
+            let values = &next.velocity[d];
+            let mut excess = Vec::new();
+            in_order(
+                &mut excess,
+                weights_len,
+                &mut cancel,
+                |_, i| {
+                    let p = position(dims, i);
+                    if !state.periodic.active_face(d, p[d], n) || next.face_active(a, p) {
+                        return Ok(None);
+                    }
+                    let (momentum, mass) = if weights[i] == 0. {
+                        let (momentum, incoming) = dual.received(i, p, initial, weights, values)?;
+                        (momentum, dual_mass(state, a, p) + incoming)
+                    } else {
+                        let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
+                        let speed = sweep.momentum_wall.get(end.face_body(a, i))?.speed(d, x)?;
+                        let mass = dual_mass(next, a, p);
+                        (mass * (values[i] - speed), mass)
+                    };
+                    Ok((checked(momentum)? != 0.).then_some(Excess {
+                        face: i,
+                        momentum,
+                        mass,
+                    }))
+                },
+                |excess, _, item| {
+                    if let Some(item) = item {
+                        excess.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                        excess.push(item);
+                    }
+                    Ok(())
+                },
+            )?;
+            let used = memory.used;
+            memory.charge(excess.capacity() * size_of::<Excess>())?;
+            memory.used = used;
             // A just-covered face participates up to the end of transport,
             // then becomes a closed sample for the endpoint operator.
             in_order(
@@ -313,6 +433,7 @@ impl TransportWorkspace {
                     Ok(())
                 },
             )?;
+            report.wall_momentum_kg_m_s[d] = hand_over(next, a, &excess)?;
             state.periodic.copy_seam(grid, a, initial);
             state.periodic.copy_seam(grid, a, &mut next.velocity[d]);
         }

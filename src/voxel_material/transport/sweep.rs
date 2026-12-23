@@ -78,7 +78,7 @@ impl TransportWorkspace {
             &mut report,
             &mut cancel,
         )?;
-        self.sweep_momentum(state, next, &mut sweep, &mut report, cancel)?;
+        self.sweep_momentum(state, next, &mut sweep, &mut report, &mut memory, cancel)?;
         self.sweep_exchange(state, next, &sweep, &mut report)?;
         Ok(report)
     }
