@@ -157,13 +157,13 @@ pub(in crate::cut_cell::fragments) fn choose(
     let mut pockets: [[usize; 2]; MAX_PARTS] = [[0; 2]; MAX_PARTS];
     let mut count = 0;
     let mut part: [Option<usize>; MAX_BOXES] = [None; MAX_BOXES];
-    for i in 0..n {
+    for (i, slot) in part.iter_mut().enumerate().take(n) {
         let node = tree.nodes[i];
         if !node.proven || !node.wet[..poses].iter().all(|&w| w) {
             continue;
         }
         let k = key(i);
-        part[i] = match pockets[..count].iter().position(|&p| p == k) {
+        *slot = match pockets[..count].iter().position(|&p| p == k) {
             Some(j) => Some(j),
             None => {
                 if count == MAX_PARTS {
@@ -210,9 +210,8 @@ pub(in crate::cut_cell::fragments) fn choose(
         whole.assign(0, 0, false);
         return Ok(whole);
     }
-    for i in 0..n {
-        let node = tree.nodes[i];
-        result.assign(i, part[i].unwrap_or(0), node.proven);
+    for (i, (part, node)) in part.iter().zip(&tree.nodes).enumerate().take(n) {
+        result.assign(i, part.unwrap_or(0), node.proven);
     }
     result.parts = count;
     Ok(result)
