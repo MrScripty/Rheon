@@ -1,4 +1,4 @@
-// Aggregation V-cycle for the integrated voxel operator. See
+// Aggregation multigrid for the integrated voxel operator. See
 // src/pressure/multigrid.rs for the matching CPU transfer and smoothing rules.
 #pragma once
 
@@ -6,6 +6,10 @@ namespace mg {
 constexpr double damping = 2.0 / 3.0;
 constexpr double correction = 1.6;
 constexpr int coarse_sweeps = 16;
+// Every level costs a few kernel launches, and a W-cycle doubles their number
+// from each level to the next. It pays off from about this many cells of the
+// finest grid per visit of the coarsest level.
+constexpr int cells_per_visit = 20000;
 
 struct Level {
     int nx, ny, nz, n;
@@ -245,6 +249,35 @@ struct Hierarchy {
         return code;
     }
 
+    // Improve x on one level, starting from its first smoothing sweep. The
+    // result is in work.
+    int descend(cudaStream_t stream, int i) const {
+        const Level& a = level[i];
+        if (i == last) {
+            coarsest<<<1, a.n, 0, stream>>>(a);
+            return cudaGetLastError();
+        }
+        const Level& b = level[i+1];
+        for (int visit = 0; visit < visits(i); ++visit) {
+            apply<<<blocks(a.n), block_size, 0, stream>>>(a, a.x, a.work, -1);
+            if (int failure = cudaGetLastError()) return failure;
+            aggregate<false><<<blocks(b.n), block_size, 0, stream>>>(a, b);
+            if (int failure = cudaGetLastError()) return failure;
+            if (int failure = descend(stream, i + 1)) return failure;
+            prolong<<<blocks(a.n), block_size, 0, stream>>>(a, b);
+            if (int failure = cudaGetLastError()) return failure;
+        }
+        post_smooth<<<blocks(a.n), block_size, 0, stream>>>(a, i == 0);
+        return cudaGetLastError();
+    }
+
+    // A V-cycle on small grids and a W-cycle on large ones. Do not mix them.
+    // The CPU version explains why the cycle can become indefinite when a
+    // level with two visits lies above one with a single visit.
+    int visits(int i) const {
+        return i > 0 && (level[0].n >> last) >= cells_per_visit ? 2 : 1;
+    }
+
     int cycle(cudaStream_t stream, int gauge) const {
         const Level& first = level[0];
         // Reuse the Krylov product for temporary partial sums and A*x.
@@ -257,24 +290,7 @@ struct Hierarchy {
         }
         initial_smooth<<<nblocks, block_size, 0, stream>>>(first);
         int code = cudaGetLastError();
-        for (int i = 0; !code && i < last; ++i) {
-            const Level& a = level[i];
-            const Level& b = level[i+1];
-            apply<<<blocks(a.n), block_size, 0, stream>>>(a, a.x, a.work, -1);
-            if (int failure = cudaGetLastError()) return failure;
-            aggregate<false><<<blocks(b.n), block_size, 0, stream>>>(a, b);
-            code = cudaGetLastError();
-        }
-        if (code) return code;
-        coarsest<<<1, level[last].n, 0, stream>>>(level[last]);
-        code = cudaGetLastError();
-        for (int i = last - 1; !code && i >= 0; --i) {
-            const Level& a = level[i];
-            prolong<<<blocks(a.n), block_size, 0, stream>>>(a, level[i+1]);
-            if (int failure = cudaGetLastError()) return failure;
-            post_smooth<<<blocks(a.n), block_size, 0, stream>>>(a, i == 0);
-            code = cudaGetLastError();
-        }
+        if (!code) code = descend(stream, 0);
         if (code) return code;
         transpose_lift<<<nblocks, block_size, 0, stream>>>(first, gauge);
         return cudaGetLastError();
