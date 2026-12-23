@@ -214,12 +214,24 @@ fn multipart_pressures_and_worst_control_divergence_match_the_unreduced_graph() 
         }
         close(elim.scaled_residual(&collapse(&residual), DT), peak);
 
+        // The device receives the same correction as explicit columns.
+        let mut columns = LowRank::default();
+        elim.columns(&mut columns).unwrap();
+        let mut constant = [0.; MAC];
+        columns.add(&[3.7; MAC], &mut constant);
+        assert_eq!(constant, [0.; MAC]);
+
         // Probe every column and solve the reduced MAC system.
         for j in 0..MAC {
             let mut unit = [0.; MAC];
             unit[j] = 1.;
             let mut col: Vec<_> = mac.iter().map(|r| r[j]).collect();
+            let mut same = col.clone();
             elim.subtract(&unit, &mut col).unwrap();
+            columns.add(&unit, &mut same);
+            for (&a, &b) in same.iter().zip(&col) {
+                close(a, b);
+            }
             for (r, v) in mac.iter_mut().zip(col) {
                 r[j] = v;
             }

@@ -93,8 +93,23 @@ impl CudaPressure {
                 } else {
                     operator.cuda_stencil(lower, &mut self.dirichlet)?
                 };
+                let correction = if multigrid {
+                    operator.low_rank()?
+                } else {
+                    None
+                };
                 self.device
-                    .begin_with_reference(stencil, initial, gauge.filter(|_| multigrid))
+                    .begin_with_correction(
+                        stencil,
+                        correction.as_ref().map(|c| rheon_cuda::Correction {
+                            ends: &c.ends,
+                            signs: &c.signs,
+                            cells: &c.cells,
+                            weights: &c.weights,
+                        }),
+                        initial,
+                        gauge.filter(|_| multigrid),
+                    )
                     .map_err(|e| recurrence_error(e, 0))
             },
             cancelled,

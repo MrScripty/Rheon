@@ -10,7 +10,7 @@ let step = tank.step_free_body_up_to(0.005, &mut body, |_, _| ForceTorque::defau
 println!("{:?} {:?}", body.center_m, step.pressure.force_n);
 ```
 
-Use a CPU or multigrid pressure backend and a tank from
+Use the `Cpu`, `Multigrid` or `CudaMultigrid` pressure backend and a tank from
 `new_with_fragmented_shell`. `FreeBody` accepts any positive mass,
 symmetric inertia tensor and centre of mass, for example for a ballasted
 hull. Set `free_translation` and `free_rotation` to guide the motion
@@ -77,7 +77,12 @@ start on grid planes at all four. The sphere completed 3 s at 24.
   Prescribed motion with `step_bodies` has no such adjustment.
 - The pose is first order in time and drag acts explicitly. Use short steps
   for a very light body in a viscous fluid.
-- One body, no contact with walls, and CPU pressure only.
+- One body and no contact with walls.
+- `CudaMultigrid` moves only the pressure iterations to the GPU. Cutting,
+  transport and viscosity still run on the CPU. With 8 CPU threads, whole
+  steps of the raft and hull at 64 to 96 voxels/m took about 15 to 25% less
+  time on a busy machine. The Jacobi backend `Cuda`
+  does not support split voxels.
 - On 16 threads of a 24-thread CPU the raft example advances about 0.28
   million cells per second at 64 voxels/m, and the hull about 0.1 million at
   32 voxels/m. These are short runs on a mostly idle machine. The results do

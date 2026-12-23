@@ -58,7 +58,7 @@ impl PressureBackend {
     }
 
     /// Persistent numerical device arrays only. Excludes driver, CUDA and
-    /// cuBLAS overhead. Available for planning on a CPU-only host.
+    /// cuBLAS overhead, and the sparse correction for split voxels. Available for planning on a CPU-only host.
     pub fn device_array_bytes(self, grid: &GridGeometry) -> Result<usize, VoxelMaterialError> {
         if !self.is_cuda() {
             return Ok(0);
@@ -183,6 +183,16 @@ impl PressureSolver {
                     ))
                 }
             }
+        }
+    }
+
+    /// Whether the solver can add a sparse correction to the MAC graph.
+    fn supports_elimination(&self) -> bool {
+        match self {
+            Self::Cpu(_) => true,
+            Self::Channel(_) => false,
+            #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+            Self::Cuda(_, backend) => backend.is_multigrid(),
         }
     }
 

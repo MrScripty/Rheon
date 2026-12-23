@@ -289,6 +289,14 @@ fn verify_gradient(
 }
 
 #[test]
+#[ignore = "requires the cuda feature and a CUDA device"]
+fn cuda_split_pressure_resolves_both_fluid_potentials() {
+    for pose in [19, 20] {
+        gradient(pose, PressureBackend::CudaMultigrid);
+    }
+}
+
+#[test]
 fn split_pressure_resolves_both_fluid_potentials_and_the_open_partition_link() {
     for backend in [PressureBackend::Cpu, PressureBackend::Multigrid] {
         gradient(20, backend);

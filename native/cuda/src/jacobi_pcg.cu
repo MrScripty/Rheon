@@ -29,6 +29,7 @@ __device__ inline void add_edge(double& value, const double* input, double cente
 }
 
 #include "multigrid.cuh"
+#include "correction.cuh"
 
 struct Pcg {
     Pcg(int device, int nx, int ny, int count)
@@ -52,6 +53,7 @@ struct Pcg {
     double rz = 0.0;
     mg::Hierarchy hierarchy;
     int gauge = -1;
+    lowrank::Correction correction;
     mg::Level finest() const {
         return {nx, ny, count / (nx * ny), count, stencil,
                 residual(), preconditioned(), product()};
@@ -173,12 +175,21 @@ extern "C" int rheon_cuda_pcg_start(Pcg* p, const double* const* fields, const d
     return precondition(*p, true);
 }
 
+// Without columns only the first count is read.
+extern "C" int rheon_cuda_pcg_correct(Pcg* p, const int* counts, const int* const* integers,
+                                      const double* const* reals) {
+    DeviceScope scope(p->device);
+    if (scope.status) return scope.status;
+    return finish(*p, p->correction.upload(p->stream, counts, integers, reals));
+}
+
 extern "C" int rheon_cuda_pcg_advance(Pcg* p, double* norm) {
     DeviceScope scope(p->device);
     if (scope.status) return scope.status;
     mg::apply<<<blocks(p->count), block_size, 0, p->stream>>>(
         p->finest(), p->direction(), p->product(), p->gauge);
     int code = cudaGetLastError();
+    if (!code) code = p->correction.add(p->stream, p->direction(), p->product(), p->gauge);
     if (code) return finish(*p, code);
     double curvature = 0.0;
     code = blas_code(cublasDdot(p->blas, p->count, p->direction(), 1, p->product(), 1, &curvature));

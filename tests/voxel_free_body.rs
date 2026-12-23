@@ -75,6 +75,16 @@ fn sphere(center: [f64; 3], radius: f64, n: usize) -> CollisionMesh {
 }
 
 fn tank(n: u64, mesh: &CollisionMesh, materials: MaterialPair, level: f64) -> MovingCutTank {
+    tank_on(PressureBackend::Multigrid, n, mesh, materials, level)
+}
+
+fn tank_on(
+    backend: PressureBackend,
+    n: u64,
+    mesh: &CollisionMesh,
+    materials: MaterialPair,
+    level: f64,
+) -> MovingCutTank {
     let grid = GridGeometry::new([n; 3], [1. / n as f64; 3], [0.; 3]).unwrap();
     let mut tank = MovingCutTank::new_with_fragmented_shell(
         grid.clone(),
@@ -82,7 +92,7 @@ fn tank(n: u64, mesh: &CollisionMesh, materials: MaterialPair, level: f64) -> Mo
         &vec![1.; grid.cell_len()],
         config(),
         VoxelMaterialPhysics::default(),
-        PressureBackend::Multigrid,
+        backend,
         mesh,
     )
     .unwrap();
@@ -517,4 +527,35 @@ fn a_sharp_tilted_hull_can_move() {
         );
     }
     assert!(body.velocity_m_s[1] < 0.);
+}
+
+#[test]
+#[ignore = "requires the cuda feature and a CUDA device"]
+fn cuda_moves_a_sharp_hull_like_the_cpu() {
+    // Split voxels and the coupled body both correct the pressure graph.
+    let mesh = hull([0.5, 0.52, 0.5], 0.2);
+    let run = |backend| {
+        let mut body = FreeBody::uniform(&mesh, 400.).unwrap();
+        let mut tank = tank_on(backend, 32, &mesh, MaterialPair::water_air(), 0.5);
+        for _ in 0..4 {
+            tank.step_free_body_up_to(1. / 128., &mut body, none, |_| false)
+                .unwrap();
+        }
+        assert!(tank.fragments().count() > 0);
+        (body, tank)
+    };
+    let (a, host) = run(PressureBackend::Multigrid);
+    let (b, device) = run(PressureBackend::CudaMultigrid);
+    let near = |x: [f64; 3], y: [f64; 3], limit: f64| {
+        for (x, y) in x.into_iter().zip(y) {
+            assert!((x - y).abs() < limit, "{x} and {y}");
+        }
+    };
+    near(a.center_m, b.center_m, 1e-9);
+    near(a.velocity_m_s, b.velocity_m_s, 1e-7);
+    near(a.angular_velocity_rad_s, b.angular_velocity_rad_s, 1e-6);
+    let fractions = [&host, &device].map(|t| t.state().liquid_fraction());
+    for (x, y) in fractions[0].iter().zip(fractions[1]) {
+        assert!((x - y).abs() < 1e-6, "{x} and {y}");
+    }
 }

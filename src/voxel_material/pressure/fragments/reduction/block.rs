@@ -88,7 +88,7 @@ impl Block {
         Ok(())
     }
 
-    fn column(&self, j: usize) -> &[f64] {
+    pub(super) fn column(&self, j: usize) -> &[f64] {
         &self.columns[j * self.width..(j + 1) * self.width]
     }
 

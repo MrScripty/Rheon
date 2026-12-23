@@ -13,6 +13,11 @@ mod tests;
 use super::coupling::{Motion, PartColumns};
 use super::graph::{Graph, Panel, Row};
 use super::{Budget, Error, MAX_PARTS, Parts, checked, divide, multiply, sum};
+#[cfg(any(
+    test,
+    all(feature = "cuda", target_os = "linux", target_arch = "x86_64")
+))]
+use crate::operator::LowRank;
 use crate::operator::{OperatorError, PressureElimination};
 use crate::voxel_material::sum_checked;
 
@@ -285,6 +290,20 @@ impl PressureElimination for Elimination<'_> {
                 block
                     .subtract(j, value, out)
                     .map_err(|_| OperatorError::ArithmeticFailure)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        test,
+        all(feature = "cuda", target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn columns(&self, out: &mut LowRank) -> Result<(), OperatorError> {
+        for block in &self.blocks {
+            for j in 0..block.size {
+                let column = block.pairs.iter().copied();
+                out.push(-1., column.zip(block.column(j).iter().copied()))?;
             }
         }
         Ok(())

@@ -67,6 +67,82 @@ struct PreparedBox<'a> {
 pub(crate) trait PressureElimination: Sync {
     fn subtract(&self, pressure: &[f64], out: &mut [f64]) -> Result<(), OperatorError>;
     fn scaled_residual(&self, residual: &[f64], dt: f64) -> f64;
+    /// Append the same correction as signed columns.
+    #[cfg(any(
+        test,
+        all(feature = "cuda", target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn columns(&self, out: &mut LowRank) -> Result<(), OperatorError>;
+}
+
+/// A sparse symmetric correction, the sum of sign·c·cᵀ over its columns.
+/// Each entry stands for w·(x[a] − x[b]), or w·x[a] without a second cell.
+/// Differences keep the effect of a constant pressure exactly zero.
+#[cfg(any(
+    test,
+    all(feature = "cuda", target_os = "linux", target_arch = "x86_64")
+))]
+#[derive(Default)]
+pub(crate) struct LowRank {
+    /// End of the entries of each column.
+    pub ends: Vec<usize>,
+    pub signs: Vec<f64>,
+    pub cells: Vec<[u32; 2]>,
+    pub weights: Vec<f64>,
+}
+
+#[cfg(any(
+    test,
+    all(feature = "cuda", target_os = "linux", target_arch = "x86_64")
+))]
+impl LowRank {
+    pub(crate) const NONE: u32 = u32::MAX;
+
+    /// Entries with zero weight are left out.
+    pub(crate) fn push(
+        &mut self,
+        sign: f64,
+        entries: impl Iterator<Item = ([usize; 2], f64)>,
+    ) -> Result<(), OperatorError> {
+        let full = |_| OperatorError::ArithmeticFailure;
+        for (cells, w) in entries.filter(|&(_, w)| w != 0.) {
+            if !w.is_finite() {
+                return Err(OperatorError::ArithmeticFailure);
+            }
+            let id = |cell| match cell {
+                usize::MAX => Ok(Self::NONE),
+                cell => u32::try_from(cell).map_err(full),
+            };
+            self.cells
+                .try_reserve(1)
+                .map_err(|_| OperatorError::ArithmeticFailure)?;
+            self.weights
+                .try_reserve(1)
+                .map_err(|_| OperatorError::ArithmeticFailure)?;
+            self.cells.push([id(cells[0])?, id(cells[1])?]);
+            self.weights.push(w);
+        }
+        self.ends.push(self.cells.len());
+        self.signs.push(sign);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add(&self, x: &[f64], out: &mut [f64]) {
+        let at = |i: u32| if i == Self::NONE { 0. } else { x[i as usize] };
+        let mut start = 0;
+        for (&end, sign) in self.ends.iter().zip(&self.signs) {
+            let column = || self.cells[start..end].iter().zip(&self.weights[start..end]);
+            let value: f64 = column().map(|(&[a, b], w)| w * (at(a) - at(b))).sum();
+            for (&[a, b], w) in column() {
+                out[a as usize] += sign * w * value;
+                if b != Self::NONE {
+                    out[b as usize] -= sign * w * value;
+                }
+            }
+            start = end;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -433,11 +509,26 @@ impl<'a> PressureOperator<'a> {
         lower: [&'s mut [f64]; 3],
         dirichlet: &'s mut [f64],
     ) -> Result<rheon_cuda::Stencil<'s>, OperatorError> {
+        if self.low_rank()?.is_some() {
+            return Err(OperatorError::InvalidPressureDomain);
+        }
         self.pack_cuda_stencil(lower, dirichlet, self.has_gauge())
     }
 
+    /// The part of the operator that the packed stencil leaves out.
+    #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn low_rank(&self) -> Result<Option<LowRank>, OperatorError> {
+        let Some(update) = self.prepared_box.as_ref().and_then(|p| p.elimination) else {
+            return Ok(None);
+        };
+        let mut out = LowRank::default();
+        update.columns(&mut out)?;
+        Ok(Some(out))
+    }
+
     /// The multigrid cycle operates on the compatible full Laplacian. The device
-    /// eliminates the selected reference only in the Krylov recurrence.
+    /// eliminates the selected reference only in the Krylov recurrence. It
+    /// also needs [Self::low_rank].
     #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn cuda_multigrid_stencil<'s>(
         &'s self,
@@ -454,13 +545,6 @@ impl<'a> PressureOperator<'a> {
         dirichlet: &'s mut [f64],
         eliminate_origin: bool,
     ) -> Result<rheon_cuda::Stencil<'s>, OperatorError> {
-        if self
-            .prepared_box
-            .as_ref()
-            .is_some_and(|p| p.elimination.is_some())
-        {
-            return Err(OperatorError::InvalidPressureDomain);
-        }
         let diagonal = self.prepared_diagonal()?;
         let counts = self.grid.counts();
         if counts.contains(&1) {

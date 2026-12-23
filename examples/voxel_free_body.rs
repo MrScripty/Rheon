@@ -134,8 +134,12 @@ fn hull(center: [f64; 3], roll: f64) -> Result<CollisionMesh, Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let [case, cells, seconds] = args.as_slice() else {
-        return Err("expected ball, raft or hull, cells per metre and seconds".into());
+    let (args, backend) = match args.as_slice() {
+        [args @ .., last] if last == "cuda-mg" => (args, PressureBackend::CudaMultigrid),
+        args => (args, PressureBackend::Multigrid),
+    };
+    let [case, cells, seconds] = args else {
+        return Err("expected ball, raft or hull, cells per metre, seconds and [cuda-mg]".into());
     };
     let n = cells.parse::<u64>()?;
     let seconds = seconds.parse::<f64>()?;
@@ -164,7 +168,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             memory_limit: 4 << 30,
         },
         VoxelMaterialPhysics::default(),
-        PressureBackend::Multigrid,
+        backend,
         &mesh,
     )?;
     tank.initialize_liquid_half_space([0., 1., 0.], 0.5)?;

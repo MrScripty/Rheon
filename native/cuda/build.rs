@@ -14,6 +14,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=src/jacobi_pcg.cu");
     println!("cargo:rerun-if-changed=src/multigrid.cuh");
+    println!("cargo:rerun-if-changed=src/correction.cuh");
     println!("cargo:rerun-if-changed=src/cut_strain.cuh");
     println!("cargo:rerun-if-changed=src/cut_momentum.cuh");
     println!("cargo:rerun-if-changed=src/cut_phase.cuh");
