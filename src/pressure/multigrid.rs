@@ -54,6 +54,31 @@ fn visit_cells(counts: [usize; 3], mut visit: impl FnMut([usize; 3], usize)) {
     }
 }
 
+/// Set each cell from its position and index, in parallel on large levels.
+fn update_cells(
+    counts: [usize; 3],
+    values: &mut [f64],
+    update: impl Fn([usize; 3], usize, &mut f64) + Sync,
+) {
+    let result: Result<(), std::convert::Infallible> = crate::parallel::try_for_each_chunk_mut(
+        values,
+        crate::observation::CalculationStage::Jacobi,
+        2048,
+        |start, values| {
+            crate::parallel::for_each_row_mut(values, start, counts, |first, p, row| {
+                for (i, value) in row.iter_mut().enumerate() {
+                    update([p[0] + i, p[1], p[2]], first + i, value);
+                }
+                Ok(())
+            })
+        },
+    );
+    match result {
+        Ok(()) => (),
+        Err(never) => match never {},
+    }
+}
+
 fn parent(counts: [usize; 3], p: [usize; 3]) -> usize {
     index(counts, p.map(|v| v / 2))
 }
@@ -154,23 +179,27 @@ impl Multigrid {
             rhs[self.reference] = 0.0;
             rhs[self.reference] = -compensated_sum(rhs.iter().copied());
         }
+        let counts = op.geometry().counts();
         let diagonal = op.prepared_diagonal()?;
-        for ((v, &r), &d) in x.iter_mut().zip(rhs.iter()).zip(diagonal) {
-            *v = DAMPING * r / d;
+        let (residual, n) = (&*rhs, x.len());
+        if residual.len() != n || work.len() != n || diagonal.len() != n {
+            return Err(crate::OperatorError::LengthMismatch.into());
         }
+        update_cells(counts, x, |_, i, v| {
+            *v = DAMPING * residual[i] / diagonal[i]
+        });
         op.apply_full(x, work)?;
-        correct(op.geometry().counts(), rhs, work, x, &mut self.levels);
+        correct(counts, rhs, work, x, &mut self.levels);
         op.clear_solid_pressure(x);
         op.apply_full(x, work)?;
-        for (((v, &r), &a), &d) in x.iter_mut().zip(rhs.iter()).zip(work.iter()).zip(diagonal) {
-            *v += DAMPING * (r - a) / d;
-        }
+        let (residual, product) = (&*rhs, &*work);
+        update_cells(counts, x, |_, i, v| {
+            *v += DAMPING * (residual[i] - product[i]) / diagonal[i];
+        });
         if gauge {
             rhs[self.reference] = 0.0;
             let shift = x[self.reference];
-            for v in &mut *x {
-                *v -= shift;
-            }
+            update_cells(counts, x, |_, _, v| *v -= shift);
             op.clear_solid_pressure(x);
         }
         Ok(())
@@ -224,28 +253,42 @@ impl Level {
     }
 
     fn multiply(&mut self) {
-        let out = &mut self.work;
-        for ((v, row), x) in out.iter_mut().zip(&self.rows).zip(&self.x) {
-            *v = row.boundary * x;
-        }
-        Self::edges(self.counts, &self.rows, |i, j, w| {
-            let flux = w * (self.x[i] - self.x[j]);
-            out[i] += flux;
-            out[j] -= flux;
+        let (n, rows, x) = (self.counts, &self.rows, &self.x);
+        let stride = [1, n[0], n[0] * n[1]];
+        // Gather the fluxes in the order in which a serial loop over the
+        // cells would add each edge to both of its ends.
+        update_cells(n, &mut self.work, |p, i, out| {
+            let mut value = rows[i].boundary * x[i];
+            for d in [2, 1, 0] {
+                if p[d] + 1 == n[d] {
+                    let seam = i - p[d] * stride[d];
+                    value -= rows[seam].lower[d] * (x[seam] - x[i]);
+                }
+            }
+            for d in 0..3 {
+                let below = if p[d] == 0 {
+                    i + (n[d] - 1) * stride[d]
+                } else {
+                    i - stride[d]
+                };
+                value += rows[i].lower[d] * (x[i] - x[below]);
+            }
+            for d in 0..3 {
+                if p[d] + 1 < n[d] {
+                    let above = i + stride[d];
+                    value -= rows[above].lower[d] * (x[above] - x[i]);
+                }
+            }
+            *out = value;
         });
     }
 
     fn smooth(&mut self) {
         self.multiply();
-        for (((v, &r), &ax), row) in self
-            .x
-            .iter_mut()
-            .zip(&self.rhs)
-            .zip(&self.work)
-            .zip(&self.rows)
-        {
-            *v += row.relax * (r - ax);
-        }
+        let (rhs, work, rows) = (&self.rhs, &self.work, &self.rows);
+        update_cells(self.counts, &mut self.x, |_, i, v| {
+            *v += rows[i].relax * (rhs[i] - work[i]);
+        });
     }
 }
 
@@ -253,13 +296,24 @@ fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &
     let (level, rest) = levels
         .split_first_mut()
         .expect("voxel grids have at least four cells per axis");
-    level.rhs.fill(0.0);
-    visit_cells(counts, |p, i| {
-        level.rhs[parent(level.counts, p)] += rhs[i] - ax[i]
+    update_cells(level.counts, &mut level.rhs, |p, _, out| {
+        let first = p.map(|v| 2 * v);
+        let end: [usize; 3] = std::array::from_fn(|d| (first[d] + 2).min(counts[d]));
+        let mut value = 0.0;
+        for k in first[2]..end[2] {
+            for j in first[1]..end[1] {
+                for i in first[0]..end[0] {
+                    let i = index(counts, [i, j, k]);
+                    value += rhs[i] - ax[i];
+                }
+            }
+        }
+        *out = value;
     });
-    for ((v, &r), row) in level.x.iter_mut().zip(&level.rhs).zip(&level.rows) {
-        *v = row.relax * r;
-    }
+    let (coarse, rows) = (&level.rhs, &level.rows);
+    update_cells(level.counts, &mut level.x, |_, i, v| {
+        *v = rows[i].relax * coarse[i];
+    });
     if rest.is_empty() {
         // A fixed count keeps the preconditioner linear even for a singular
         // sealed box. The incoming residual lies in its compatible subspace.
@@ -271,8 +325,9 @@ fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &
         correct(level.counts, &level.rhs, &level.work, &mut level.x, rest);
         level.smooth();
     }
-    visit_cells(counts, |p, i| {
-        x[i] += CORRECTION * level.x[parent(level.counts, p)]
+    let (coarse, values) = (level.counts, &level.x);
+    update_cells(counts, x, |p, _, v| {
+        *v += CORRECTION * values[parent(coarse, p)];
     });
 }
 
@@ -322,6 +377,19 @@ mod tests {
                     *v = (i % 7) as f64 - 4.0;
                 }
                 level.multiply();
+                // Gathering must round exactly as the scattered edge loop.
+                let mut scattered = level
+                    .rows
+                    .iter()
+                    .zip(&level.x)
+                    .map(|(row, x)| row.boundary * x)
+                    .collect::<Vec<_>>();
+                Level::edges(level.counts, &level.rows, |i, j, w| {
+                    let flux = w * (level.x[i] - level.x[j]);
+                    scattered[i] += flux;
+                    scattered[j] -= flux;
+                });
+                assert_eq!(level.work, scattered);
                 let mut values = vec![0.0; n];
                 let mut expected = vec![0.0; level.rows.len()];
                 let mut product = vec![0.0; n];
@@ -356,5 +424,49 @@ mod tests {
             assert!(dot(&r, &x) > 0.0 && dot(&s, &y) > 0.0);
             assert!((dot(&r, &y) - dot(&s, &x)).abs() < 1e-12 * dot(&r, &x));
         }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn the_cycle_does_not_depend_on_the_thread_count() {
+        // The first coarse level is large enough to run in parallel.
+        let grid = GridGeometry::new([64, 64, 40], [0.1; 3], [0.0; 3]).unwrap();
+        let n = grid.cell_len();
+        let density = Axis::ALL.map(|axis| {
+            (0..grid.face_len(axis))
+                .map(|i| 1.0 + (i % 13) as f64 * 2.25)
+                .collect::<Vec<_>>()
+        });
+        let op = PressureOperator::with_periodic_face_densities(
+            &grid,
+            density.each_ref().map(Vec::as_slice),
+            PeriodicAxes([true, false, false]),
+        )
+        .unwrap();
+        let cycle = |threads| {
+            let run = || {
+                let mut weights = Axis::ALL.map(|axis| vec![0.0; grid.face_len(axis)]);
+                let mut diagonal = vec![0.0; n];
+                let prepared = op
+                    .prepare_box(weights.each_mut().map(Vec::as_mut_slice), &mut diagonal)
+                    .unwrap();
+                let mut mg = Multigrid::new(grid.counts()).unwrap();
+                mg.prepare(&prepared).unwrap();
+                assert!(mg.levels[0].rows.len() >= 16 * 1024);
+                let mut r = (0..n)
+                    .map(|i| ((i * 5) % 23) as f64 / 7.0 - 1.5)
+                    .collect::<Vec<_>>();
+                let mut x = vec![0.0; n];
+                mg.apply(&prepared, &mut r, &mut x, &mut vec![0.0; n])
+                    .unwrap();
+                x.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(run)
+        };
+        assert_eq!(cycle(1), cycle(4));
     }
 }
