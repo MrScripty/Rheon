@@ -101,13 +101,24 @@ fn restore_pressure(
     Ok(())
 }
 
+/// Each rejection names the first cell over a limit. The corrected step can
+/// fail by a hair in the next cell, and so on along a moving interface until
+/// no attempt is left. Stop following single cells after four corrections.
+fn headroom(attempt: usize) -> f64 {
+    match attempt {
+        0..=4 => 1.0,
+        5 => 0.9,
+        _ => 0.5,
+    }
+}
+
 fn retry_timestep(dt: f64, ratio: f64, attempt: usize) -> Result<f64, VoxelMaterialError> {
     // A retried predictor can change with dt. After the first correction,
     // leave room below the limit instead of repeating ulp-sized reductions.
     let scale = if attempt == 1 {
         ratio
     } else {
-        ratio.min(1.0 - 1e-6)
+        ratio.min(1.0 - 1e-6) * headroom(attempt)
     };
     let shorter = multiply(dt, scale)?.next_down();
     if !shorter.is_normal() || shorter <= 0.0 {
@@ -2174,5 +2185,10 @@ mod tests {
             retry_timestep(next, 0.9, 3).unwrap(),
             (next * 0.9).next_down()
         );
+        // Eight cells in a row that each miss the bound by 0.1%.
+        let last = (1..MAX_STEP_ATTEMPTS)
+            .try_fold(dt, |dt, attempt| retry_timestep(dt, 1. / 1.001, attempt))
+            .unwrap();
+        assert!(last < 0.23 * dt && last > 0.2 * dt, "{}", last / dt);
     }
 }

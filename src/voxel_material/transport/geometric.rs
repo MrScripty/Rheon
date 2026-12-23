@@ -458,6 +458,15 @@ fn normal(state: &State, p: [usize; 3], f: f64, visible: Visible<'_>) -> ([f64; 
     (n, wall_gradient && !resolved)
 }
 
+/// The traces that one cell gives to the faces it flows out of, as axis,
+/// face and fraction. No other cell writes these faces.
+#[derive(Default)]
+struct DonorCell {
+    faces: [(u8, usize, f64); 6],
+    count: u8,
+    wall: [f64; 3],
+}
+
 // Outgoing slabs on different axes may overlap. Limit their combined
 // correction by the available phase volume. The single momentum update
 // reserves half of each phase to bound the dual mass Courant number.
@@ -472,14 +481,12 @@ pub(super) fn reconstruct(
     mut cancel: impl FnMut() -> bool,
 ) -> Result<(), Error> {
     let grid = state.geometry();
-    let mut trial = history.trial();
-    for (cell, &f) in state.liquid_fraction().iter().enumerate() {
-        if cell % 1024 == 0 && cancel() {
-            return Err(Error::Cancelled);
-        }
+    let find = |history: &WallPlanes, cell: usize| {
+        let f = state.liquid_fraction()[cell];
         let p = coordinate(grid, cell);
+        let mut result = DonorCell::default();
         if state.solid_cell(p) {
-            continue;
+            return Ok(result);
         }
         let v = state.wet_volume(cell);
         let mut strain = [0.; 3];
@@ -558,14 +565,19 @@ pub(super) fn reconstruct(
                 limit: COURANT_LIMIT,
             });
         }
-        let plane = Interface::fit(state, p, v, f, trial.cell(cell), strain, Visible::default())?;
-        for &(d, index, high, c, weight) in &faces[..count] {
+        let wall = history.accepted(cell).map(|old| wall::Orientation {
+            old,
+            next: &mut result.wall,
+        });
+        let plane = Interface::fit(state, p, v, f, wall, strain, Visible::default())?;
+        let mut traces = [0.; 6];
+        for (trace_out, &(d, _, high, c, weight)) in traces.iter_mut().zip(&faces[..count]) {
             let trace = match &plane {
                 Some(plane) => plane.swept(d, high, c, travel)?,
                 None => f,
             };
             correction += weight * (trace - f);
-            traces[d][index] = trace;
+            *trace_out = trace;
         }
         // An incoming trace can be pure gas or pure liquid. Reserve for
         // the larger of the two sums in case the closed rates differ by
@@ -592,13 +604,17 @@ pub(super) fn reconstruct(
                 outgoing * phase + limit,
                 faces[..count]
                     .iter()
-                    .map(|&(d, index, _, c, _)| (d, c, traces[d][index])),
+                    .zip(traces)
+                    .map(|(&(d, _, _, c, _), trace)| (d, c, trace)),
             ))
         } else {
             None
         };
-        for &(d, index, ..) in &faces[..count] {
-            let trace = traces[d][index];
+        for (out, (&(d, index, ..), trace)) in result
+            .faces
+            .iter_mut()
+            .zip(faces[..count].iter().zip(traces))
+        {
             let value = if let Some(export) = &export {
                 export.trace(d, trace)
             } else if correction.abs() > limit {
@@ -609,9 +625,24 @@ pub(super) fn reconstruct(
             if !(0.0..=1.).contains(&value) {
                 return Err(Error::InvalidFraction { cell });
             }
-            traces[d][index] = value;
+            *out = (d as u8, index, value);
         }
-    }
+        result.count = count as u8;
+        Ok(result)
+    };
+    super::super::ordered::in_order(
+        &mut (&mut *traces, history),
+        grid.cell_len(),
+        &mut cancel,
+        |(_, history), cell| find(history, cell),
+        |(traces, history), cell, result| {
+            history.set_candidate(cell, result.wall);
+            for &(d, index, value) in &result.faces[..usize::from(result.count)] {
+                traces[usize::from(d)][index] = value;
+            }
+            Ok(())
+        },
+    )?;
     for axis in Axis::ALL {
         state
             .periodic
