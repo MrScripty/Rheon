@@ -124,7 +124,7 @@ pub(super) fn in_blocks<A: Send, B: Send, P: Send>(
         for (i, (a, b)) in a.iter_mut().zip(b).enumerate() {
             visit(&mut part, first + i, a, b)?;
         }
-        Ok(part)
+        Ok::<_, Error>(part)
     };
     let batch = BLOCK * BLOCKS;
     #[cfg(feature = "parallel")]
