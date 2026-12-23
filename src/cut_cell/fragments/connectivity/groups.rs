@@ -1,9 +1,9 @@
 //! Pockets whose outline is not a rectangle. Bisect the voxel until each
 //! box has a connectivity proof, then join boxes that share fluid at every
-//! pose. Walls that meet at a sharp tilted edge converge to a point, so a
-//! box at that point may never pass. At the smallest size keep it, attached
-//! to one pocket. Its openings to other pockets remain explicit links with
-//! at most the area of that box face.
+//! pose. Walls that meet at a sharp tilted edge converge to a line, so boxes
+//! along it may never pass. Keep them once they are thin, attached to one
+//! pocket. Their openings to other pockets remain explicit links with at
+//! most the area of that box face.
 use super::{Bounds, Error, ROUND, Result, Section, Walls, visible_edge};
 use crate::{
     Axis,
@@ -13,15 +13,19 @@ use crate::{
     },
 };
 
-// Fifteen bisections reach 1/32 of the voxel along each axis.
-const DEPTH: u8 = 15;
-// Without boxes to spare accept an unproven box from 1/8 of the voxel.
-const COARSEST: u8 = 9;
+// An unproven box must be this thin along two axes. It may span the voxel
+// along the third, as a sharp edge does.
+const THIN: f64 = 1. / 32.;
+// Without boxes to spare accept a wider box where walls almost touch.
+const COARSE: f64 = 1. / 8.;
+// Largest total volume that a moving edge may have crossed. A plate through
+// the voxel needs at least 1/32 at the smallest width, so it never passes.
+const CROSSED: f64 = 1. / 256.;
 
 #[derive(Clone, Copy, Default)]
 struct Node {
     bounds: Option<Bounds>,
-    depth: u8,
+    volume: f64,
     wet: [bool; 2],
     /// Connected at every pose where it holds fluid, with a path between.
     proven: bool,
@@ -38,10 +42,10 @@ struct Tree<'a, 'm> {
 }
 
 impl Tree<'_, '_> {
-    fn inspect(&self, bounds: Bounds, depth: u8) -> Result<Node> {
+    fn inspect(&self, bounds: Bounds) -> Result<Node> {
         let mut node = Node {
             bounds: Some(bounds),
-            depth,
+            volume: (0..3).map(|d| bounds.hi[d] - bounds.lo[d]).product(),
             wet: [false; 2],
             proven: true,
             crossed: false,
@@ -65,42 +69,69 @@ impl Tree<'_, '_> {
         Ok(node)
     }
 
-    fn divide(&mut self, cell: usize) -> Result<()> {
-        self.nodes[0] = self.inspect(Bounds::CELL, 0)?;
-        self.n = 1;
-        // Divide the largest unproven box first. Walls can almost touch
-        // along a whole edge, and the boxes there share one budget.
-        while let Some(i) = (0..self.n)
-            .filter(|&i| !self.nodes[i].proven && self.nodes[i].depth < DEPTH)
-            .min_by_key(|&i| self.nodes[i].depth)
-        {
-            let node = self.nodes[i];
-            if self.n == MAX_BOXES {
-                if node.depth < COARSEST {
-                    return Err(Error::UnresolvedCell { cell });
-                }
-                break;
+    /// Bisect across the axis that proves the largest volume. Along an edge
+    /// that gains nothing, so its boxes stay long and few.
+    fn bisect(&self, parent: Bounds) -> Result<[Node; 2]> {
+        let extent = |axis: Axis| parent.hi[axis.index()] - parent.lo[axis.index()];
+        let mut best: Option<(f64, f64, [Node; 2])> = None;
+        for axis in Axis::ALL {
+            if extent(axis) <= THIN {
+                continue;
             }
-            let parent = node.bounds.ok_or(Error::InvalidShell)?;
-            let axis = Axis::ALL[usize::from(node.depth) % 3];
             let d = axis.index();
             let at = 0.5 * (parent.lo[d] + parent.hi[d]);
-            let [low, high] = [0, 1].map(|side| {
+            let half = |side| {
                 let mut child = parent;
                 child.restrict(axis, at, side);
-                child
-            });
-            self.nodes[i] = self.inspect(low, node.depth + 1)?;
-            self.nodes[self.n] = self.inspect(high, node.depth + 1)?;
+                self.inspect(child)
+            };
+            let nodes = [half(0)?, half(1)?];
+            let proven = nodes.iter().filter(|n| n.proven).map(|n| n.volume).sum();
+            let length = extent(axis);
+            if best
+                .as_ref()
+                .is_none_or(|&(p, l, _)| proven > p || (proven == p && length > l))
+            {
+                best = Some((proven, length, nodes));
+            }
+        }
+        best.map(|(.., nodes)| nodes).ok_or(Error::InvalidShell)
+    }
+
+    fn divide(&mut self, cell: usize) -> Result<()> {
+        self.nodes[0] = self.inspect(Bounds::CELL)?;
+        self.n = 1;
+        let open =
+            |node: &Node, width: f64| !node.proven && !node.bounds.is_some_and(|b| thin(b, width));
+        // Divide the largest unproven box first.
+        while let Some(i) = (0..self.n)
+            .filter(|&i| open(&self.nodes[i], THIN))
+            .reduce(|a, b| {
+                if self.nodes[b].volume > self.nodes[a].volume {
+                    b
+                } else {
+                    a
+                }
+            })
+        {
+            if self.n == MAX_BOXES {
+                break;
+            }
+            let parent = self.nodes[i].bounds.ok_or(Error::InvalidShell)?;
+            let [low, high] = self.bisect(parent)?;
+            self.nodes[i] = low;
+            self.nodes[self.n] = high;
             self.n += 1;
         }
-        // A moving sharp edge always passes through some box along its line.
-        // Accept that at the smallest size only, where all boxes together
-        // hold at most 0.4% of the voxel. A plate that crosses the voxel
-        // needs 1024 such boxes and must take a shorter step.
-        if self.nodes[..self.n]
+        // Only walls that almost touch justify an unproven box. After a
+        // possible crossing the fluid may be on the other side, so allow
+        // that in thin boxes along an edge and bound their total volume.
+        let nodes = &self.nodes[..self.n];
+        let crossed = nodes.iter().filter(|n| n.crossed);
+        if nodes
             .iter()
-            .any(|n| n.crossed && n.depth < DEPTH)
+            .any(|n| open(n, if n.crossed { THIN } else { COARSE }))
+            || crossed.map(|n| n.volume).sum::<f64>() > CROSSED
         {
             return Err(Error::UnresolvedCell { cell });
         }
@@ -125,6 +156,14 @@ impl Tree<'_, '_> {
         }
         Ok(links)
     }
+}
+
+/// At most `width` along two axes.
+fn thin(bounds: Bounds, width: f64) -> bool {
+    (0..3)
+        .filter(|&d| bounds.hi[d] - bounds.lo[d] <= width)
+        .count()
+        >= 2
 }
 
 fn root(parent: &[usize; MAX_BOXES], mut i: usize) -> usize {
