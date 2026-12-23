@@ -13,6 +13,18 @@ path = "src/lib.rs"
 [lints.rust]
 unsafe_code = "forbid"
 
+# Backtraces keep file and line. Full debug info for some 180 test binaries only adds
+# build and link time.
+[profile.test]
+debug = "line-tables-only"
+
+# Exact rational oracles spend nearly all their time in these small crates.
+[profile.test.package]
+num-bigint.opt-level = 3
+num-integer.opt-level = 3
+num-rational.opt-level = 3
+num-traits.opt-level = 3
+
 [dependencies]
 # Accepted core Session context custody is portable, including the browser crate.
 sha2 = "=0.10.9"

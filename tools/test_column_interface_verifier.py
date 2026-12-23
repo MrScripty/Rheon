@@ -78,10 +78,8 @@ def verify_split_ci_budget(frozen,current):
             '    name: Feature contracts (${{ matrix.mode }})\n'
             '    runs-on: ubuntu-24.04\n'
             '    # Full ordinary desktop contracts exceeded the prior outer job budget.\n'
-            '    # Test commands, per-case bounds and all acceptance gates stay unchanged.\n'
+            '    # Per-case bounds and all acceptance gates stay unchanged.\n'
             '    timeout-minutes: 60\n'
-            '    env:\n'
-            "      CARGO_BUILD_JOBS: '1'\n"
             '    strategy:\n'
             '      fail-fast: false\n'
             '      matrix:\n'
@@ -98,8 +96,6 @@ def verify_split_ci_budget(frozen,current):
         'executable-contracts': (
             '    runs-on: ubuntu-24.04\n'
             '    timeout-minutes: 30\n'
-            '    env:\n'
-            "      CARGO_BUILD_JOBS: '1'\n"
         ),
         'core-and-executable': (
             '    name: core-and-executable\n'
@@ -116,7 +112,21 @@ def verify_split_ci_budget(frozen,current):
         require(parsed[name].split('    steps:\n',1)[0]==prefix,'runner/budget/matrix/dependencies: '+name)
     feature=[old[0],isolated_setup,
         '- name: Strict lints for selected features\n  run: |\n    cargo clippy --locked ${{ matrix.flags }} --all-targets -- -D warnings\n',
-        '- name: Contract tests for selected features\n  run: |\n    cargo test --locked ${{ matrix.flags }}\n',
+        '- name: Install pinned test runner\n'
+        '  run: |\n'
+        "    curl --fail --location --retry 3 --proto '=https' --tlsv1.2 \\\n"
+        '      https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz \\\n'
+        '      -o "$RUNNER_TEMP/cargo-nextest.tar.gz"\n'
+        '    # SHA256 of the official 0.9.154 Linux x86_64 release asset.\n'
+        '    printf \'%s  %s\\n\' 4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31 "$RUNNER_TEMP/cargo-nextest.tar.gz" | sha256sum --check --strict\n'
+        '    mkdir "$RUNNER_TEMP/cargo-nextest"\n'
+        '    tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "$RUNNER_TEMP/cargo-nextest"\n'
+        '    echo "$RUNNER_TEMP/cargo-nextest" >> "$GITHUB_PATH"\n',
+        '- name: Contract tests for selected features\n'
+        '  run: |\n'
+        '    # nextest runs tests from every binary side by side, but not doctests.\n'
+        '    cargo nextest run --locked --no-fail-fast ${{ matrix.flags }}\n'
+        '    cargo test --locked ${{ matrix.flags }} --doc\n',
         "- name: Inspect core-only dependency tree\n  if: matrix.mode == 'core-only'\n  run: |\n    cargo tree --locked --no-default-features\n"]
     common=old[:2]+[bootstrap_contracts,isolated_setup,
         '- name: Formatting\n  run: |\n    cargo fmt --all --check\n']+old[5:]
@@ -248,7 +258,9 @@ class CiBudgetContract(unittest.TestCase):
         mutations={
             'desktop':("        - mode: desktop\n          flags: --features desktop\n",''),
             'lint':(' --all-targets -- -D warnings',''),
-            'test':('cargo test --locked ${{ matrix.flags }}','cargo test --locked'),
+            'test':('cargo nextest run --locked --no-fail-fast ${{ matrix.flags }}','cargo nextest run --locked --no-fail-fast'),
+            'doctest':('cargo test --locked ${{ matrix.flags }} --doc',''),
+            'test runner digest':('4168dffaa1d4','000000000000'),
             'dependency tree':('cargo tree --locked --no-default-features','cargo tree --locked'),
             'smoke gate':("assert result['last_divergence_max'] <= 1e-5","assert True"),
             'early success':('    - executable-contracts\n',''),
