@@ -11,8 +11,9 @@ mod phase;
 mod portion;
 
 use super::{
-    BodyMotion, Bounds, CutCellGeometry, Error, Failure, Invalid, MAX_VISITS, Moment, Motion,
-    Point, ROUND, Result, Sum, SweptAperture, Triangle, Work, motion::harmonic, runs::aperture,
+    BodyMotion, Bounds, Cover, CutCellGeometry, Error, Failure, Invalid, MAX_VISITS, Moment,
+    Motion, Point, ROUND, Result, Sum, SweptAperture, Triangle, Work, motion::harmonic,
+    runs::aperture,
 };
 use crate::cut_cell::{MAX_CUT_BODIES, fragments::Patch};
 use column::Column;
@@ -73,12 +74,17 @@ impl<'a> PatchSweep<'a> {
         for (owner, &motion) in motions.iter().enumerate() {
             let path = Motion::new(old, next, owner, motion, &mut work)?;
             for other in sweep.bodies[..owner].iter().flatten() {
-                if !other.path.bounds.separate(path.bounds)
-                    && !path
-                        .cover(old, next)?
-                        .separate(&other.path.cover(old, next)?)
-                {
-                    return Err(Error::MovingGeometry(Invalid::BodyClearance));
+                if !other.path.bounds.separate(path.bounds) {
+                    // The caller bounds the memory of the same cells when it
+                    // sweeps whole faces.
+                    let find = |path: &Motion| path.touched(old, usize::MAX);
+                    Cover::certify::<Failure>(
+                        [
+                            &mut path.cover(old, next)?,
+                            &mut other.path.cover(old, next)?,
+                        ],
+                        [&|| find(&path), &|| find(&other.path)],
+                    )?;
                 }
             }
             let reverse = path.reverse_winding(old, &mut work)?;

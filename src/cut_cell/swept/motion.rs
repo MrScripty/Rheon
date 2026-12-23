@@ -148,6 +148,12 @@ impl Motion {
         Ok(a.cover.swept(&b.cover, self.bounds, self.drift))
     }
 
+    /// Cells that the solid can touch at any time during the motion.
+    pub(super) fn touched(&self, old: &CutCellGeometry, limit: usize) -> Result<super::Cells> {
+        let mesh = old.body_source(self.owner).ok_or(Invalid::InvalidShell)?;
+        Ok(super::touched(mesh, &self.scale, self.drift, limit)?)
+    }
+
     pub(super) fn new(
         old: &CutCellGeometry,
         next: &CutCellGeometry,

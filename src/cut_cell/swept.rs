@@ -19,7 +19,7 @@ use super::{
 use super::{
     coordinate,
     fragments::SweptAperture,
-    sets::{Bounds, Cover},
+    sets::{Bounds, Cells, Cover, touched},
 };
 use crate::voxel_material::VoxelMaterialError as Error;
 use motion::{Motion, Triangle};
@@ -238,7 +238,7 @@ impl MeshSweep {
         if motions.len() != old.body_count() || old.body_count() != next.body_count() {
             return Err(Failure::from(Invalid::InvalidShell).into());
         }
-        let mut owners = Vec::new();
+        let mut owners: Vec<Cover> = Vec::new();
         let mut paths = Vec::new();
         let single;
         let all = if let [one] = motions {
@@ -253,9 +253,17 @@ impl MeshSweep {
                 .map_err(Failure::from)?;
             for (owner, &desc) in motions.iter().enumerate() {
                 let motion = Motion::new(old, next, owner, desc, &mut work)?;
-                let cover = motion.cover(old, next)?;
-                if owners.iter().any(|other| !cover.separate(other)) {
-                    return Err(Failure::from(Invalid::BodyClearance).into());
+                let mut cover = motion.cover(old, next)?;
+                let room = limit - budget.used;
+                for (other, path) in owners.iter_mut().zip(&paths) {
+                    let path: &Motion = path;
+                    let before = other.allocated_bytes() + cover.allocated_bytes();
+                    Cover::certify::<Failure>(
+                        [&mut *other, &mut cover],
+                        [&|| path.touched(old, room), &|| motion.touched(old, room)],
+                    )?;
+                    let added = other.allocated_bytes() + cover.allocated_bytes() - before;
+                    budget.charge(budget.used + added).map_err(Failure::from)?;
                 }
                 owners.push(cover);
                 paths.push(motion);
@@ -293,6 +301,11 @@ impl MeshSweep {
             .map(|v| v.capacity() * size_of::<Run>())
             .sum::<usize>()
             + self.owners.capacity() * size_of::<Cover>()
+            + self
+                .owners
+                .iter()
+                .map(Cover::allocated_bytes)
+                .sum::<usize>()
     }
 
     // An initially blocked face can open at t = 0 and have no stored
