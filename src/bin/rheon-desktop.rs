@@ -209,6 +209,7 @@ impl Request {
             let method = run_sets::voxel_material::method_label(
                 spec.constituents(),
                 spec.momentum_transport(),
+                spec.geometric_interface(),
             );
             return match spec.pressure_backend() {
                 rheon::voxel_material::PressureBackend::Cpu => method.into(),
@@ -1242,6 +1243,7 @@ fn running_setup_ui(ui: &mut egui::Ui, request: &Request) {
             ui.small(run_sets::voxel_material::method_label(
                 constituents,
                 member.spec.momentum_transport(),
+                member.spec.geometric_interface(),
             ));
             ui.small(run_sets::voxel_material::pressure_backend_label(
                 voxel.spec().pressure_backend(),
@@ -1581,6 +1583,7 @@ struct App {
     voxel_wall_contact_angles: rheon::voxel_material::WallContactAngles,
     voxel_no_slip_walls: rheon::voxel_material::NoSlipWalls,
     voxel_momentum_transport: rheon::voxel_material::MomentumTransport,
+    voxel_geometric_interface: bool,
     voxel_thermal: Option<run_sets::voxel_material::ThermalSetup>,
     voxel_solid: voxel_material_setup::VoxelSolidControls,
     voxel_open: rheon::voxel_material::OpenBoundaries,
@@ -1651,6 +1654,7 @@ impl Default for App {
             voxel_wall_contact_angles: Default::default(),
             voxel_no_slip_walls: Default::default(),
             voxel_momentum_transport: Default::default(),
+            voxel_geometric_interface: false,
             voxel_thermal: None,
             voxel_solid: Default::default(),
             voxel_open: Default::default(),
@@ -2381,6 +2385,9 @@ impl App {
             match result {
                 Ok(()) => {
                     self.size = edge;
+                    // New immiscible drafts start with a sharp interface.
+                    // Loading a saved draft always restores its own method.
+                    self.voxel_geometric_interface = self.geometric_interface_admission().is_ok();
                     self.enter_voxel_draft("New voxel draft".into());
                     self.status = "Choose a material and paint the initial contents.".into();
                 }

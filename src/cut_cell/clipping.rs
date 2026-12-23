@@ -10,7 +10,7 @@ type Result<T> = std::result::Result<T, CutCellError>;
 // Each of the six bounding half-spaces can add at most one vertex to a
 // convex triangle. No allocation in the clipping loop.
 const MAX_VERTICES: usize = 3 + 6;
-const MAX_CLIPPED_PARTS: usize = 8_000_000;
+pub(super) const MAX_CLIPPED_PARTS: usize = 8_000_000;
 
 pub(super) struct Patch<'a> {
     pub points: &'a [Point],
@@ -37,8 +37,16 @@ fn dot(a: Point, b: Point) -> f64 {
 pub(super) fn integrate(
     mesh: &CollisionMesh,
     scale: &Scale,
-    mut emit: impl FnMut([usize; 3], Patch<'_>) -> Result<()>,
+    emit: impl FnMut([usize; 3], Patch<'_>) -> Result<()>,
 ) -> Result<(f64, Point)> {
+    let (signed, center) = measure(mesh, scale)?;
+    let mut work = MAX_CLIPPED_PARTS;
+    rasterize(mesh, scale, signed < 0., &mut work, emit)?;
+    // The caller also needs the winding to clip temporary fluid controls.
+    Ok((signed, center))
+}
+
+pub(super) fn measure(mesh: &CollisionMesh, scale: &Scale) -> Result<(f64, Point)> {
     // Sum signed tetrahedra about a nearby reference. For a reentrant
     // boundary the reference can lie outside or on a facet. Winding is
     // a property of the entire connected shell, never of one tetrahedron.
@@ -51,7 +59,6 @@ pub(super) fn integrate(
     let reference = total.map(|s| s.value() / mesh.vertices().len() as f64);
     let mut volume = Sum::default();
     let mut moment = [Sum::default(); 3];
-    let mut work = MAX_CLIPPED_PARTS;
     let mut magnitude = Sum::default();
     let points = |t: &[usize; 3]| t.map(|i| scale.lattice(mesh.vertices()[i]));
     for triangle in mesh.triangles() {
@@ -67,7 +74,17 @@ pub(super) fn integrate(
     if !signed.is_normal() || signed.abs() <= super::ROUND * magnitude.value() {
         return Err(CutCellError::InsufficientPrecision);
     }
-    let reversed = signed < 0.;
+    Ok((signed, moment.map(|s| s.value() / signed)))
+}
+
+pub(super) fn rasterize(
+    mesh: &CollisionMesh,
+    scale: &Scale,
+    reversed: bool,
+    work: &mut usize,
+    mut emit: impl FnMut([usize; 3], Patch<'_>) -> Result<()>,
+) -> Result<()> {
+    let points = |t: &[usize; 3]| t.map(|i| scale.lattice(mesh.vertices()[i]));
     for triangle in mesh.triangles() {
         let [a, mut b, mut c] = points(triangle);
         let n = cross(sub(b, a), sub(c, a));
@@ -79,9 +96,9 @@ pub(super) fn integrate(
             poly.push(p)?;
         }
         let normal = if reversed { n.map(|v| -v) } else { n };
-        poly.split(0, [0; 3], normal, &mut work, &mut emit)?;
+        poly.split(0, [0; 3], normal, work, &mut emit)?;
     }
-    Ok((signed.abs(), moment.map(|s| s.value() / signed)))
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

@@ -1,4 +1,4 @@
-//! RVM17, RVM19 and RVM21 carry the original mesh in every publication. A reader can
+//! RVM17, RVM19, RVM21 and RVM23 carry the original mesh in every publication. A reader can
 //! reconstruct apertures offline without opening a scene file or running CUDA.
 use super::*;
 use crate::{
@@ -13,6 +13,7 @@ const MAX_MESH: usize = MESH_HEADER + 24 * MAX_MESH_VERTICES + 12 * MAX_MESH_TRI
 const MESH: &str = "cut_mesh";
 const FORMAT: &str = "RCM1 little endian, XYZ f64 vertices and u32 triangle indices";
 const TRANSPORT: &str = "cut_transport";
+const INTERFACE_TRANSPORT: &str = "interface_transport";
 const FLAGS: &str = "method flags, phase updates, momentum updates";
 const MASS: &str = "phase_mass";
 const MASS_ORDER: &str = "fluid volume weighted, phases A then B";
@@ -115,9 +116,7 @@ pub fn voxel_material_publication_bytes_with_cut_cells(
     thermal: bool,
     open: bool,
 ) -> Result<usize, RecordingError> {
-    if cut.spanning_axis().is_some() {
-        return Err(RecordingError::Unsupported("periodic cut prism"));
-    }
+    require_recordable_cut(cut)?;
     raw_capacity(
         cut.geometry(),
         accepted,
@@ -125,6 +124,18 @@ pub fn voxel_material_publication_bytes_with_cut_cells(
         open,
         voxel_cut_mesh_len(cut.source_mesh()),
     )
+}
+
+// The current profile stores a single indexed shell. A combined BVH loses
+// per-body policy and ownership, and the decoder rejects disconnected meshes.
+pub(super) fn require_recordable_cut(cut: &CutCellGeometry) -> Result<(), RecordingError> {
+    if cut.spanning_axis().is_some() {
+        return Err(RecordingError::Unsupported("periodic cut prism"));
+    }
+    if cut.body_count() != 1 {
+        return Err(RecordingError::Unsupported("multiple cut bodies"));
+    }
+    Ok(())
 }
 
 pub(super) fn raw_capacity(
@@ -155,11 +166,16 @@ pub(super) fn flags(local: bool, viscosity: bool, momentum: bool) -> u8 {
 
 // Carry the run's backend and transport selections in the publication too.
 // A pressure gauge alone cannot distinguish CPU and CUDA implementations.
-fn step_flags(operators: u8, pressure: PressureBackend, transport: MomentumTransport) -> u8 {
+fn step_flags(
+    operators: u8,
+    pressure: PressureBackend,
+    phase: PhaseTransport,
+    momentum: MomentumTransport,
+) -> u8 {
     operators
         | (u8::from(pressure.is_cuda()) << 3)
         | (u8::from(pressure.is_multigrid()) << 4)
-        | (transport_tag(transport) << 5)
+        | (transport_tag(phase, momentum) << 5)
 }
 
 fn phase_masses(
@@ -196,38 +212,19 @@ pub(super) fn publish(
     stage: &str,
 ) -> Result<(), RecordingError> {
     let masses = phase_masses(cut, sim.state().materials(), sim.state().liquid_fraction())?;
-    let (phase, momentum) = if let Some(report) = sim.last_report() {
-        if masses != report.phase_masses {
-            return Err(RecordingError::Invalid("voxel cut phase mass"));
-        }
-        (
-            report.transport.phase_substeps,
-            report.transport.momentum_substeps,
-        )
-    } else {
-        (0, 0)
-    };
-    let mode = step_flags(
-        flags(
-            sim.uses_local_transport(),
-            sim.uses_cuda_viscosity(),
-            sim.uses_cuda_momentum(),
-        ),
-        sim.pressure_backend(),
-        sim.momentum_transport(),
-    );
+    if sim
+        .last_report()
+        .is_some_and(|report| masses != report.phase_masses)
+    {
+        return Err(RecordingError::Invalid("voxel cut phase mass"));
+    }
     fields.push(byte_field(
         MESH,
         FORMAT,
         SOLID_STAGE,
         voxel_cut_mesh_bytes(cut.source_mesh())?,
     ));
-    fields.push(byte_field(
-        TRANSPORT,
-        FLAGS,
-        stage,
-        vec![mode, phase as u8, momentum as u8],
-    ));
+    fields.push(transport_field(sim, stage)?);
     fields.push(field(
         MASS,
         "kg",
@@ -240,15 +237,80 @@ pub(super) fn publish(
     Ok(())
 }
 
+// RVM22 uses the same three-byte transport evidence as a cut publication,
+// without implying an embedded mesh. Never truncate a solver substep count.
+pub(super) fn transport_field(
+    sim: &VoxelMaterialSimulation,
+    stage: &str,
+) -> Result<RecordedField, RecordingError> {
+    let mode = step_flags(
+        flags(
+            sim.uses_local_transport(),
+            sim.uses_cuda_viscosity(),
+            sim.uses_cuda_momentum(),
+        ),
+        sim.pressure_backend(),
+        sim.phase_transport(),
+        sim.momentum_transport(),
+    );
+    let counts = sim.last_report().map_or([0, 0], |r| {
+        [r.transport.phase_substeps, r.transport.momentum_substeps]
+    });
+    let [Ok(phase), Ok(momentum)] = counts.map(u8::try_from) else {
+        return Err(RecordingError::Invalid("voxel transport substep overflow"));
+    };
+    check_counts(
+        stage == "constructor",
+        sim.phase_transport(),
+        sim.uses_local_transport(),
+        [phase, momentum],
+    )?;
+    let name = if sim.state().cut_cell_geometry().is_some() {
+        TRANSPORT
+    } else {
+        INTERFACE_TRANSPORT
+    };
+    Ok(byte_field(name, FLAGS, stage, vec![mode, phase, momentum]))
+}
+
+fn check_counts(
+    initial: bool,
+    scheme: PhaseTransport,
+    local: bool,
+    counts: [u8; 2],
+) -> Result<(), RecordingError> {
+    let valid = if initial {
+        counts == [0, 0]
+    } else if scheme == PhaseTransport::PlicWithInterfaceSubsteps {
+        // One PLIC phase interval, with up to 64 local momentum updates.
+        counts[0] == 1 && (1..=64).contains(&counts[1])
+    } else if local {
+        counts.iter().all(|n| (1..=8).contains(n))
+    } else {
+        counts == [1, 1]
+    };
+    if !valid {
+        return Err(RecordingError::Invalid("voxel transport substep counts"));
+    }
+    Ok(())
+}
+
 fn byte_data<'a>(
     step: &'a RecordedStep,
     name: &str,
     association: &str,
     stage: &str,
 ) -> Result<&'a [u8], RecordingError> {
+    let invalid = |cut_reason| {
+        RecordingError::Invalid(if name == INTERFACE_TRANSPORT {
+            "voxel interface transport field"
+        } else {
+            cut_reason
+        })
+    };
     let f = step
         .field(name)
-        .ok_or(RecordingError::Invalid("voxel cut field inventory"))?;
+        .ok_or_else(|| invalid("voxel cut field inventory"))?;
     if f.scalar_type != "u8"
         || f.units != "1"
         || f.association != association
@@ -257,7 +319,7 @@ fn byte_data<'a>(
         || f.dimensions != [f.data.len() as u64, 1, 1]
         || f.components != 1
     {
-        return Err(RecordingError::Invalid("voxel cut field schema"));
+        return Err(invalid("voxel cut field schema"));
     }
     Ok(&f.data)
 }
@@ -278,30 +340,33 @@ pub(super) fn substeps(
     m: VoxelMaterialMetadata,
 ) -> Result<Option<[u8; 2]>, RecordingError> {
     let initial = step.stage == SnapshotStage::Constructor;
+    let name = if m.cut_mesh_sha256.is_some() {
+        TRANSPORT
+    } else {
+        INTERFACE_TRANSPORT
+    };
     let data = byte_data(
         step,
-        TRANSPORT,
+        name,
         FLAGS,
         if initial { "constructor" } else { "accepted" },
     )?;
-    let valid = if initial {
-        0..=0
-    } else if m.local_transport {
-        1..=8
-    } else {
-        1..=1
-    };
     let expected = step_flags(
         flags(m.local_transport, m.cuda_viscosity, m.cuda_momentum),
         m.pressure_backend,
+        m.phase_transport,
         m.momentum_transport,
     );
-    if data.len() != 3 || data[0] != expected || !data[1..].iter().all(|v| valid.contains(v)) {
-        return Err(RecordingError::Invalid(
-            "voxel cut transport mode or substeps",
-        ));
+    if data.len() != 3 || data[0] != expected {
+        return Err(RecordingError::Invalid(if name == INTERFACE_TRANSPORT {
+            "voxel interface transport mode"
+        } else {
+            "voxel cut transport mode or substeps"
+        }));
     }
-    Ok((!initial).then(|| [data[1], data[2]]))
+    let counts = [data[1], data[2]];
+    check_counts(initial, m.phase_transport, m.local_transport, counts)?;
+    Ok((!initial).then_some(counts))
 }
 
 // Bind the run and publication before a SQLite transaction and after reading.
@@ -310,22 +375,32 @@ pub(in crate::recording) fn validate_binding(
     run: &RecordingRun,
     step: &RecordedStep,
 ) -> Result<(), RecordingError> {
-    if matches!(
+    if !is_voxel_material_solver(&run.solver) {
+        return Ok(());
+    }
+    let cut = matches!(
         run.solver.as_str(),
         VOXEL_MATERIAL_CUT_CELL_SOLVER
             | VOXEL_MATERIAL_CENTERED_CUT_SOLVER
             | VOXEL_MATERIAL_INCREMENTAL_CUT_SOLVER
-    ) {
-        let metadata = voxel_material_metadata(run)?;
-        let digest = metadata
-            .cut_mesh_sha256
-            .ok_or(RecordingError::Invalid("voxel cut mesh digest"))?;
-        mesh_field(step, digest)?;
-        substeps(step, metadata)?;
-    } else if is_voxel_material_solver(&run.solver) && step.field(MESH).is_some() {
+            | VOXEL_MATERIAL_PLIC_CUT_SOLVER
+    );
+    if !cut && (step.field(MESH).is_some() || step.field(TRANSPORT).is_some()) {
         return Err(RecordingError::Integrity(
             "cut mesh in a whole-cell voxel run",
         ));
+    }
+    if (run.solver == VOXEL_MATERIAL_PLIC_SOLVER) != step.field(INTERFACE_TRANSPORT).is_some() {
+        return Err(RecordingError::Integrity(
+            "voxel interface transport binding",
+        ));
+    }
+    if cut || run.solver == VOXEL_MATERIAL_PLIC_SOLVER {
+        let metadata = voxel_material_metadata(run)?;
+        if let Some(digest) = metadata.cut_mesh_sha256 {
+            mesh_field(step, digest)?;
+        }
+        substeps(step, metadata)?;
     }
     Ok(())
 }
@@ -356,11 +431,7 @@ pub(super) fn rebuild(
             metadata.pressure_backend,
         )
     }
-    .and_then(|minimum| {
-        minimum
-            .checked_add(metadata.momentum_transport.additional_payload(grid)?)
-            .ok_or(crate::voxel_material::VoxelMaterialError::CapacityOverflow)
-    })
+    .and_then(|minimum| metadata.with_transport_payload(minimum, grid, None, Some(&cut)))
     .map_err(|_| RecordingError::Invalid("voxel cut numerical budget"))?;
     if minimum > metadata.config.memory_limit {
         return Err(RecordingError::Invalid("voxel cut numerical budget"));

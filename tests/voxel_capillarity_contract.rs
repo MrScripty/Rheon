@@ -1,7 +1,7 @@
 use rheon::{
     Axis, GridGeometry, PressureSettings,
     voxel_material::{
-        MaterialPair, PressureBackend, VoxelMaterialConfig, VoxelMaterialError,
+        GeometricTank, MaterialPair, PressureBackend, VoxelMaterialConfig, VoxelMaterialError,
         VoxelMaterialPhysics, VoxelMaterialSimulation, VoxelMaterialStage, WallContactAngles,
     },
 };
@@ -344,6 +344,37 @@ fn check_young_laplace_pressure_jump(backend: PressureBackend) {
 }
 
 #[test]
+fn geometric_surface_tension_keeps_subnormal_water_without_a_spurious_failure() {
+    let grid = grid(12);
+    let mut water: Vec<_> = (0..grid.cell_len())
+        .map(|i| f64::from(i % 12 < 3))
+        .collect();
+    let cell = grid.cell_index([8, 6, 6]).unwrap();
+    // A trace below the representable range of a normal velocity update
+    // can remain after a mixed cell has discharged almost all its water.
+    for trace in [1e-304, f64::from_bits(1024)] {
+        water[cell] = trace;
+        let sim = VoxelMaterialSimulation::new_with_surface_tension(
+            grid.clone(),
+            MaterialPair::water_air(),
+            &water,
+            config(),
+            [false; 3],
+            WATER_AIR_TENSION,
+        )
+        .unwrap();
+        let mut run = GeometricTank::with_interface_substeps(sim).unwrap();
+        let step = run.step(1e-5, |_| false).unwrap();
+        assert_eq!(run.state().liquid_fraction()[cell], trace);
+        assert!((step.transport.phase_volumes[0] - 0.25).abs() < 1e-12);
+        assert!(
+            AXES.into_iter()
+                .all(|a| run.state().velocity(a).iter().all(|&v| v == 0.))
+        );
+    }
+}
+
+#[test]
 fn a_flat_interface_has_zero_capillary_acceleration_and_the_timestep_is_bounded() {
     let grid = grid(8);
     let fraction = (0..grid.cell_len())
@@ -419,7 +450,141 @@ fn cancellation_during_capillarity_preserves_the_accepted_state_and_phase_budget
 }
 
 #[test]
+fn capillary_curvature_preserves_repeated_planes_at_neutral_slip_ends() {
+    // An extruded circular interface has varying slope but no spanwise
+    // curvature. Using different curvature stencils on the two ends can
+    // drive spanwise velocity even though every input plane is identical.
+    let n = 16;
+    for span in 0..3 {
+        let mut counts = [n; 3];
+        counts[span] = 4;
+        let g = GridGeometry::new(counts, [1. / n as f64; 3], [0.; 3]).unwrap();
+        let [u, v] = [(span + 1) % 3, (span + 2) % 3];
+        let fractions = (0..g.cell_len())
+            .map(|id| {
+                let p = g.cell_position(coord(&g, id)).unwrap();
+                (0.5 + n as f64 * ((p[u] - 0.5).hypot(p[v] - 0.5) - 0.25)).clamp(0., 1.)
+            })
+            .collect::<Vec<_>>();
+        let mut cfg = config();
+        cfg.gravity[v] = -0.98;
+        let sim = VoxelMaterialSimulation::new_with_surface_tension(
+            g,
+            MaterialPair::water_air(),
+            &fractions,
+            cfg,
+            [false; 3],
+            24.5,
+        )
+        .unwrap();
+        let mut tank = GeometricTank::new(sim).unwrap();
+        for _ in 0..4 {
+            tank.step(0.002, |_| false).unwrap();
+            assert!(tank.state().velocity(AXES[span]).iter().all(|&w| w == 0.));
+        }
+        assert_ne!(tank.state().liquid_fraction(), fractions);
+    }
+}
+
+#[test]
+fn geometric_capillary_limit_preserves_the_forcing_clock_and_accepted_state() {
+    let grid = grid(8);
+    let f = (0..grid.cell_len())
+        .map(|i| f64::from(i % 8 < 4))
+        .collect::<Vec<_>>();
+    let field = AXES.map(|a| vec![0.; grid.face_len(a)]);
+    let sim = VoxelMaterialSimulation::new_with_surface_tension(
+        grid,
+        MaterialPair::water_air(),
+        &f,
+        config(),
+        [true; 3],
+        WATER_AIR_TENSION,
+    )
+    .unwrap();
+    let limit = sim.capillary_timestep_limit().unwrap();
+    let mut tank = GeometricTank::new(sim).unwrap();
+    assert_eq!(tank.capillary_timestep_limit(), Some(limit));
+    let result = tank.step_forced(2. * limit, field.each_ref().map(Vec::as_slice), |_| false);
+    assert!(matches!(
+        result,
+        Err(VoxelMaterialError::Courant {
+            actual: 1.,
+            limit: 0.5
+        })
+    ));
+    assert_eq!(tank.state().generation(), 0);
+    assert!(tank.last_report().is_none());
+    let r = tank
+        .step_forced(limit, field.each_ref().map(Vec::as_slice), |_| false)
+        .unwrap();
+    assert_eq!(r.step.dt, limit);
+    assert_eq!(tank.step(2. * limit, |_| false).unwrap().dt, limit);
+    assert_eq!(tank.state().liquid_fraction(), f);
+    assert!(
+        AXES.into_iter()
+            .all(|a| tank.state().velocity(a).iter().all(|&v| v == 0.))
+    );
+}
+
+#[test]
+fn geometric_wetting_responds_to_angle_and_rolls_back_after_cancelled_curvature() {
+    let g = grid(16);
+    let fractions = sphere_at(&g, [0.5, 0., 0.5]);
+    for (angle, direction) in [(60., 1.), (120., -1.)] {
+        let build = || {
+            let s = VoxelMaterialSimulation::new_with_wetting(
+                g.clone(),
+                MaterialPair::water_air(),
+                &fractions,
+                config(),
+                [true, false, true],
+                WATER_AIR_TENSION,
+                WallContactAngles([[None; 2], [Some(angle), None], [None; 2]]),
+            )
+            .unwrap();
+            GeometricTank::new(s).unwrap()
+        };
+        let mut tank = build();
+        let mut control = build();
+        let first = tank.step(0.01, |_| false).unwrap();
+        control.step(0.01, |_| false).unwrap();
+        let cancelled = tank.step(0.005, |stage| stage == VoxelMaterialStage::SurfaceTension);
+        assert!(matches!(cancelled, Err(VoxelMaterialError::Cancelled)));
+        assert_eq!(tank.state().time(), first.time);
+        assert_eq!(tank.last_report().unwrap().generation, first.generation);
+        let next = tank.step(0.01, |_| false).unwrap();
+        control.step(0.01, |_| false).unwrap();
+        let after = tank.state().liquid_fraction();
+        assert_eq!(after, control.state().liquid_fraction());
+        for a in AXES {
+            assert_eq!(tank.state().velocity(a), control.state().velocity(a));
+        }
+        let change = after
+            .iter()
+            .zip(&fractions)
+            .enumerate()
+            .filter(|(i, _)| coord(&g, *i)[1] == 0)
+            .map(|(_, (end, start))| end - start)
+            .sum::<f64>()
+            * g.cell_volume();
+        eprintln!("angle={angle} wall-layer change={change:e}");
+        assert!(change * direction > 0.);
+        assert!((next.transport.phase_volumes[0] - first.transport.phase_volumes[0]).abs() < 1e-13);
+    }
+}
+
+#[test]
 fn capillary_wave_restores_a_displaced_interface_at_the_finite_depth_frequency() {
+    wave_crossing(false);
+}
+
+#[test]
+fn geometric_capillary_wave_restores_a_displaced_interface_at_the_finite_depth_frequency() {
+    wave_crossing(true);
+}
+
+fn wave_crossing(geometric: bool) {
     use rheon::voxel_material::MaterialProperties;
     use std::f64::consts::{PI, TAU};
 
@@ -466,7 +631,7 @@ fn capillary_wave_restores_a_displaced_interface_at_the_finite_depth_frequency()
     let inertia = (liquid_density + gas_density) / (TAU * depth).tanh();
     let omega = (sigma * TAU.powi(3) / inertia).sqrt();
     let expected_crossing = PI / (2.0 * omega);
-    let mut s = VoxelMaterialSimulation::new_with_surface_tension(
+    let sim = VoxelMaterialSimulation::new_with_surface_tension(
         g,
         pair,
         &fraction,
@@ -475,23 +640,40 @@ fn capillary_wave_restores_a_displaced_interface_at_the_finite_depth_frequency()
         sigma,
     )
     .unwrap();
-    let dt = s.capillary_timestep_limit().unwrap();
-    let mut previous_mode = mode(&fraction);
-    let mut crossing = None;
-    for _ in 0..(1.25 * expected_crossing / dt).ceil() as usize {
-        let report = s.step(dt, |_| false).unwrap();
-        let current = mode(s.state().liquid_fraction());
-        if current <= 0.0 {
-            let weight = previous_mode / (previous_mode - current);
-            crossing = Some(report.interval_start + report.dt * weight);
-            break;
-        }
-        previous_mode = current;
-    }
-    let observed = crossing.expect("capillary wave must return through equilibrium");
+    let dt = sim.capillary_timestep_limit().unwrap();
+    let crossing =
+        |sample: &mut dyn FnMut() -> (rheon::voxel_material::VoxelMaterialStepReport, f64)| {
+            let mut previous = mode(&fraction);
+            for _ in 0..(1.25 * expected_crossing / dt).ceil() as usize {
+                let (report, current) = sample();
+                assert!((report.transport.phase_volumes[0] - depth * nz as f64 * dx).abs() < 1e-12);
+                if current <= 0.0 {
+                    return report.interval_start + report.dt * previous / (previous - current);
+                }
+                previous = current;
+            }
+            panic!("capillary wave must return through equilibrium")
+        };
+    let observed = if geometric {
+        let mut tank = GeometricTank::new(sim).unwrap();
+        crossing(&mut || {
+            (
+                tank.step(dt, |_| false).unwrap(),
+                mode(tank.state().liquid_fraction()),
+            )
+        })
+    } else {
+        let mut donor = sim;
+        crossing(&mut || {
+            (
+                donor.step(dt, |_| false).unwrap(),
+                mode(donor.state().liquid_fraction()),
+            )
+        })
+    };
     let relative_error = (observed / expected_crossing - 1.0).abs();
     eprintln!(
-        "capillary wave: first crossing {observed:.9} s, reference {expected_crossing:.9} s, relative error {relative_error:.6}"
+        "geometric={geometric} first crossing {observed:.9} s, reference {expected_crossing:.9} s, relative error {relative_error:.6}"
     );
     assert!(relative_error < 0.15);
 }

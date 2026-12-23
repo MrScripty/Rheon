@@ -1,0 +1,397 @@
+use super::{
+    BodyMotion, Bounds, Budget, CutCellGeometry, Invalid, Patch, Point, ROUND, Result, Scale, Sum,
+    Work,
+};
+use std::array;
+
+pub(super) fn sub(a: Point, b: Point) -> Point {
+    array::from_fn(|d| a[d] - b[d])
+}
+
+pub(super) fn cross(a: Point, b: Point) -> Point {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub(super) fn dot(a: Point, b: Point) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub(super) fn harmonic(angle: f64) -> (f64, f64) {
+    let (s, c) = (0.5 * angle).sin_cos();
+    (2. * s * c, 2. * s * s)
+}
+
+// D⁻¹(ω × D r) for a displacement in lattice coordinates. Applying
+// Rodrigues directly to lattice vectors would distort unequal spacings.
+fn scaled_spin(axis: Point, h: Point, r: Point) -> Point {
+    let u = cross(axis, array::from_fn(|d| h[d] * r[d]));
+    array::from_fn(|d| u[d] / h[d])
+}
+
+impl BodyMotion {
+    /// Seen in the initial body frame, a fixed world point travels
+    /// along R(-tθ)(r − t shift). Return its endpoint in the cell frame
+    /// and a componentwise bound on the deviation from its chord.
+    pub(in crate::cut_cell) fn inverse_chord(
+        self,
+        scale: &Scale,
+        p: [usize; 3],
+        start: Point,
+    ) -> [Point; 2] {
+        let shift: Point = array::from_fn(|d| self.displacement_m[d] / scale.h[d]);
+        let mut end = sub(start, shift);
+        let mut pad = [16. * ROUND; 3];
+        let [x, y, z] = self.rotation_rad;
+        let angle = x.hypot(y).hypot(z);
+        if angle != 0. {
+            let pivot = scale.lattice(self.pivot_m);
+            let axis = self.rotation_rad.map(|v| v / angle);
+            let spin = |v| scaled_spin(axis, scale.h, v);
+            let r = array::from_fn(|d| (p[d] as f64 - pivot[d]) + start[d]);
+            let (s, c) = harmonic(-angle);
+            let a = spin(r);
+            let b = spin(a);
+            let u = spin(shift);
+            let v = spin(u);
+            for d in 0..3 {
+                let a1 = a[d] - u[d];
+                let b1 = b[d] - v[d];
+                end[d] += s * a1 + c * b1;
+                // Twice differentiating the product gives one angular
+                // acceleration term and two identical cross terms.
+                let radius = a[d].hypot(b[d]).max(a1.hypot(b1));
+                pad[d] += angle * (angle * radius + 2. * u[d].hypot(v[d])) * 0.125;
+            }
+        }
+        [end, pad]
+    }
+
+    /// Bounds on the displacement of every material point of a box at
+    /// every time, in cell units. The displacement is affine in the start
+    /// position. Its extrema occur at corners. The second derivative
+    /// bounds the distance of each corner trajectory from its chord.
+    pub(in crate::cut_cell) fn excursion(
+        self,
+        scale: &Scale,
+        p: [usize; 3],
+        lo: Point,
+        hi: Point,
+    ) -> [Point; 2] {
+        let shift: Point = array::from_fn(|d| self.displacement_m[d] / scale.h[d]);
+        let mut min = shift.map(|v| v.min(0.));
+        let mut max = shift.map(|v| v.max(0.));
+        let [x, y, z] = self.rotation_rad;
+        let angle = x.hypot(y).hypot(z);
+        if angle != 0. {
+            min = [0.; 3];
+            max = [0.; 3];
+            let axis = self.rotation_rad.map(|x| x / angle);
+            let pivot = scale.lattice(self.pivot_m);
+            let (s, c) = harmonic(angle);
+            for mask in 0..8 {
+                let r = array::from_fn(|d| {
+                    let u = if mask & (1 << d) == 0 { lo[d] } else { hi[d] };
+                    (p[d] as f64 - pivot[d]) + u
+                });
+                let sine = scaled_spin(axis, scale.h, r);
+                let versine = scaled_spin(axis, scale.h, sine);
+                for d in 0..3 {
+                    let end = shift[d] + sine[d] * s + versine[d] * c;
+                    let pad = 0.125 * angle * angle * sine[d].hypot(versine[d]);
+                    min[d] = min[d].min(end.min(0.) - pad);
+                    max[d] = max[d].max(end.max(0.) + pad);
+                }
+            }
+        }
+        [min, max]
+    }
+}
+
+pub(super) struct Motion {
+    pub scale: Scale,
+    pub bounds: Bounds,
+    drift: Bounds,
+    owner: usize,
+    pub shift: Point,
+    pub angle: f64,
+    pivot: Point,
+    axis: Point,
+    incident: [bool; 2],
+}
+
+/// Coefficients of a lattice point's trajectory in the basis
+/// (1, sin(angle*t), 1-cos(angle*t)). All vertices share the same shift.
+#[derive(Clone, Copy)]
+pub(super) struct Vertex {
+    pub start: Point,
+    pub sine: Point,
+    pub versine: Point,
+}
+
+pub(super) struct Triangle<'a> {
+    pub vertices: [Vertex; 3],
+    pub motion: &'a Motion,
+}
+
+impl Motion {
+    pub(super) fn cover(
+        &self,
+        old: &CutCellGeometry,
+        next: &CutCellGeometry,
+    ) -> Result<super::Cover> {
+        let a = old.0.bodies.get(self.owner).ok_or(Invalid::InvalidShell)?;
+        let b = next.0.bodies.get(self.owner).ok_or(Invalid::InvalidShell)?;
+        Ok(a.cover.swept(&b.cover, self.bounds, self.drift))
+    }
+
+    pub(super) fn new(
+        old: &CutCellGeometry,
+        next: &CutCellGeometry,
+        owner: usize,
+        BodyMotion {
+            pivot_m,
+            displacement_m,
+            rotation_rad: rotation,
+        }: BodyMotion,
+        work: &mut Work<'_>,
+    ) -> Result<Self> {
+        if old.geometry() != next.geometry() {
+            return Err(Invalid::UnsupportedGrid.into());
+        }
+        let a = old.body_source(owner).ok_or(Invalid::InvalidShell)?;
+        let b = next.body_source(owner).ok_or(Invalid::InvalidShell)?;
+        if old.spanning_axis().is_some()
+            || next.spanning_axis().is_some()
+            || old.is_fragmented_shell() != next.is_fragmented_shell()
+            || (old.is_fragmented() && !old.is_fragmented_shell())
+            || (next.is_fragmented() && !next.is_fragmented_shell())
+            || (old.body_count() > 1 && a.policy() != b.policy())
+            || a.vertices().len() != b.vertices().len()
+            || a.triangles().len() != b.triangles().len()
+        {
+            return Err(Invalid::InvalidShell.into());
+        }
+        let scale = Scale::new(old.geometry())?;
+        let pivot: Point = array::from_fn(|d| (pivot_m[d] - scale.origin[d]) / scale.h[d]);
+        let shift: Point = array::from_fn(|d| displacement_m[d] / scale.h[d]);
+        let angle = rotation[0].hypot(rotation[1]).hypot(rotation[2]);
+        if !angle.is_finite() || pivot.iter().chain(&shift).any(|v| !v.is_finite()) {
+            return Err(Invalid::InsufficientPrecision.into());
+        }
+        let axis = if angle == 0. {
+            [0.; 3]
+        } else {
+            rotation.map(|x| x / angle)
+        };
+        let mut out = Self {
+            owner,
+            bounds: Bounds::EMPTY,
+            drift: Bounds::EMPTY,
+            scale,
+            pivot,
+            shift,
+            axis,
+            angle,
+            incident: [false; 2],
+        };
+        let (s, c) = harmonic(angle);
+        for (&x, &y) in a.vertices().iter().zip(b.vertices()) {
+            work.visit()?;
+            let v = out.vertex(x);
+            let target = out.scale.lattice(y);
+            for d in 0..3 {
+                if angle > 0. && (shift[d] != 0. || v.sine[d] != 0. || v.versine[d] != 0.) {
+                    out.incident[0] |= v.start[d].fract() == 0.;
+                    out.incident[1] |= target[d].fract() == 0.;
+                }
+                let end = v.start[d] + (shift[d] + v.sine[d] * s + v.versine[d] * c);
+                if !end.is_finite() {
+                    return Err(Invalid::InsufficientPrecision.into());
+                }
+                if (end - target[d]).abs() > 16. * ROUND {
+                    return Err(Invalid::InvalidShell.into());
+                }
+                if old.body_count() > 1 {
+                    // The difference from the endpoint chord is bounded
+                    // by max |x''| / 8 over unit time. Rigid translation
+                    // is affine. Bound the rotating sinusoid analytically.
+                    let pad = 0.125 * angle * angle * v.sine[d].hypot(v.versine[d]);
+                    if !pad.is_finite() {
+                        return Err(Invalid::InsufficientPrecision.into());
+                    }
+                    out.bounds.lo[d] = out.bounds.lo[d].min(v.start[d].min(target[d]) - pad);
+                    out.bounds.hi[d] = out.bounds.hi[d].max(v.start[d].max(target[d]) + pad);
+                    let delta = target[d] - v.start[d];
+                    out.drift.lo[d] = out.drift.lo[d].min(delta.min(0.) - pad);
+                    out.drift.hi[d] = out.drift.hi[d].max(delta.max(0.) + pad);
+                }
+            }
+        }
+        if old.body_count() > 1 {
+            out.bounds = out.bounds.padded(&out.scale);
+            out.drift = out.drift.padded(&out.scale);
+        }
+        for (i, j) in a.triangles().iter().zip(b.triangles()) {
+            work.visit()?;
+            if i != j {
+                return Err(Invalid::InvalidShell.into());
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn spin(&self, r: Point) -> Point {
+        scaled_spin(self.axis, self.scale.h, r)
+    }
+
+    pub(super) fn vertex(&self, x: Point) -> Vertex {
+        let start = self.scale.lattice(x);
+        let sine = self.spin(sub(start, self.pivot));
+        Vertex {
+            start,
+            sine,
+            versine: self.spin(sine),
+        }
+    }
+
+    pub(super) fn midpoint_velocity(&self, x: Point) -> Point {
+        let r = array::from_fn(|d| x[d] - self.pivot[d] - 0.5 * self.shift[d]);
+        let spin = self.spin(r);
+        array::from_fn(|d| self.shift[d] + self.angle * spin[d])
+    }
+
+    pub(super) fn reverse_winding(
+        &self,
+        old: &CutCellGeometry,
+        work: &mut Work<'_>,
+    ) -> Result<bool> {
+        let mesh = old.body_source(self.owner).ok_or(Invalid::InvalidShell)?;
+        // Determine one orientation for the entire shell. Individual
+        // tetrahedra of a nonconvex shell need not have the same sign.
+        let center = self.scale.lattice(
+            old.body_centroid_m(self.owner)
+                .ok_or(Invalid::InvalidShell)?,
+        );
+        let mut volume = Sum::default();
+        for face in mesh.triangles() {
+            work.visit()?;
+            let [a, b, c] = face.map(|i| sub(self.scale.lattice(mesh.vertices()[i]), center));
+            volume.add(dot(a, cross(b, c)));
+        }
+        let signed = volume.value();
+        if !signed.is_normal() {
+            return Err(Invalid::InsufficientPrecision.into());
+        }
+        Ok(signed < 0.)
+    }
+
+    pub(super) fn portion(&self, pose: &CutCellGeometry, start: f64, end: f64) -> Result<Self> {
+        let span = end - start;
+        Ok(Self {
+            owner: self.owner,
+            bounds: self.bounds,
+            drift: self.drift,
+            scale: Scale::new(pose.geometry())?,
+            pivot: array::from_fn(|d| self.pivot[d] + start * self.shift[d]),
+            shift: self.shift.map(|v| v * span),
+            axis: self.axis.map(|v| v * span.signum()),
+            angle: self.angle * span.abs(),
+            incident: [false; 2],
+        })
+    }
+
+    pub(super) fn rasterize(
+        &self,
+        old: &CutCellGeometry,
+        next: &CutCellGeometry,
+        pieces: &mut Vec<Patch>,
+        budget: &mut Budget,
+        work: &mut Work<'_>,
+    ) -> Result<()> {
+        let reverse = self.reverse_winding(old, work)?;
+        // Evaluate an incident endpoint from its exact snapped coordinates.
+        // Evaluating close to t=1 from the other pose can leave a tiny
+        // fictitious gap on an entire aligned wall. If both endpoints
+        // touch a plane, integrate from each end to the midpoint.
+        let mut portion = |pose: &CutCellGeometry, start: f64, end: f64| -> Result<()> {
+            let span = end - start;
+            let part = self.portion(pose, start, end)?;
+            let mesh = pose.body_source(self.owner).ok_or(Invalid::InvalidShell)?;
+            for &face in mesh.triangles() {
+                work.visit()?;
+                let mut vertices = face.map(|i| part.vertex(mesh.vertices()[i]));
+                if reverse {
+                    vertices.swap(1, 2);
+                }
+                let tri = Triangle {
+                    vertices,
+                    motion: &part,
+                };
+                tri.visit_cells(pose.geometry().counts(), work, |cell, envelope, work| {
+                    let bounds = Bounds {
+                        lo: cell.map(|i| i as f64),
+                        hi: cell.map(|i| i as f64 + 1.),
+                    };
+                    let mut values = tri.integrate(bounds, envelope, work)?;
+                    if values != [[0.; 4]; 3] {
+                        // Recover moments of t−1/2 in the original interval.
+                        for [a, x, y, t] in &mut values {
+                            *t = span.abs() * (*t * span + *a * (start + end - 1.) * 0.5);
+                            *a *= span.abs();
+                            *x *= span.abs();
+                            *y *= span.abs();
+                        }
+                        budget.push(pieces, Patch::new(cell, self.owner, values)?)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        };
+        match self.incident {
+            [true, true] => {
+                portion(old, 0., 0.5)?;
+                portion(next, 1., 0.5)?;
+            }
+            [false, true] => portion(next, 1., 0.)?,
+            _ => portion(old, 0., 1.)?,
+        }
+        work.poll()
+    }
+}
+
+pub(super) fn reduce(pieces: &mut Vec<Patch>, work: &mut Work<'_>) -> Result<()> {
+    work.poll()?;
+    pieces.sort_unstable_by_key(|p| p.cell);
+    let mut count = 0;
+    let mut i = 0;
+    while i < pieces.len() {
+        let cell = pieces[i].cell;
+        let owner = pieces[i].owner;
+        let mut sums = [[Sum::default(); 4]; 3];
+        while i < pieces.len() && pieces[i].cell == cell {
+            work.visit()?;
+            if owner != pieces[i].owner {
+                return Err(Invalid::BodyClearance.into());
+            }
+            for (axis, moment) in sums.iter_mut().zip(pieces[i].values) {
+                for (sum, term) in axis.iter_mut().zip(moment) {
+                    sum.add(term);
+                }
+            }
+            i += 1;
+        }
+        pieces[count] = Patch {
+            cell,
+            owner,
+            values: sums.map(|v| v.map(Sum::value)),
+        };
+        count += 1;
+    }
+    pieces.truncate(count);
+    Ok(())
+}

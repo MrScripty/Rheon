@@ -79,6 +79,7 @@ impl App {
                     momentum_transport: (self.voxel_momentum_transport
                         != MomentumTransport::DonorCell)
                         .then_some(self.voxel_momentum_transport),
+                    geometric_interface: self.voxel_geometric_interface.then_some(true),
                     thermal: self.voxel_thermal,
                     solid_box_planes: self.voxel_solid.planes,
                     cut: None,
@@ -170,6 +171,7 @@ impl App {
             );
         }
         self.scene.adopt_loaded_contents(loaded)?;
+        self.voxel_solid.clear_interface_estimate();
         // No fallible operation after Scene admission. Retained Request,
         // history, rows, textures and selection stay owned separately.
         self.size = size;
@@ -182,6 +184,7 @@ impl App {
             self.voxel_wall_contact_angles = WallContactAngles(settings.wall_contact_angles_deg);
             self.voxel_no_slip_walls = settings.no_slip_walls.unwrap_or_default();
             self.voxel_momentum_transport = settings.momentum_transport.unwrap_or_default();
+            self.voxel_geometric_interface = settings.geometric_interface.unwrap_or_default();
             self.voxel_thermal = settings.thermal;
             self.voxel_solid = Default::default();
             self.voxel_solid.planes = settings.solid_box_planes;
@@ -197,6 +200,7 @@ impl App {
             self.voxel_solid.cut = None;
             self.voxel_no_slip_walls = Default::default();
             self.voxel_momentum_transport = Default::default();
+            self.voxel_geometric_interface = false;
         }
         self.enter_voxel_draft(name.clone());
         Ok(format!("Loaded draft {name}. Contents undo history reset."))

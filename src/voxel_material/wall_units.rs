@@ -90,11 +90,10 @@ impl WallDistances {
 impl State {
     pub(super) fn friction_and_spacing(
         &self,
-        wall: &CutCellWall,
+        fraction: f64,
         magnitude: f64,
         normal_distance_m: f64,
     ) -> Result<(f64, Option<f64>), Error> {
-        let fraction = self.liquid_fraction[wall.cell];
         let rho = self.materials.density(fraction);
         let mu = self.materials.viscosity(fraction);
         let friction_velocity_m_s = self.viscous_ratio(magnitude, rho)?.sqrt();
@@ -120,8 +119,11 @@ impl State {
             let normal_distance_m = sample.distance;
             let [x, y, z] = shear_pa;
             let magnitude = checked(x.hypot(y).hypot(z))?;
-            let (friction_velocity_m_s, y_plus) =
-                self.friction_and_spacing(wall, magnitude, normal_distance_m)?;
+            let (friction_velocity_m_s, y_plus) = self.friction_and_spacing(
+                self.liquid_fraction[wall.cell],
+                magnitude,
+                normal_distance_m,
+            )?;
             Ok(CutWallUnits {
                 wall,
                 shear_pa,

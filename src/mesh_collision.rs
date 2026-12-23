@@ -148,46 +148,13 @@ impl CollisionMesh {
         {
             return Err(MeshCollisionError::ResourceLimit);
         }
-        let mut bounds = Bounds::empty();
-        for &p in &vertices {
-            if p.iter().any(|v| !v.is_finite() || v.abs() > 1e9) {
-                return Err(MeshCollisionError::NonFiniteOrExtremeCoordinate);
-            }
-            bounds.include(p);
-        }
-        let span = (0..3)
-            .map(|d| bounds.high[d] - bounds.low[d])
-            .fold(0.0_f64, f64::max);
-        let magnitude = vertices
-            .iter()
-            .flatten()
-            .copied()
-            .map(f64::abs)
-            .fold(0.0_f64, f64::max);
-        let epsilon = (span * 1e-10)
-            .max(magnitude * 64.0 * f64::EPSILON)
-            .max(1e-15);
-        if span < 1e-9 || span < 1000.0 * epsilon {
-            return Err(MeshCollisionError::IllConditionedBounds);
-        }
+        let (bounds, epsilon) = Self::bounds_and_tolerance(&vertices)?;
         let mut normals = reserve(triangles.len())?;
         for indices in &triangles {
             if indices.iter().any(|&i| i >= vertices.len()) {
                 return Err(MeshCollisionError::InvalidIndex);
             }
-            let [a, b, c] = indices.map(|i| vertices[i]);
-            let ab = sub(b, a);
-            let ac = sub(c, a);
-            let n = cross(ab, ac);
-            let area = dot(n, n).sqrt();
-            let longest = dot(ab, ab)
-                .max(dot(ac, ac))
-                .max(dot(sub(c, b), sub(c, b)))
-                .sqrt();
-            if area <= epsilon * longest || !area.is_normal() {
-                return Err(MeshCollisionError::DegenerateTriangle);
-            }
-            normals.push(n.map(|v| v / area));
+            normals.push(Self::normal(indices.map(|i| vertices[i]), epsilon)?);
         }
         let mut order = reserve(triangles.len())?;
         order.extend(0..triangles.len());
@@ -208,11 +175,83 @@ impl CollisionMesh {
         mesh.build_node(0, mesh.triangles.len());
         Ok(mesh)
     }
+
+    fn bounds_and_tolerance(vertices: &[[f64; 3]]) -> Result<(Bounds, f64), MeshCollisionError> {
+        let mut bounds = Bounds::empty();
+        for &p in vertices {
+            if p.iter().any(|v| !v.is_finite() || v.abs() > 1e9) {
+                return Err(MeshCollisionError::NonFiniteOrExtremeCoordinate);
+            }
+            bounds.include(p);
+        }
+        let span = (0..3)
+            .map(|d| bounds.high[d] - bounds.low[d])
+            .fold(0.0_f64, f64::max);
+        let magnitude = vertices
+            .iter()
+            .flatten()
+            .copied()
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        let epsilon = (span * 1e-10)
+            .max(magnitude * 64.0 * f64::EPSILON)
+            .max(1e-15);
+        if span < 1e-9 || span < 1000.0 * epsilon {
+            return Err(MeshCollisionError::IllConditionedBounds);
+        }
+        Ok((bounds, epsilon))
+    }
+
+    fn normal([a, b, c]: [[f64; 3]; 3], epsilon: f64) -> Result<[f64; 3], MeshCollisionError> {
+        let ab = sub(b, a);
+        let ac = sub(c, a);
+        let n = cross(ab, ac);
+        let area = dot(n, n).sqrt();
+        let longest = dot(ab, ab)
+            .max(dot(ac, ac))
+            .max(dot(sub(c, b), sub(c, b)))
+            .sqrt();
+        if area <= epsilon * longest || !area.is_normal() {
+            return Err(MeshCollisionError::DegenerateTriangle);
+        }
+        Ok(n.map(|v| v / area))
+    }
+
     pub fn vertices(&self) -> &[[f64; 3]] {
         &self.vertices
     }
     pub fn triangles(&self) -> &[[usize; 3]] {
         &self.triangles
+    }
+    /// Broad phase only. Visit every candidate in BVH leaves intersecting
+    /// a world-space box, permitting extra triangles on its boundary.
+    pub(crate) fn visit_box(
+        &self,
+        low: [f64; 3],
+        high: [f64; 3],
+        mut visit: impl FnMut([[f64; 3]; 3]),
+    ) {
+        // As in resolve_segment, the tree is balanced over <=100000 leaves.
+        let mut stack = [0_usize; 32];
+        let mut size = 1;
+        while size > 0 {
+            size -= 1;
+            let node = &self.nodes[stack[size]];
+            if (0..3).any(|d| {
+                low[d] > node.bounds.high[d] + self.epsilon
+                    || high[d] < node.bounds.low[d] - self.epsilon
+            }) {
+                continue;
+            }
+            if let Some(children) = node.children {
+                stack[size..size + 2].copy_from_slice(&children);
+                size += 2;
+            } else {
+                for &i in &self.order[node.begin..node.end] {
+                    visit(self.triangles[i].map(|j| self.vertices[j]));
+                }
+            }
+        }
     }
     pub fn bounds(&self) -> ([f64; 3], [f64; 3]) {
         (self.bounds.low, self.bounds.high)
@@ -220,6 +259,24 @@ impl CollisionMesh {
     pub fn policy(&self) -> MeshPolicy {
         self.policy
     }
+
+    // Exact reservations in new() for a two-sided surface constructed
+    // with compact indexed inputs. This policy has no topology scratch.
+    pub(crate) fn surface_bytes(
+        vertices: usize,
+        triangles: usize,
+    ) -> Result<usize, MeshCollisionError> {
+        if vertices > MAX_MESH_VERTICES || triangles > MAX_MESH_TRIANGLES {
+            return Err(MeshCollisionError::ResourceLimit);
+        }
+        Ok(vertices * size_of::<[f64; 3]>()
+            + triangles
+                * (size_of::<[usize; 3]>()
+                    + size_of::<[f64; 3]>()
+                    + size_of::<usize>()
+                    + 2 * size_of::<Node>()))
+    }
+
     pub fn allocated_bytes(&self) -> usize {
         self.vertices.capacity() * std::mem::size_of::<[f64; 3]>()
             + self.triangles.capacity() * std::mem::size_of::<[usize; 3]>()
@@ -253,6 +310,39 @@ impl CollisionMesh {
             epsilon: self.epsilon,
         })
     }
+
+    // A rigid pose keeps indices, adjacency and winding. Recheck the geometry
+    // of the rounded vertices and rebuild the BVH within one compact payload.
+    pub(crate) fn rigid_copy(
+        &self,
+        transform: impl Fn([f64; 3]) -> [f64; 3],
+    ) -> Result<Self, MeshCollisionError> {
+        let mut mesh = self.compact_copy()?;
+        for point in &mut mesh.vertices {
+            *point = transform(*point);
+        }
+        (mesh.bounds, mesh.epsilon) = Self::bounds_and_tolerance(&mesh.vertices)?;
+        for (normal, triangle) in mesh.normals.iter_mut().zip(&mesh.triangles) {
+            *normal = Self::normal(triangle.map(|i| mesh.vertices[i]), mesh.epsilon)?;
+        }
+        if mesh.policy == MeshPolicy::ConvexSolid {
+            // V <= T for a closed triangulated sphere. This pairwise check
+            // fits the admission work bound V * T and needs no scratch.
+            for (i, v) in mesh.vertices.iter().enumerate() {
+                if mesh.vertices[..i].contains(v) {
+                    return Err(MeshCollisionError::NonManifoldVertexOrDuplicatePosition);
+                }
+            }
+            mesh.validate_convexity()?;
+        }
+        // Splits bisect by count, so the original node count is exact.
+        mesh.order.clear();
+        mesh.order.extend(0..mesh.triangles.len());
+        mesh.nodes.clear();
+        mesh.build_node(0, mesh.triangles.len());
+        Ok(mesh)
+    }
+
     // Test the open segment between a shear sample and a wall patch.
     // Stop just outside the target triangle's contact prism. Any earlier
     // surface crossing invalidates the proposed sample in a reentrant part.
@@ -403,6 +493,10 @@ impl CollisionMesh {
                 return Err(MeshCollisionError::NonManifoldVertexOrDuplicatePosition);
             }
         }
+        self.validate_convexity()
+    }
+
+    fn validate_convexity(&mut self) -> Result<(), MeshCollisionError> {
         let centroid = std::array::from_fn(|d| {
             self.vertices
                 .iter()

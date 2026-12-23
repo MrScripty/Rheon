@@ -1,17 +1,27 @@
 //! One shared volume/phase/mass-flux generation for a disposable candidate.
 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
 mod cuda;
+pub(super) mod gas_tag;
+pub(super) use gas_tag::GasTag;
+pub use gas_tag::GasTagReport;
 mod geometric;
+pub(super) use geometric::{PressureLayer, WallPlanes, partition_fraction, partition_plane};
+mod interface_momentum;
+pub(super) use interface_momentum::InterfaceFaces;
+use interface_momentum::Schedule;
 mod impulse;
 pub(super) mod phase;
 mod reflux;
 pub(super) use reflux::InterfaceAdvection;
 mod stages;
+mod sweep;
 pub(super) use impulse::{CompositeImpulse, DualImpulse};
 pub(super) use stages::TransportStep;
+pub(super) use sweep::Sweep;
+pub(super) use sweep::fragment_plane;
 pub(super) mod subcycle;
 use super::OpenFace;
-use super::boundary::{adjacent_cell, donor, face_side};
+use super::boundary::{Donor, adjacent_cell, donor, face_side};
 use super::flux_tree::FluxTree;
 use super::{
     VoxelMaterialError, VoxelMaterialState, allocate, capacity, check_limit, checked, coordinate,
@@ -155,7 +165,7 @@ pub struct TransportReport {
     /// Number of simultaneous donor updates in the small-cell region.
     /// Ordinary cells always take one update.
     pub phase_substeps: usize,
-    /// Number of updates on the staggered faces adjoining small cells.
+    /// Largest number of momentum updates on an individual staggered face.
     pub momentum_substeps: usize,
     /// Largest Courant number per update, including ordinary cells.
     pub volume_courant: f64,
@@ -170,8 +180,9 @@ pub struct TransportReport {
 pub struct OpenExchange {
     pub volume_in_m3: [f64; 2],
     pub volume_out_m3: [f64; 2],
-    /// Convective momentum, in world XYZ and kg·m/s. Pressure and traction
-    /// impulses are separate from this through-face transport.
+    /// Convective momentum, in world XYZ and kg·m/s. A translating grid
+    /// uses relative mass flux and the inertial speed at interval start.
+    /// Pressure and traction impulses are separate from this transport.
     pub momentum_in_kg_m_s: [f64; 3],
     pub momentum_out_kg_m_s: [f64; 3],
 }
@@ -244,6 +255,20 @@ pub(super) struct MatchedScratch<'a> {
     pub flux: &'a mut [Vec<f64>; 3],
 }
 
+/// Method used to transport the liquid volume fraction. The momentum
+/// reconstruction is reported separately by [MomentumTransport].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaseTransport {
+    /// Transport the upstream cell mean.
+    DonorCell,
+    /// Limited linear reconstruction along an oscillating duct.
+    LimitedLinear(Axis),
+    /// Geometric volume of fluid with an explicit half-discharge limit.
+    Plic,
+    /// Geometric volume of fluid with local momentum updates at thin layers.
+    PlicWithInterfaceSubsteps,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PhaseScheme {
     Donor,
@@ -274,15 +299,21 @@ impl PhaseDonors<'_> {
         axis: Axis,
         face: [usize; 3],
         q: f64,
-        upstream: f64,
+        upstream: Donor,
     ) -> f64 {
-        if let Some(traces) = self.traces {
-            traces[axis.index()][grid.face_unchecked(axis, face)]
-        } else if scheme == PhaseScheme::Limited(axis) {
-            phase::limited_trace(grid, self.cells, axis, face, q, upstream)
-        } else {
-            upstream
+        // Reconstruction writes only traces leaving wet cells. For a
+        // prescribed inlet or pressure backflow the reservoir owns this
+        // face, even when flow reversed since the previous interval.
+        if let Some(traces) = self.traces
+            && matches!(upstream, Donor::Cell(_))
+        {
+            return traces[axis.index()][grid.face_unchecked(axis, face)];
         }
+        let fraction = upstream.liquid_fraction(self.cells);
+        if scheme == PhaseScheme::Limited(axis) {
+            return phase::limited_trace(grid, self.cells, axis, face, q, fraction);
+        }
+        fraction
     }
 }
 
@@ -297,6 +328,9 @@ pub(crate) struct TransportWorkspace {
     allocated_bytes: usize,
     pub(crate) diffusion: Option<BinaryDiffusion>,
     pub(super) phase_scheme: PhaseScheme,
+    pub(super) wall_planes: WallPlanes,
+    pub(super) interface_faces: Option<InterfaceFaces>,
+    pub(super) gas_tag: Option<GasTag>,
     pub(super) flux_tree: Option<FluxTree>,
     pub(super) local: Option<subcycle::LocalTransport>,
     uncovered: Option<UncoveredOpenFaces>,
@@ -420,6 +454,9 @@ impl TransportWorkspace {
             allocated_bytes,
             diffusion,
             phase_scheme: PhaseScheme::Donor,
+            wall_planes: WallPlanes::default(),
+            interface_faces: None,
+            gas_tag: None,
             flux_tree: None,
             local: None,
             uncovered: None,
@@ -595,7 +632,7 @@ impl TransportWorkspace {
         let roots = span.map_or(1, |s| n[s]);
         // In a closed tank each identical plane is already compatible.
         // Routing roundoff into one common root would invent normal flow.
-        let independent = if self.phase_scheme == PhaseScheme::Plic {
+        let independent = if self.phase_scheme == PhaseScheme::Plic && sink.is_none() {
             state.tank_spans(velocities)
         } else {
             std::array::from_fn(|d| span == Some(d))
@@ -743,7 +780,7 @@ impl TransportWorkspace {
                         let advected = if q == 0.0 {
                             0.0
                         } else {
-                            let upstream = donor(state, axis, p, q)?.liquid_fraction(donors.cells);
+                            let upstream = donor(state, axis, p, q)?;
                             let fraction =
                                 donors.trace(&self.grid, self.phase_scheme, axis, p, q, upstream);
                             scalar(q * fraction)?
@@ -780,6 +817,9 @@ impl TransportWorkspace {
         substeps: usize,
     ) -> Result<([f64; 2], [f64; 2], f64, f64), VoxelMaterialError> {
         let before = phase_volumes(state, &state.liquid_fraction)?;
+        if let Some(faces) = &mut self.interface_faces {
+            faces.reset(state);
+        }
         let mut totals = PhaseTotals::default();
         let mut max_courant = 0.0_f64;
         let mut continuity = 0.0_f64;
@@ -808,7 +848,7 @@ impl TransportWorkspace {
                     let enters = if lower { q > 0.0 } else { q < 0.0 };
                     if enters {
                         incoming = checked(incoming + c)?;
-                        let donor = donor(state, axis, face, q)?.liquid_fraction(donors.cells);
+                        let donor = donor(state, axis, face, q)?;
                         let donor =
                             donors.trace(&self.grid, self.phase_scheme, axis, face, q, donor);
                         increment = scalar(increment + c * (donor - trace))?;
@@ -819,8 +859,14 @@ impl TransportWorkspace {
                             && (donors.traces.is_some()
                                 || self.phase_scheme == PhaseScheme::Limited(axis))
                         {
-                            let out =
-                                donors.trace(&self.grid, self.phase_scheme, axis, face, q, trace);
+                            let out = donors.trace(
+                                &self.grid,
+                                self.phase_scheme,
+                                axis,
+                                face,
+                                q,
+                                Donor::Cell(cell),
+                            );
                             increment = scalar(increment - c * (out - trace))?;
                             local_scale = phase::scale(local_scale, c, out.abs() + trace.abs())?;
                         }
@@ -869,6 +915,14 @@ impl TransportWorkspace {
             let old_mass = multiply(v, rho_old)?;
             let new_mass = multiply(v, rho_new)?;
             let (mass_flux, flux_scale) = self.cell_flux(&self.j, p)?;
+            if let Some(faces) = &mut self.interface_faces {
+                // Net plus absolute flux gives twice the outward rate.
+                // Include a margin for cancellation in a heavy inflow.
+                let twice_out = mass_flux + flux_scale + (64. * f64::EPSILON) * flux_scale;
+                if dt * twice_out >= old_mass {
+                    faces.mark_cell(state, p);
+                }
+            }
             let defect = checked(checked(new_mass - old_mass)? + multiply(dt, mass_flux)?)?;
             let expected = multiply(
                 multiply(dt, state.materials.density(trace))?,
@@ -918,7 +972,30 @@ impl TransportWorkspace {
         dt: f64,
         include: impl Fn([usize; 3]) -> bool,
     ) -> Result<[[OpenExchange; 2]; 3], VoxelMaterialError> {
+        self.exchange_from(state, &state.velocity, dt, include)
+    }
+
+    fn exchange_from(
+        &self,
+        state: &VoxelMaterialState,
+        velocity: &[Vec<f64>; 3],
+        dt: f64,
+        include: impl Fn([usize; 3]) -> bool,
+    ) -> Result<[[OpenExchange; 2]; 3], VoxelMaterialError> {
         let mut exchange = [[OpenExchange::default(); 2]; 3];
+        self.transfer(state, velocity, dt, include, &mut exchange, true)?;
+        Ok(exchange)
+    }
+
+    fn transfer(
+        &self,
+        state: &VoxelMaterialState,
+        velocity: &[Vec<f64>; 3],
+        dt: f64,
+        include: impl Fn([usize; 3]) -> bool,
+        exchange: &mut [[OpenExchange; 2]; 3],
+        include_volume: bool,
+    ) -> Result<(), VoxelMaterialError> {
         for axis in Axis::ALL {
             let d = axis.index();
             for (side, boundary) in state.open.0[d].into_iter().enumerate() {
@@ -931,7 +1008,14 @@ impl TransportWorkspace {
                         continue;
                     }
                     let index = self.grid.face_unchecked(axis, p);
-                    let q = self.q[d][index];
+                    // Both phase rates have already been consumed when
+                    // replacing open momentum with a time-averaged value.
+                    // The mass rate has the same direction as the volume.
+                    let q = if include_volume {
+                        self.q[d][index]
+                    } else {
+                        self.j[d][index]
+                    };
                     if q == 0.0 {
                         continue;
                     }
@@ -942,14 +1026,16 @@ impl TransportWorkspace {
                     } else {
                         (&mut face.volume_out_m3, &mut face.momentum_out_kg_m_s)
                     };
-                    let h = self.h[d][index];
-                    volume[0] = scalar(volume[0] + dt * h.abs())?;
-                    volume[1] = checked(volume[1] + multiply(dt, (q - h).abs())?)?;
+                    if include_volume {
+                        let h = self.h[d][index];
+                        volume[0] = scalar(volume[0] + dt * h.abs())?;
+                        volume[1] = checked(volume[1] + multiply(dt, (q - h).abs())?)?;
+                    }
                     let mass = multiply(dt, self.j[d][index].abs())?;
                     for component in Axis::ALL {
                         let a = component.index();
-                        let velocity = if a == d {
-                            state.velocity[d][index]
+                        let relative = if a == d {
+                            velocity[d][index]
                         } else if incoming
                             && matches!(boundary, Some(OpenFace::VelocityInlet { .. }))
                         {
@@ -962,15 +1048,19 @@ impl TransportWorkspace {
                             let cell = adjacent_cell(&self.grid, axis, p);
                             let mut hi = cell;
                             hi[a] += 1;
-                            0.5 * state.velocity[a][self.grid.face_unchecked(component, cell)]
-                                + 0.5 * state.velocity[a][self.grid.face_unchecked(component, hi)]
+                            0.5 * velocity[a][self.grid.face_unchecked(component, cell)]
+                                + 0.5 * velocity[a][self.grid.face_unchecked(component, hi)]
+                        };
+                        let velocity = match state.solid_frame() {
+                            Some(frame) => checked(relative + frame.velocity_m_s[a])?,
+                            None => relative,
                         };
                         momentum[a] = checked(momentum[a] + momentum_product(mass, velocity)?)?;
                     }
                 }
             }
         }
-        Ok(exchange)
+        Ok(())
     }
 }
 
@@ -1063,13 +1153,14 @@ struct CenteredSamples<'a> {
 
 #[derive(Clone, Copy)]
 struct MomentumFluxes<'a> {
+    uniform_velocity: [bool; 3],
     previous_pressure: Option<&'a [f64]>,
     centered_interior: bool,
     grid: &'a GridGeometry,
     j: &'a [Vec<f64>; 3],
     mass_defect: &'a [f64],
     interior: Option<&'a [Vec<f64>; 3]>,
-    local_donors: Option<(&'a [Vec<f64>; 3], usize)>,
+    local_donors: Option<(&'a [Vec<f64>; 3], Schedule<'a>)>,
 }
 
 type MomentumBounds = Result<(f64, f64), VoxelMaterialError>;
@@ -1274,11 +1365,17 @@ impl MomentumFluxes<'_> {
                             CenteredFinal(_) => half_mass,
                             _ => old_mass,
                         };
-                        let steps = self
-                            .local_donors
-                            .filter(|_| subcycle::local_face(state, axis, p))
-                            .map_or(1, |(_, steps)| steps);
-                        let number = divide(multiply(dt, mass_out)?, stage_mass)? / steps as f64;
+                        let discharged = multiply(dt, mass_out)?;
+                        let raw = divide(discharged, stage_mass)?;
+                        let (steps, number) = match self.local_donors.map(|(_, plan)| plan) {
+                            Some(Schedule::Cut(n)) if subcycle::local_face(state, axis, p) => {
+                                (n, raw / n as f64)
+                            }
+                            Some(Schedule::Interface(faces)) if faces.contains(a, index) => {
+                                (faces.steps[a], faces.peak[a])
+                            }
+                            _ => (1, raw),
+                        };
                         courant = courant.max(number);
                         if number > COURANT_LIMIT {
                             return Err(VoxelMaterialError::Courant {
@@ -1360,7 +1457,10 @@ impl MomentumFluxes<'_> {
                             // macrostep flux before publishing the conservative quotient.
                             let endpoint = multiply(*target, new_mass)?;
                             let error = (endpoint - momentum).abs();
-                            let budget = roundoff(
+                            // A resolved, very small transverse impulse may
+                            // have a subnormal allowance. Round the budget
+                            // outward without changing the transfer itself.
+                            let budget = phase::transfer_roundoff(
                                 128,
                                 old_mass * velocity[a][index].abs()
                                     + endpoint.abs()
@@ -1374,7 +1474,29 @@ impl MomentumFluxes<'_> {
                                 });
                             }
                         }
-                        *target = divide(momentum, denominator)?;
+                        // For constant U every dual transfer is U times the
+                        // same mass transfer. When continuity closes within
+                        // roundoff, evaluate the quotient after
+                        // cancelling that factor, verifying the integrated
+                        // momentum independently at the original scale.
+                        *target = if self.uniform_velocity[a] && defect.abs() <= bound {
+                            let u = velocity[a][index];
+                            let error = (multiply(denominator, u)? - momentum).abs();
+                            let budget = phase::transfer_roundoff(
+                                128,
+                                (old_mass + denominator + dt * scale) * u.abs(),
+                            )?;
+                            if error > budget {
+                                return Err(VoxelMaterialError::Balance {
+                                    stage: "uniform momentum flux",
+                                    actual: error,
+                                    budget,
+                                });
+                            }
+                            u
+                        } else {
+                            divide(momentum, denominator)?
+                        };
                     }
                 }
                 Ok((courant, continuity))
@@ -1643,7 +1765,15 @@ impl TransportWorkspace {
         // PLIC stores a trace for each flowing face in the disposable
         // velocity arrays. Momentum overwrites them after phase transport.
         if self.phase_scheme == PhaseScheme::Plic {
-            geometric::reconstruct(state, &self.q, dt, velocity, &mut cancel)?;
+            geometric::reconstruct(
+                state,
+                &self.q,
+                dt,
+                velocity,
+                &mut self.wall_planes,
+                self.interface_faces.is_some(),
+                &mut cancel,
+            )?;
         }
         // The disposable X velocity field has at least one entry per
         // cell. It can hold the phase means until momentum starts.
@@ -1680,26 +1810,42 @@ impl TransportWorkspace {
             .transpose()?;
         #[cfg(not(all(feature = "cuda", target_os = "linux", target_arch = "x86_64")))]
         let accelerated = None;
-        let (open_exchange, (phase_volumes, phase_budgets, volume_courant, cell_continuity_max)) =
-            if let Some(result) = accelerated {
-                result
-            } else {
-                let donors = if self.phase_scheme == PhaseScheme::Plic {
-                    PhaseDonors {
-                        cells: state.liquid_fraction(),
-                        traces: Some(velocity),
-                    }
-                } else {
-                    donors.into()
-                };
-                self.build_phase_mass_flux(state, donors)?;
-                if cancel() {
-                    return Err(VoxelMaterialError::Cancelled);
+        let (
+            mut open_exchange,
+            (phase_volumes, phase_budgets, volume_courant, cell_continuity_max),
+        ) = if let Some(result) = accelerated {
+            result
+        } else {
+            let donors = if self.phase_scheme == PhaseScheme::Plic {
+                PhaseDonors {
+                    cells: state.liquid_fraction(),
+                    traces: Some(velocity),
                 }
-                let exchange = self.open_exchange(state, dt)?;
-                let report = self.advect_phase(state, dt, f, &exchange, donors, phase_substeps)?;
-                (exchange, report)
+            } else {
+                donors.into()
             };
+            self.build_phase_mass_flux(state, donors)?;
+            if cancel() {
+                return Err(VoxelMaterialError::Cancelled);
+            }
+            let exchange = self.open_exchange(state, dt)?;
+            let report = self.advect_phase(state, dt, f, &exchange, donors, phase_substeps)?;
+            (exchange, report)
+        };
+        // These rates already include PLIC limiting, flux closure and
+        // reservoir reversal. Momentum can reuse the liquid-rate storage.
+        if let Some(tag) = &mut self.gas_tag {
+            tag.advance(
+                state,
+                f,
+                gas_tag::Transfers {
+                    dt,
+                    rates: [&self.q, &self.h],
+                    residual: &self.residual,
+                },
+                &mut cancel,
+            )?;
+        }
         if let Some(mut exterior) = self.uncovered.take() {
             exterior.exchange = self.exchange_on(state, dt, |cell| {
                 (0..3).any(|d| !exterior.covered[d].contains(&cell[d]))
@@ -1709,7 +1855,22 @@ impl TransportWorkspace {
         if cancel() {
             return Err(VoxelMaterialError::Cancelled);
         }
+        // Advection of a spatially constant velocity component must keep
+        // it constant, including across a density jump. Test the supplied
+        // field exactly. Open faces can introduce a different velocity.
+        let uniform_velocity = if self.phase_scheme == PhaseScheme::Plic
+            && state.open.is_empty()
+            && state.interface_phase.iter().all(Option::is_none)
+        {
+            state
+                .velocity
+                .each_ref()
+                .map(|u| u[0] != 0. && u[1..].iter().all(|&v| v == u[0]))
+        } else {
+            [false; 3]
+        };
         let momentum = MomentumFluxes {
+            uniform_velocity,
             previous_pressure: if self.momentum_transport() == MomentumTransport::Incremental {
                 state.pressure()
             } else {
@@ -1726,11 +1887,32 @@ impl TransportWorkspace {
         // integrator. Heat transport is explicitly excluded at admission.
         let (momentum_substeps, local_bound) = if let Some(local) = &mut self.local {
             momentum.local_momentum(local, state, f, dt, [velocity, &mut self.q], &mut cancel)?
+        } else if let Some(faces) = &mut self.interface_faces {
+            let steps = momentum.interface_momentum(
+                faces,
+                state,
+                f,
+                dt,
+                [velocity, &mut self.q, &mut self.h],
+                &mut cancel,
+            )?;
+            if steps > 1 && !state.open.is_empty() {
+                for side in open_exchange.iter_mut().flatten() {
+                    side.momentum_in_kg_m_s = [0.; 3];
+                    side.momentum_out_kg_m_s = [0.; 3];
+                }
+                self.transfer(state, &self.q, dt, |_| true, &mut open_exchange, false)?;
+            }
+            (steps, 0.)
         } else {
-            (1, 0.0)
+            (1, 0.)
         };
+        let schedule = self
+            .interface_faces
+            .as_ref()
+            .map_or(Schedule::Cut(momentum_substeps), Schedule::Interface);
         let momentum = MomentumFluxes {
-            local_donors: (momentum_substeps > 1).then_some((&self.q, momentum_substeps)),
+            local_donors: (momentum_substeps > 1).then_some((&self.q, schedule)),
             ..momentum
         };
         // The integrated phase flux is no longer consumed by this
@@ -1815,7 +1997,7 @@ impl TransportWorkspace {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MaterialPair, MaterialProperties};
+    use super::super::{Inflow, MaterialPair, MaterialProperties};
     use super::*;
     const LIMIT: usize = 64 * 1024 * 1024;
     fn materials(ratio: f64) -> MaterialPair {
@@ -1839,6 +2021,72 @@ mod tests {
             (Axis::Y, [1, 2, 1], -0.125),
         ] {
             s.velocity[a.index()][s.grid.face_unchecked(a, p)] = u;
+        }
+    }
+
+    #[test]
+    fn straining_flow_stretches_a_corner_wedge_to_the_outgoing_face() {
+        // Prescribe the divergence-free field u=x, v=-y. The west
+        // and south faces are walls. Supply the carrier fluid at the
+        // north edge so numerical recirculation cannot refill the wedge.
+        // A triangular wedge x+y<=1/2 in the corner has area 1/8.
+        // At t>ln(2), integrate y <= exp(-t)/2 - x exp(-2t) over 0..1.
+        let t = 1.25_f64;
+        let exact = 0.5 * ((-t).exp() - (-2. * t).exp());
+        for (steps, gas) in [(40, false), (160, false), (40, true), (160, true)] {
+            let phase = |v: f64| if gas { 1. - v } else { v };
+            let mut s = state(4, materials(1.));
+            s.liquid_fraction.fill(phase(0.));
+            for d in 0..2 {
+                s.open.0[d][1] = Some(OpenFace::Pressure {
+                    pressure_pa: 0.,
+                    inflow: Inflow {
+                        liquid_fraction: phase(0.),
+                        temperature_kelvin: 293.15,
+                    },
+                });
+            }
+            for z in 0..4 {
+                s.liquid_fraction[16 * z] = phase(0.125);
+                for i in 0..=4 {
+                    for j in 0..4 {
+                        s.velocity[0][s.grid.face_unchecked(Axis::X, [i, j, z])] = i as f64;
+                        s.velocity[1][s.grid.face_unchecked(Axis::Y, [j, i, z])] = -(i as f64);
+                    }
+                }
+            }
+            let mut w = TransportWorkspace::new(&s.grid, LIMIT, None, MomentumTransport::DonorCell)
+                .unwrap();
+            w.phase_scheme = PhaseScheme::Plic;
+            w.wall_planes = WallPlanes::new(&s, 0, LIMIT).unwrap();
+            let mut f = vec![0.; s.grid.cell_len()];
+            let mut u = faces(&s.grid).unwrap();
+            let mut discharged = 0.;
+            for i in 1..=steps {
+                let report = w
+                    .advect(&s, t / f64::from(steps), 1e-8, &mut f, &mut u, || false)
+                    .unwrap();
+                discharged += report.open_exchange[0][1].volume_out_m3[usize::from(gas)];
+                w.wall_planes.commit();
+                std::mem::swap(&mut s.liquid_fraction, &mut f);
+                if t * f64::from(i) / f64::from(steps) <= 0.65 {
+                    assert_eq!(s.liquid_fraction[0], phase(0.125));
+                }
+            }
+            let observed = phase(s.liquid_fraction[0]);
+            eprintln!("gas={gas} steps={steps} wedge={observed} exact={exact}");
+            assert!(
+                (observed - exact).abs() < 0.02 / f64::from(steps),
+                "steps {steps}: {observed}, expected {exact}"
+            );
+            assert!(
+                (s.liquid_fraction.iter().copied().map(phase).sum::<f64>() + discharged - 0.5)
+                    .abs()
+                    < 1e-13
+            );
+            for plane in s.liquid_fraction.chunks_exact(16) {
+                assert_eq!(plane, &s.liquid_fraction[..16]);
+            }
         }
     }
 
@@ -2240,6 +2488,65 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn pressure_reversal_uses_reservoir_inflow_and_the_swept_outlet_slab() {
+        let mut s = state(4, materials(1000.));
+        let mut w =
+            TransportWorkspace::new(&s.grid, LIMIT, None, MomentumTransport::DonorCell).unwrap();
+        w.phase_scheme = PhaseScheme::Plic;
+        let mut f = vec![f64::NAN; s.grid.cell_len()];
+        let mut u = faces(&s.grid).unwrap();
+        for v in &mut u {
+            v.fill(f64::NAN);
+        }
+        // Each end cell is half water on the exterior side. The outlet
+        // exports pure water, regardless of its configured backflow value.
+        let reservoirs = [0.25, 0.875];
+        s.open.0[0] = reservoirs.map(|liquid_fraction| {
+            Some(OpenFace::Pressure {
+                pressure_pa: 0.,
+                inflow: Inflow {
+                    liquid_fraction,
+                    temperature_kelvin: 293.15,
+                },
+            })
+        });
+        for (i, value) in s.liquid_fraction.iter_mut().enumerate() {
+            *value = [0.5, 0., 0., 0.5][i % 4];
+        }
+        let swept = 1. / 16.;
+        for (entry, speed) in [swept, -swept].into_iter().enumerate() {
+            s.velocity[0].fill(speed);
+            let report = w.advect(&s, 1., 1e-8, &mut f, &mut u, || false).unwrap();
+            for (side, inflow) in reservoirs.into_iter().enumerate() {
+                let trace = if side == entry { inflow } else { 1. };
+                let panel = s.grid.face_unchecked(Axis::X, [side * 4, 1, 1]);
+                assert_eq!(w.h[0][panel], speed * trace);
+                assert_eq!(w.j[0][panel], speed * (1. + 999. * trace));
+                let exchange = report.open_exchange[0][side];
+                let water = trace;
+                if side == entry {
+                    assert_eq!(exchange.volume_in_m3, [water, 1. - water]);
+                    assert_eq!(exchange.volume_out_m3, [0.; 2]);
+                } else {
+                    assert_eq!(exchange.volume_out_m3, [water, 1. - water]);
+                    assert_eq!(exchange.volume_in_m3, [0.; 2]);
+                }
+                let cell = s.grid.cell_unchecked([side * 3, 1, 1]);
+                assert_eq!(
+                    f[cell],
+                    if side == entry {
+                        0.5 + swept * inflow
+                    } else {
+                        0.5 - swept
+                    }
+                );
+            }
+            assert!(u[0].iter().all(|&v| v == speed));
+        }
+    }
+
     #[test]
     fn geometric_traces_share_available_water_and_gas_with_momentum() {
         // A closed four-face circulation moves 1/8 of a voxel through
@@ -2424,6 +2731,7 @@ mod tests {
         );
         let mut output = faces(&state.grid).unwrap();
         MomentumFluxes {
+            uniform_velocity: [false; 3],
             previous_pressure: None,
             grid: &workspace.grid,
             j: &workspace.j,

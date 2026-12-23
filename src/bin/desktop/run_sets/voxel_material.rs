@@ -1,10 +1,14 @@
-//! Versioned binary draft and immutable constructor-zero input for the new
-//! voxel method. No native execution/dispatch or old-format fallback lives here.
+//! Versioned voxel drafts, immutable constructor-zero recipes and the
+//! stepping method selected by each recipe.
 #[path = "voxel_material/cut.rs"]
 mod cut;
+#[path = "voxel_material/interface.rs"]
+mod interface;
 #[path = "voxel_material/run_set.rs"]
 pub mod run_set;
 pub use cut::{CutModel, CutRecipe};
+pub use interface::RunSimulation;
+pub(crate) use interface::{validate_geometric_interface, with_interface_payload};
 
 use super::{
     ArchiveBudget, RunSetError, configured::ExecutorDeclaration, digest, publish_new,
@@ -16,9 +20,9 @@ use rheon::{
     initial_contents::{ContentsEditor, InitialContents, MAX_CONTENTS_EDGE},
     voxel_material::{
         MaterialPair, MaterialProperties, MomentumTransport, NoSlipWalls, OpenBoundaries, OpenFace,
-        PressureBackend, SolidMotion, ThermalConfig, ThermalInput, VoxelConstituents,
-        VoxelMaterialConfig, VoxelMaterialError, VoxelMaterialPhysics, VoxelMaterialSimulation,
-        WallContactAngles,
+        PhaseTransport, PressureBackend, SolidMotion, ThermalConfig, ThermalInput,
+        VoxelConstituents, VoxelMaterialConfig, VoxelMaterialError, VoxelMaterialPhysics,
+        VoxelMaterialSimulation, WallContactAngles,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -36,6 +40,8 @@ const CUT_DRAFT_VERSION: u32 = 7;
 const CENTERED_DRAFT_VERSION: u32 = 8;
 const INCREMENTAL_DRAFT_VERSION: u32 = 9;
 const INCREMENTAL_CUT_DRAFT_VERSION: u32 = 10;
+const PLIC_DRAFT_VERSION: u32 = 11;
+const PLIC_CUT_DRAFT_VERSION: u32 = 12;
 const INPUT_VERSION: u32 = 3;
 const PERIODIC_INPUT_VERSION: u32 = 4;
 const CAPILLARY_INPUT_VERSION: u32 = 5;
@@ -57,13 +63,27 @@ const CENTERED_INPUT_VERSION: u32 = 20;
 const INCREMENTAL_INPUT_VERSION: u32 = 21;
 const CUDA_CENTERED_INPUT_VERSION: u32 = 22;
 const INCREMENTAL_CUT_INPUT_VERSION: u32 = 23;
+const PLIC_INPUT_VERSION: u32 = 24;
+const PLIC_CUT_INPUT_VERSION: u32 = 25;
 
 pub(crate) const WATER_AIR_METHOD_LABEL: &str = "Voxel Water/Air · matched donor / strain";
 
 pub(crate) fn method_label(
     constituents: VoxelConstituents,
     momentum: MomentumTransport,
+    geometric_interface: bool,
 ) -> &'static str {
+    if geometric_interface {
+        return match constituents {
+            VoxelConstituents::LiquidGas => "Voxel Water/Air · PLIC with interface substeps",
+            VoxelConstituents::ImmiscibleLiquids => {
+                "Voxel immiscible liquids · PLIC with interface substeps"
+            }
+            VoxelConstituents::MiscibleLiquids { .. } => {
+                "Voxel miscible liquids · PLIC unavailable"
+            }
+        };
+    }
     if momentum == MomentumTransport::Incremental {
         return match constituents {
             VoxelConstituents::LiquidGas => "Voxel Water/Air · incremental pressure",
@@ -369,6 +389,12 @@ pub struct DraftSettings {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "read_present"
     )]
+    pub geometric_interface: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
     pub cut: Option<CutRecipe>,
 }
 
@@ -396,6 +422,19 @@ impl DraftSettings {
         }
         if self.momentum_transport == Some(MomentumTransport::DonorCell) {
             return Err(RunSetError::Invalid("voxel momentum transport encoding"));
+        }
+        if let Some(enabled) = self.geometric_interface {
+            if !enabled {
+                return Err(RunSetError::Invalid("voxel geometric interface encoding"));
+            }
+            validate_geometric_interface(
+                self.momentum_transport.unwrap_or_default(),
+                self.thermal.is_some(),
+                self.liquid_pair
+                    .is_some_and(|p| p.diffusivity_m2_s.is_some()),
+                self.cut.as_ref().is_some_and(|c| c.local_transport),
+            )
+            .map_err(RunSetError::Unsupported)?;
         }
         if self.momentum_transport == Some(MomentumTransport::Incremental)
             && (!self.open_boundaries.is_empty() || self.solid_motion != SolidMotion::Fixed)
@@ -565,12 +604,14 @@ impl DraftRevision {
                 CENTERED_DRAFT_VERSION,
                 INCREMENTAL_DRAFT_VERSION,
                 INCREMENTAL_CUT_DRAFT_VERSION,
+                PLIC_DRAFT_VERSION,
+                PLIC_CUT_DRAFT_VERSION,
             ],
         )?;
         if e.schema_version != CENTERED_DRAFT_VERSION
             && matches!(
                 e.schema_version,
-                CUT_DRAFT_VERSION | INCREMENTAL_CUT_DRAFT_VERSION
+                CUT_DRAFT_VERSION | INCREMENTAL_CUT_DRAFT_VERSION | PLIC_CUT_DRAFT_VERSION
             ) != e.settings.as_ref().is_some_and(|s| s.cut.is_some())
         {
             return Err(RunSetError::Unsupported("voxel draft version and settings"));
@@ -597,6 +638,13 @@ impl DraftRevision {
         Ok(result)
     }
     fn version(&self) -> u32 {
+        if self.settings.as_ref().and_then(|s| s.geometric_interface) == Some(true) {
+            return if self.cut.is_some() {
+                PLIC_CUT_DRAFT_VERSION
+            } else {
+                PLIC_DRAFT_VERSION
+            };
+        }
         if self.settings.as_ref().and_then(|s| s.momentum_transport)
             == Some(MomentumTransport::Incremental)
         {
@@ -699,11 +747,19 @@ enum Method {
     CenteredSsprk3V1,
     IncrementalPressureSsprk3V1,
     CudaCenteredSsprk3V1,
+    PlicInterfaceSubstepsV1,
 }
 impl Method {
     // Older centered cut inputs used host transport even with CUDA pressure.
-    fn for_capture(momentum: MomentumTransport, backend: PressureBackend, cut: bool) -> Self {
-        if momentum == MomentumTransport::Centered && backend.is_cuda() && cut {
+    fn for_capture(
+        momentum: MomentumTransport,
+        backend: PressureBackend,
+        cut: bool,
+        geometric_interface: bool,
+    ) -> Self {
+        if geometric_interface {
+            Self::PlicInterfaceSubstepsV1
+        } else if momentum == MomentumTransport::Centered && backend.is_cuda() && cut {
             Self::CudaCenteredSsprk3V1
         } else {
             Self::for_solver(momentum, backend)
@@ -1025,8 +1081,7 @@ struct InputEnvelope {
     input: InputPayload,
     sha256: [u8; 32],
 }
-/// Validated owned constructor-zero recipe. This is not a run-set manifest or
-/// restart record and does not enter SavedRunSet dispatch until real integration.
+/// Validated owned constructor-zero recipe, including the phase transport method.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrozenInput {
     input: InputPayload,
@@ -1041,6 +1096,7 @@ pub struct CapturePhysics {
     pub wall_contact_angles: WallContactAngles,
     pub no_slip_walls: NoSlipWalls,
     pub momentum_transport: MomentumTransport,
+    pub geometric_interface: bool,
     pub thermal: Option<ThermalSetup>,
     pub solid_box: Option<SolidBox>,
     pub solid_mask: Option<SolidMask>,
@@ -1069,6 +1125,7 @@ impl FrozenInput {
             wall_contact_angles,
             no_slip_walls,
             momentum_transport,
+            geometric_interface,
             thermal,
             solid_box,
             solid_mask,
@@ -1078,6 +1135,17 @@ impl FrozenInput {
             liquid_pair,
             pressure_backend,
         } = physics;
+        // Check momentum before encoding the method. The PLIC recipe
+        // implies host donor momentum and cannot encode an override.
+        if geometric_interface {
+            validate_geometric_interface(
+                momentum_transport,
+                thermal.is_some(),
+                liquid_pair.is_some_and(|p| p.diffusivity_m2_s.is_some()),
+                cut.as_ref().is_some_and(|c| c.local_transport),
+            )
+            .map_err(RunSetError::Unsupported)?;
+        }
         let initial = InitialDocument::capture(editor)?;
         if solid_mask
             .as_ref()
@@ -1087,7 +1155,12 @@ impl FrozenInput {
         }
         let input = InputPayload {
             kind: InputKind::VoxelMaterialConstructorZero,
-            method: Method::for_capture(momentum_transport, pressure_backend, cut.is_some()),
+            method: Method::for_capture(
+                momentum_transport,
+                pressure_backend,
+                cut.is_some(),
+                geometric_interface,
+            ),
             walls: if periodic_axes.contains(&true) {
                 Walls::PeriodicPairs(periodic_axes)
             } else {
@@ -1148,6 +1221,7 @@ impl FrozenInput {
                         self.momentum_transport(),
                         self.pressure_backend(),
                         self.cut.is_some(),
+                        self.geometric_interface(),
                     ))
         {
             return Err(RunSetError::Invalid("voxel pressure backend encoding"));
@@ -1158,13 +1232,6 @@ impl FrozenInput {
         {
             return Err(RunSetError::Invalid("voxel startup mode"));
         }
-        motion
-            .validate(
-                self.solid_planes().is_some() || self.has_solid_mask(),
-                self.periodic_axes(),
-                !open.is_empty(),
-            )
-            .map_err(|_| RunSetError::Invalid("voxel solid motion"))?;
         open.validate(self.periodic_axes())
             .and_then(|()| {
                 open.validate_wall_settings(
@@ -1173,6 +1240,15 @@ impl FrozenInput {
                 )
             })
             .map_err(|_| RunSetError::Invalid("voxel open boundaries"))?;
+        let translating_solid = self.solid_planes().is_some() || self.has_solid_mask();
+        if self.geometric_interface() && self.cut().is_none() {
+            // RVM22 can carry openings transverse to a translating body.
+            // Openings cannot share a periodic motion axis.
+            motion.validate_in_frame(translating_solid, self.periodic_axes())
+        } else {
+            motion.validate(translating_solid, self.periodic_axes(), !open.is_empty())
+        }
+        .map_err(|_| RunSetError::Invalid("voxel solid motion"))?;
         if self.input.walls == Walls::PeriodicPairs([false; 3]) {
             return Err(RunSetError::Invalid(
                 "voxel periodic pairs require a periodic axis",
@@ -1208,9 +1284,18 @@ impl FrozenInput {
             setup.validate(self.surface_tension())?;
         }
         numerical_geometry(&document, self.materials()?)?;
-        self.solid_box(document.geometry())?;
         let grid = document.geometry();
+        let solid = self.solid_box(grid)?;
         let mask = self.solid_mask(grid)?;
+        if self.geometric_interface() {
+            validate_geometric_interface(
+                self.momentum_transport(),
+                self.thermal().is_some(),
+                self.constituents().miscible_diffusivity().is_some(),
+                self.cut().is_some_and(|c| c.local_transport),
+            )
+            .map_err(RunSetError::Unsupported)?;
+        }
         let minimum = if let Some(cut) = self.cut() {
             if self.has_solid_mask()
                 || self.solid_planes().is_some()
@@ -1245,6 +1330,19 @@ impl FrozenInput {
                 self.momentum_transport(),
                 self.pressure_backend(),
             )?
+        };
+        let minimum = if self.geometric_interface() {
+            with_interface_payload(
+                minimum,
+                grid,
+                self.periodic_axes(),
+                open,
+                solid,
+                mask.as_ref(),
+                self.cut(),
+            )?
+        } else {
+            minimum
         };
         self.input.execution.validate(minimum)
     }
@@ -1297,11 +1395,21 @@ impl FrozenInput {
     pub fn no_slip_walls(&self) -> NoSlipWalls {
         self.input.no_slip_walls.unwrap_or_default()
     }
+    pub fn geometric_interface(&self) -> bool {
+        self.input.method == Method::PlicInterfaceSubstepsV1
+    }
+    fn phase_transport(&self) -> PhaseTransport {
+        if self.geometric_interface() {
+            PhaseTransport::PlicWithInterfaceSubsteps
+        } else {
+            PhaseTransport::DonorCell
+        }
+    }
     pub fn momentum_transport(&self) -> MomentumTransport {
         match self.input.method {
-            Method::MatchedDonorStrainJacobiV1 | Method::MatchedDonorStrainMultigridV1 => {
-                MomentumTransport::DonorCell
-            }
+            Method::MatchedDonorStrainJacobiV1
+            | Method::MatchedDonorStrainMultigridV1
+            | Method::PlicInterfaceSubstepsV1 => MomentumTransport::DonorCell,
             Method::LimitedLinearMomentumStrainV1 => MomentumTransport::LimitedLinear,
             Method::CenteredSsprk3V1 | Method::CudaCenteredSsprk3V1 => MomentumTransport::Centered,
             Method::IncrementalPressureSsprk3V1 => MomentumTransport::Incremental,
@@ -1374,8 +1482,12 @@ impl FrozenInput {
         let mut result = self.clone();
         result.input.pressure_backend = (backend != PressureBackend::Cpu).then_some(backend);
         if self.pressure_backend() != backend {
-            result.input.method =
-                Method::for_capture(self.momentum_transport(), backend, self.cut.is_some());
+            result.input.method = Method::for_capture(
+                self.momentum_transport(),
+                backend,
+                self.cut.is_some(),
+                self.geometric_interface(),
+            );
         }
         result.input.execution.executor = executor;
         result.sha256 = digest(&result.input)?;
@@ -1411,7 +1523,10 @@ impl FrozenInput {
         self.validate()?;
         Ok(ContentsEditor::new(self.input.initial.restore()?))
     }
-    pub fn construct(&self) -> Result<VoxelMaterialSimulation, RunSetError> {
+    pub fn construct(&self) -> Result<RunSimulation, RunSetError> {
+        RunSimulation::new(self.build_simulation()?, self.geometric_interface())
+    }
+    fn build_simulation(&self) -> Result<VoxelMaterialSimulation, RunSetError> {
         self.validate()?;
         let editor = ContentsEditor::new(self.input.initial.restore()?);
         let initial = editor
@@ -1535,12 +1650,21 @@ impl FrozenInput {
                 INCREMENTAL_INPUT_VERSION,
                 CUDA_CENTERED_INPUT_VERSION,
                 INCREMENTAL_CUT_INPUT_VERSION,
+                PLIC_INPUT_VERSION,
+                PLIC_CUT_INPUT_VERSION,
             ],
             MAX_BYTES,
         )?;
         Self::from_envelope(e)
     }
     fn version(&self) -> u32 {
+        if self.geometric_interface() {
+            return if self.input.cut.is_some() {
+                PLIC_CUT_INPUT_VERSION
+            } else {
+                PLIC_INPUT_VERSION
+            };
+        }
         if self.input.method == Method::CudaCenteredSsprk3V1 {
             return CUDA_CENTERED_INPUT_VERSION;
         }
@@ -1618,7 +1742,10 @@ impl FrozenInput {
         if e.schema_version != CENTERED_INPUT_VERSION
             && matches!(
                 e.schema_version,
-                CUT_INPUT_VERSION | CUDA_CENTERED_INPUT_VERSION | INCREMENTAL_CUT_INPUT_VERSION
+                CUT_INPUT_VERSION
+                    | CUDA_CENTERED_INPUT_VERSION
+                    | INCREMENTAL_CUT_INPUT_VERSION
+                    | PLIC_CUT_INPUT_VERSION
             ) != e.input.cut.is_some()
         {
             return Err(RunSetError::Unsupported("voxel input version and physics"));
@@ -1645,6 +1772,9 @@ impl FrozenInput {
     }
 }
 
+#[cfg(test)]
+#[path = "../voxel_material_plic_tests.rs"]
+mod plic_tests;
 #[cfg(test)]
 #[path = "../voxel_material_persistence_tests.rs"]
 mod tests;

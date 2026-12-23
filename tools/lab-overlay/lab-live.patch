@@ -1,0 +1,77 @@
+--- a/surrogate/playground/static/moving-solids.mjs
++++ b/surrogate/playground/static/moving-solids.mjs
+@@ -371,11 +371,11 @@
+     const rheonNotes = {
+       'dam3d-block': 'Water moves around a block fixed to the tank floor. Choose Front to watch the column fall or Top to see both passages.',
+       'dam3d-empty': 'Choose Front to watch the column fall. Back-wall depth averages the water in the first column across the tank.',
+-      paddle: 'Rheon applies a force in the blade region to bring the fluid velocity closer to the blade velocity. Water can slip through the blade. The water total includes fluid in that region.',
++      paddle: 'Waiting for the worker to identify the blade model.',
+       piston: 'One second covers the outward and return stroke. A fluid buffer drives the displayed piston from the left. The right outlet holds a fixed pressure. Water balance error includes exchange across the piston.',
+     };
+     const fine = !movingGrid && expectedGrid.reduce((n, width) => n * width, 1) >= 72 * 36 * 24;
+-    const limits = movingGrid
++    const limits = kind === 'piston'
+       ? ' This fixed grid has no moving cut cells. Loads are unvalidated.'
+       : fine ? ' Fine grids advance one step per frame. To compare grids, pause each run at the same time on the simulation clock.' : '';
+     get('model-note').textContent = rheonNotes[kind === 'dam' ? settings.scene : kind] + limits;
+@@ -416,6 +416,11 @@
+           && Math.abs(length / model.grid[axis] - model.voxel_size_m) < 1e-12))) {
+         throw new Error('The solver returned invalid voxel dimensions.');
+       }
++      if (model.engine === 'rheon' && kind === 'paddle') {
++        get('model-note').textContent = model.solver === 'Rheon · solid blade PLIC'
++          ? 'Moving cut cells follow the solid blade. The fluid matches the blade velocity normal to its surface. Water volume excludes the submerged blade. Loads are unvalidated.'
++          : 'Rheon applies a force in the blade region to bring the fluid velocity closer to the blade velocity. Water can slip through the blade. The water total includes fluid in that region. Loads are unvalidated.';
++      }
+       active = {kind, model, voxel, movingGrid, run: data.run, time: 0, initialWater: data.diagnostics?.water_m3,
+         controller: new AbortController()};
+       if (voxel) {
+--- a/surrogate/playground/README.md
++++ b/surrogate/playground/README.md
+@@ -227,11 +227,13 @@
+   balance includes exchange across that piston. The web view stops after
+   one full outward and return stroke. Choose **Replay** for a fresh run.
+   Long sequences accumulate numerical mixing across the piston buffer.
+-- **Paddle** drives the fluid inside the blade region toward the blade
+-  velocity. Slip and seepage are possible.
++- **Paddle** with **Rheon · solid blade PLIC** moves a solid through the
++  fixed grid using cut cells. At 30 voxels/m the submerged blade displaces
++  0.75 L and the initial water volume is 60.05 L. The older forced blade
++  drives fluid inside the blade region and can allow seepage. Its water
++  total includes that region and starts at 60.80 L.
+
+-The moving scenes approximate the effect of motion on a fixed grid. Neither
+-uses moving cut cells. Their forces and torques have yet to be validated.
++The moving scenes' forces and torques have yet to be validated.
+
+ The Rheon dam starts in **Show → Free surface**. This joins neighboring
+ water fractions into an approximate surface, including thin films on the
+--- a/surrogate/tests/browser_playground.cjs
++++ b/surrogate/tests/browser_playground.cjs
+@@ -697,13 +697,16 @@
+       await select('scene', 'paddle');
+       await advance('paddle', '24 × 9 × 24');
+       assert.match(await text('#model-note'), /blade velocity/);
++      const solid = (await text('#solver')).startsWith('Rheon · solid blade PLIC');
++      assert.match(await text('#model-note'), solid ? /excludes the submerged blade/ : /slip through the blade/);
++      const expectedWater = solid ? '60.05 L' : '60.80 L';
+       const coverage = () => evaluate(`(${waterCoverage})()`);
+       const initial = (await coverage()).live;
+       assert.ok(initial > 0.05, 'water fills part of the perspective paddle view');
+       const paddleTime = argv.includes('--long-paddle') ? 14 : 2;
+       const paddle = await pauseAt(paddleTime);
+       await shot('rheon-paddle-after-turns');
+-      assert.equal(await text('#water'), '60.80 L');
++      assert.equal(await text('#water'), expectedWater);
+       assert.ok(Number.parseFloat(await text('#balance')) < 1e-9);
+       const remaining = (await coverage()).live / initial;
+       assert.ok(remaining > 0.6, `visible water fell to ${Math.round(100 * remaining)}% after ${paddleTime} s`);
+@@ -713,7 +716,7 @@
+       const dry = paddle.filter(f => f >= 0 && f <= 0.01).length;
+       assert.ok(full > 24 * 24 && dry > 2 * 24 * 24, `paddle has ${full} full and ${dry} dry cells after ${paddleTime} s`);
+       await compareViews('paddle', ['fraction']);
+-      pass(`Rheon paddle at ${paddleTime} s conserves 60.80 L with ${full} full and ${dry} dry cells and ${Math.round(100 * remaining)}% of initial blue area`);
++      pass(`Rheon paddle at ${paddleTime} s conserves ${expectedWater} with ${full} full and ${dry} dry cells and ${Math.round(100 * remaining)}% of initial blue area`);
+       await click('play');
+       await select('scene', 'dam-block');
+       await advance('dam-block', '24 × 12 × 8');

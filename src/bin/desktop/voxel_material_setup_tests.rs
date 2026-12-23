@@ -1643,3 +1643,6 @@ fn new_capture_enforces_authoring_density_but_saved_adaptive_replay_keeps_origin
 
 #[path = "voxel_material_cut_tests.rs"]
 mod cut_tests;
+
+#[path = "voxel_material_interface_tests.rs"]
+mod interface;

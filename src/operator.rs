@@ -59,6 +59,14 @@ impl std::error::Error for OperatorError {}
 struct PreparedBox<'a> {
     face_weights: [&'a [f64]; 3],
     diagonal: &'a [f64],
+    elimination: Option<&'a dyn PressureElimination>,
+}
+
+/// A local Schur complement on a prepared hydraulic graph. The unmodified
+/// edge conductances remain the aggregation and Jacobi preconditioner.
+pub(crate) trait PressureElimination: Sync {
+    fn subtract(&self, pressure: &[f64], out: &mut [f64]) -> Result<(), OperatorError>;
+    fn scaled_residual(&self, residual: &[f64], dt: f64) -> f64;
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +115,8 @@ pub struct PressureOperator<'a> {
     prepared_box: Option<PreparedBox<'a>>,
     periodic: PeriodicAxes,
     solid: Option<SolidView<'a>>,
+    // For an interval solve, both endpoints must be dry to pin a row.
+    sweep_end: Option<&'a [f64]>,
     open: Option<OpenPressureBoundary<'a>>,
     interface_normals: [Option<&'a [f64]>; 3],
 }
@@ -153,6 +163,7 @@ impl<'a> PressureOperator<'a> {
             prepared_box: None,
             periodic: PeriodicAxes::default(),
             solid: None,
+            sweep_end: None,
             open: None,
             interface_normals: [None; 3],
         })
@@ -198,6 +209,7 @@ impl<'a> PressureOperator<'a> {
             prepared_box: None,
             periodic: PeriodicAxes::default(),
             solid: None,
+            sweep_end: None,
             open: None,
             interface_normals: [None; 3],
         })
@@ -286,6 +298,44 @@ impl<'a> PressureOperator<'a> {
                 });
             }
         }
+        Ok(self.with_box_weights(weights.map(|w| &*w), diagonal))
+    }
+
+    /// Interval transport supplies one common conductance per face, including
+    /// links that open or close during the step. Both endpoint meshes retain
+    /// their physical meaning. Neither is the transport graph by itself.
+    pub(crate) fn prepare_swept_box(
+        mut self,
+        next: &'a crate::CutCellGeometry,
+        weights: [&'a [f64]; 3],
+        diagonal: &'a mut [f64],
+    ) -> Result<Self, OperatorError> {
+        if !matches!(self.solid, Some(SolidView::Cut(_)))
+            || next.geometry() != self.grid
+            || self.surface.is_some()
+            || self.flat_columns.is_some()
+        {
+            return Err(OperatorError::InvalidPressureDomain);
+        }
+        if diagonal.len() != self.grid.cell_len()
+            || Axis::ALL
+                .iter()
+                .any(|&axis| weights[axis.index()].len() != self.grid.face_len(axis))
+        {
+            return Err(OperatorError::LengthMismatch);
+        }
+        self.sweep_end = Some(next.fluid_volumes());
+        Ok(self.with_box_weights(weights, diagonal))
+    }
+
+    fn with_box_weights<'s>(
+        &self,
+        weights: [&'s [f64]; 3],
+        diagonal: &'s mut [f64],
+    ) -> PressureOperator<'s>
+    where
+        'a: 's,
+    {
         let [nx, ny, nz] = self.grid.counts();
         for k in 0..nz {
             for j in 0..ny {
@@ -297,18 +347,38 @@ impl<'a> PressureOperator<'a> {
                 }
             }
         }
-        if let Some(solid) = self.solid {
-            solid.for_each_cell(|p| {
-                diagonal[self.grid.cell_unchecked(p)] = 1.0;
-            });
-        }
-        Ok(PressureOperator {
+        self.for_each_dry(|i| diagonal[i] = 1.0);
+        PressureOperator {
             prepared_box: Some(PreparedBox {
-                face_weights: weights.map(|axis| &*axis),
+                face_weights: weights,
                 diagonal,
+                elimination: None,
             }),
             ..*self
-        })
+        }
+    }
+
+    pub(crate) fn with_elimination(
+        mut self,
+        elimination: &'a dyn PressureElimination,
+    ) -> Result<Self, OperatorError> {
+        let prepared = self
+            .prepared_box
+            .as_mut()
+            .ok_or(OperatorError::InvalidPressureDomain)?;
+        prepared.elimination = Some(elimination);
+        Ok(self)
+    }
+
+    fn for_each_dry(&self, mut visit: impl FnMut(usize)) {
+        if let Some(solid) = self.solid {
+            solid.for_each_cell(|p| {
+                let i = self.grid.cell_unchecked(p);
+                if self.sweep_end.is_none_or(|end| end[i] == 0.) {
+                    visit(i);
+                }
+            });
+        }
     }
 
     pub(crate) fn prepared_diagonal(&self) -> Result<&[f64], OperatorError> {
@@ -352,9 +422,7 @@ impl<'a> PressureOperator<'a> {
     }
 
     pub(crate) fn clear_solid_pressure(&self, values: &mut [f64]) {
-        if let Some(solid) = self.solid {
-            solid.for_each_cell(|p| values[self.grid.cell_unchecked(p)] = 0.0);
-        }
+        self.for_each_dry(|i| values[i] = 0.);
     }
 
     /// Pack one weight per undirected edge. The kernel wraps all indices,
@@ -386,6 +454,13 @@ impl<'a> PressureOperator<'a> {
         dirichlet: &'s mut [f64],
         eliminate_origin: bool,
     ) -> Result<rheon_cuda::Stencil<'s>, OperatorError> {
+        if self
+            .prepared_box
+            .as_ref()
+            .is_some_and(|p| p.elimination.is_some())
+        {
+            return Err(OperatorError::InvalidPressureDomain);
+        }
         let diagonal = self.prepared_diagonal()?;
         let counts = self.grid.counts();
         if counts.contains(&1) {
@@ -401,9 +476,7 @@ impl<'a> PressureOperator<'a> {
             }
         })?;
         dirichlet.fill(0.0);
-        if let Some(solid) = self.solid {
-            solid.for_each_cell(|p| dirichlet[self.grid.cell_unchecked(p)] = 1.0);
-        }
+        self.for_each_dry(|i| dirichlet[i] = 1.);
         if eliminate_origin {
             // Eliminate the six edges incident to cell zero. Its residual
             // stays zero, so retaining the prepared diagonal is harmless.
@@ -520,12 +593,18 @@ impl<'a> PressureOperator<'a> {
     }
     pub(crate) fn row_volume(&self, cell: usize) -> f64 {
         if let Some(SolidView::Cut(cut)) = self.solid {
-            return cut.fluid_volumes()[cell];
+            let volume = cut.fluid_volumes()[cell];
+            return self.sweep_end.map_or(volume, |end| volume.max(end[cell]));
         }
         self.flat_columns
             .map_or(self.grid.cell_volume(), |g| g.cell_volume(cell).unwrap())
     }
     pub(crate) fn scaled_residual_divergence(&self, residual: &[f64], dt: f64) -> f64 {
+        let local = self
+            .prepared_box
+            .as_ref()
+            .and_then(|b| b.elimination)
+            .map_or(0., |elimination| elimination.scaled_residual(residual, dt));
         if self.flat_columns.is_none() && !matches!(self.solid, Some(SolidView::Cut(_))) {
             residual.iter().fold(0.0_f64, |a, b| a.max(b.abs())) * dt / self.grid.cell_volume()
         } else {
@@ -533,12 +612,17 @@ impl<'a> PressureOperator<'a> {
                 .iter()
                 .enumerate()
                 .filter(|(cell, _)| self.is_wet(*cell))
-                .fold(0.0_f64, |a, (cell, b)| {
+                .fold(local, |a, (cell, b)| {
                     a.max(b.abs() * dt / self.row_volume(cell))
                 })
         }
     }
     pub(crate) fn neighbor_weight(&self, axis: Axis, p: [usize; 3]) -> f64 {
+        if self.sweep_end.is_some()
+            && let Some(prepared) = &self.prepared_box
+        {
+            return prepared.face_weights[axis.index()][self.grid.face_unchecked(axis, p)];
+        }
         if self.solid.is_some_and(|solid| solid.blocks_face(axis, p)) {
             return 0.0;
         }
@@ -564,6 +648,7 @@ impl<'a> PressureOperator<'a> {
         // The fast diagonal masks count only neighbours inside the box.
         (self.surface.is_none()
             && self.face_densities.is_none()
+            && self.sweep_end.is_none()
             && !self.periodic.0.contains(&true))
         .then_some(self.weight)
     }
@@ -593,6 +678,9 @@ impl<'a> PressureOperator<'a> {
         self.surface.is_none() && self.open.is_none()
     }
     pub(crate) fn is_wet(&self, cell: usize) -> bool {
+        if self.sweep_end.is_some_and(|end| end[cell] > 0.) {
+            return true;
+        }
         self.surface.is_none_or(|s| s.is_wet(cell))
             && self
                 .solid
@@ -705,12 +793,10 @@ impl<'a> PressureOperator<'a> {
         }
         if let Some(prepared) = &self.prepared_box {
             self.apply_prepared_box(pressure, out, prepared.face_weights)?;
-            if let Some(solid) = self.solid {
-                solid.for_each_cell(|p| {
-                    let cell = self.grid.cell_unchecked(p);
-                    out[cell] = pressure[cell];
-                });
+            if let Some(update) = prepared.elimination {
+                update.subtract(pressure, out)?;
             }
+            self.for_each_dry(|cell| out[cell] = pressure[cell]);
             self.add_periodic_edges(pressure, out)?;
             return self.add_open_diagonal(pressure, out);
         }

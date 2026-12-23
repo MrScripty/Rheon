@@ -127,6 +127,34 @@ fn profiled_duct(high: bool, fractions: &[f64]) -> Simulation {
 }
 
 #[test]
+fn geometric_forcing_uses_the_same_integrated_inlet_as_an_ordinary_step() {
+    let build = || {
+        let mut sim = profiled_duct(false, &[0.; 192]);
+        sim.enable_integrated_inlet_ramp(0.5).unwrap();
+        GeometricTank::new(sim).unwrap()
+    };
+    let mut reference = build();
+    let mut forced = build();
+    let zero = [Axis::X, Axis::Y, Axis::Z].map(|a| vec![0.; grid().face_len(a)]);
+    for _ in 0..3 {
+        let expected = reference.step(0.05, |_| false).unwrap();
+        let actual = forced
+            .step_forced(expected.dt, zero.each_ref().map(Vec::as_slice), |_| false)
+            .unwrap();
+        assert!(expected.transport.phase_volumes[0] > 0.);
+        assert_eq!(
+            actual.step.transport.phase_volumes,
+            expected.transport.phase_volumes
+        );
+        assert_eq!(
+            forced.state().liquid_fraction(),
+            reference.state().liquid_fraction()
+        );
+        assert_eq!(forced.last_report().unwrap().time, expected.time);
+    }
+}
+
+#[test]
 fn two_mixed_cells_share_the_swept_water_in_either_direction() {
     // Equal densities give an exact prescribed plug. The three
     // successive phase traces are 1, 1/2, 0 up to rounding.
@@ -232,24 +260,27 @@ fn a_tank_source_uses_mass_on_both_sides_of_the_interface() {
 }
 
 #[test]
-fn geometric_tanks_reject_open_periodic_capillary_and_started_states() {
+fn geometric_tanks_admit_open_periodic_and_capillary_but_reject_started_states() {
     let f = [0.5; 192];
     let pair = MaterialPair::water_air();
     let mut old = Simulation::new(grid(), pair, &f, config()).unwrap();
     old.step(0.001, |_| false).unwrap();
-    for incompatible in [
+    for sim in [
         duct(false),
         Simulation::new_with_periodic_axes(grid(), pair, &f, config(), [true, false, false])
             .unwrap(),
         Simulation::new_with_surface_tension(grid(), pair, &f, config(), [false; 3], 0.072)
             .unwrap(),
-        old,
     ] {
-        assert!(matches!(
-            GeometricTank::new(incompatible),
-            Err(Error::InvalidSettings)
-        ));
+        let mut tank = GeometricTank::new(sim).unwrap();
+        assert!(tank.last_report().is_none());
+        tank.step(0.001, |_| false).unwrap();
+        assert!(tank.last_report().is_some());
     }
+    assert!(matches!(
+        GeometricTank::new(old),
+        Err(Error::InvalidSettings)
+    ));
 }
 
 #[test]

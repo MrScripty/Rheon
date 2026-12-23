@@ -9,6 +9,44 @@ acceptance checks from current state. Work in the existing checkout
 without staging unrelated changes. Independent contributors own only
 the assigned implementation and local tests.
 
+## Current priority — water and air around obstacles
+
+On December 21 the user reported widespread intermediate phase
+fractions in Surrogate Lab. Prioritize conservative interface transport
+on the production material path. Retain the recorded donor scheme for
+replay and make geometric advection available to new runs with masks,
+closed meshes, translation and open faces. The existing lab studies
+pin a separate solver revision.
+
+The [geometric transport study](../../implementation/voxel-geometric-transport.md)
+covers translation and reversal, periodic seams, pressure reversal,
+masked and cut geometry, moving-body momentum and nine paired Lab scenes.
+With wall orientation tracking the moving blade mixed share fell
+from 87.93% with donor transport to 7.75%. The open drain retained
+0.56 mL of 40.96 L after 7 s. Spatial refinement changed water past
+the first cascade drop by about 1% and gas captured by the submerged
+cup by about 52% at 0.5 s. The free-rise control also showed a
+spatial discrepancy. The [three-grid study](../../implementation/voxel-rising-gas.md)
+found a smaller spread with a volume-matched sphere. The initial
+acceleration, reversible advection and coupled rise benchmarks now
+have independent checks.
+
+The optional gas label now moves with the gas flux and reports its
+inventory and exchange through openings. Initial checks cover reversal,
+boundedness, passivity, cancellation and cut geometry. Compare the
+complete cup history and rim bypass at matched spatial and temporal
+resolution before using a capture volume as a reference target.
+
+The fixed-grid moving mesh path now supports prescribed translation
+and rotation of resolved rigid shells with open flow. The
+[moving inlet example](../../../examples/voxel_moving_inlet.rs) records
+phase volumes, pressure and velocity around a moving bracket. Tests
+check both ends of a translating hollow shell against analytic phase
+overlap, including reversed flow and exchanged phases. Continue to
+evaluate grid dependence in deforming flows separately from these
+uniform translation checks. Keep historical forced paddle and
+translating-frame recordings distinct from moving mesh results.
+
 ## Engineering readiness
 
 **Rheon's strongest use today is controlled incompressible flow around
@@ -74,7 +112,7 @@ These paths have different coverage.
 | Unmeasured inlet velocities | In the [120 s inlet study](../../implementation/voxel-inlet-gaps.md), moving 0.023 m³/s from the roof gap toward the ledge at fixed total flow lowered pooled U error by 15.82% with limited transport. At 6 H the U error rose under Y refinement for every tested inlet with both methods. |
 | Momentum in the wake | In the [graded shear study](../../implementation/voxel-graded-shear.md), refining the lower wake from 8 to 20 layers reduced covariance RMS error at 6 H by about 31% with limited momentum. At half the step height, downward advective and turbulent transport together reached 16.60 mPa against 44.03 mPa inferred from the experiment. The [streamwise k and ω option](../../implementation/voxel-graded-scalars.md) improved the isolated translation test. The simulated wake still has a large velocity deficit. |
 | Lower wake | Across 29 [graded step runs](../../implementation/voxel-graded-balance.md), every regional X momentum balance closed within 3.42 × 10⁻¹⁶ N s. Near reattachment, measured mean velocities imply more transfer toward the floor than Rheon predicts. Estimates of vertical speed from the measured U profiles also differ from the V measurements. A single periodic plane can accelerate spanwise invariant controls. |
-| Heat and motion | [Heat transfer](../../../src/voxel_material/README.md#heat-transfer) uses fixed density and viscosity. [Translating solids](../../../src/voxel_material/README.md#translating-solid-box) have restricted geometry and motion. The fixed cut mesh cannot rotate or move. |
+| Heat and motion | [Heat transfer](../../../src/voxel_material/README.md#heat-transfer) uses fixed density and viscosity. [Translating solids](../../../src/voxel_material/README.md#translating-solids) can be boxes, masks or cut meshes. The translating frame requires periodic motion axes. [MovingCutTank](../../implementation/voxel-geometric-transport.md#moving-mesh-and-open-flow) supports prescribed translation and rotation on a fixed grid with open faces. |
 | Compressible gas | The [CPU Euler solver](../../api/compressible.md) supports inviscid ideal gas and species in rectangular domains. Viscous compressible flow around CAD parts remains open. |
 
 Higher voxel density generally helps when the same wall features are
@@ -606,11 +644,9 @@ flow. Both component errors improved at seven stations on eight runs.
 Instantaneous forces balance including the wall and inlet reactions.
 The shear at the measured peak remains 43% low.
 
-**Next priority.** Couple the quadratic stress to the graded solver
-as an opt-in experiment. Check energy across a complete time step,
-including mixed stresses, the implicit Y solve, wall and inlet work,
-pressure correction and the production supplied to k and ω. Verify
-cancellation, time refinement and stress limiting before repeating the
-step comparison for velocity, reattachment, pressure and shear.
+The [coupled comparison](../../implementation/voxel-coupled-stress.md)
+improved reattachment and worsened U RMS error across ten pairs.
+Keep linear SST as the default. Investigate why the weak curl of the
+modeled shear differs in sign from the measured field above the wake.
 Keep turbulent cut-wall loads outside the validated scope.
 See the [open questions](issues.md).

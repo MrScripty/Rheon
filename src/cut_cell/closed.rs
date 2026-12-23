@@ -6,10 +6,32 @@ use std::array;
 
 type Point = [f64; 3];
 type Result<T> = std::result::Result<T, CutCellError>;
-const MAX_PAIR_VISITS: usize = 8_000_000;
-const MAX_PAIR_TESTS: usize = 1_000_000;
+/// Each shell has its own topology check. Bound all triangle-pair work
+/// across one construction, even when the source consists of many shells.
+pub(super) struct Checks {
+    visits: usize,
+    tests: usize,
+}
+
+impl Default for Checks {
+    fn default() -> Self {
+        Self {
+            visits: 8_000_000,
+            tests: 1_000_000,
+        }
+    }
+}
 
 pub(super) fn validate(mesh: &CollisionMesh, scale: &Scale, budget: &mut Budget) -> Result<()> {
+    validate_with_work(mesh, scale, budget, &mut Checks::default())
+}
+
+pub(super) fn validate_with_work(
+    mesh: &CollisionMesh,
+    scale: &Scale,
+    budget: &mut Budget,
+    work: &mut Checks,
+) -> Result<()> {
     let mut points = budget.zeros::<Point>(mesh.vertices().len())?;
     for (v, &source) in points.iter_mut().zip(mesh.vertices()) {
         *v = scale.lattice(source);
@@ -38,20 +60,19 @@ pub(super) fn validate(mesh: &CollisionMesh, scale: &Scale, budget: &mut Budget)
     }
     // The sweep is bounded even for a mesh whose every projection overlaps.
     boxes.sort_unstable_by(|a, b| a.lo[0].total_cmp(&b.lo[0]).then(a.id.cmp(&b.id)));
-    let mut visits = MAX_PAIR_VISITS;
-    let mut tests = MAX_PAIR_TESTS;
+    let Checks { visits, tests } = work;
     for (k, a) in boxes.iter().enumerate() {
         for b in &boxes[k + 1..] {
             if b.lo[0] > a.hi[0] + ROUND {
                 break;
             }
-            visits = visits
+            *visits = visits
                 .checked_sub(1)
                 .ok_or(CutCellError::RasterizationLimit)?;
             if (1..3).any(|d| a.hi[d] + ROUND < b.lo[d] || b.hi[d] + ROUND < a.lo[d]) {
                 continue;
             }
-            tests = tests
+            *tests = tests
                 .checked_sub(1)
                 .ok_or(CutCellError::RasterizationLimit)?;
             if !separate(mesh.triangles()[a.id], mesh.triangles()[b.id], &points) {

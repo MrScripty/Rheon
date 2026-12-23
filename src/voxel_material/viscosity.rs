@@ -127,6 +127,10 @@ pub struct ViscosityReport {
     /// Tangential stress magnitudes over cut patches at the viscous stage.
     /// Absent for other geometries and for unrepresentable summaries.
     pub cut_wall_shear: Option<CutWallShear>,
+    /// Force and torque on the solid about its centroid. On a fixed
+    /// geometry these sum tangential reactions at patch positions. The
+    /// moving-cut update reports the force and torque work-conjugate to
+    /// rigid motion, including normal strains at blocked MAC samples.
     pub wall_reaction: ForceTorque,
     /// Part of the reported solid shear force (N) whose transpose lands
     /// on fixed velocity samples, for example at a reentrant corner.
@@ -282,22 +286,52 @@ impl MaterialViscosityWorkspace {
         weight: f64,
         trace: f64,
     ) -> Result<(), VoxelMaterialError> {
+        self.strain_row::<SOLID>(state, dofs, weight, trace, None)
+            .map(|_| ())
+    }
+
+    // A moving wall supplies an additive velocity at selected samples.
+    // Evaluate relative speeds before forming a strain to cancel a
+    // rigidly co-moving field even when the individual speeds are large.
+    // The caller uses the returned signed strain for the wall transpose.
+    fn strain_row<const SOLID: bool>(
+        &mut self,
+        state: &VoxelMaterialState,
+        dofs: &[Dof],
+        weight: f64,
+        trace: f64,
+        offsets: Option<&[f64; 4]>,
+    ) -> Result<f64, VoxelMaterialError> {
         if weight == 0.0 {
-            return Ok(());
+            return Ok(0.);
         }
         let mut strain = trace;
         let mut absolute_strain = trace.abs();
         let mut alpha = [0.0; 4];
         let mut alpha_sum = 0.0;
         for (i, dof) in dofs.iter().enumerate() {
-            let speed = state.velocity[dof.axis][dof.index];
-            if dof.mass == 0.0 && speed == 0.0 {
+            let stored = state.velocity[dof.axis][dof.index];
+            let offset = offsets.map_or(0., |v| v[i]);
+            if dof.mass == 0.0 && stored == 0.0 && offset == 0.0 {
                 continue;
             }
+            let speed = if offset == 0. {
+                stored
+            } else {
+                state.viscous_sum(stored + offset)?
+            };
             let term = state.strain_product(dof.coefficient, speed)?;
             strain = viscous_value(strain + term)?;
-            if term != 0. || absolute_strain != 0. {
-                let magnitude = if term == 0. { 0. } else { term.abs().next_up() };
+            let scale = if offset == 0. {
+                term.abs()
+            } else {
+                state.strain_product(
+                    dof.coefficient.abs(),
+                    (stored.abs() + offset.abs()).next_up(),
+                )?
+            };
+            if scale != 0. || absolute_strain != 0. {
+                let magnitude = if scale == 0. { 0. } else { scale.next_up() };
                 absolute_strain = viscous_value((absolute_strain + magnitude).next_up())?;
             }
             if dof.mass > 0.0 {
@@ -347,7 +381,7 @@ impl MaterialViscosityWorkspace {
             self.row_bound[dof.axis][dof.index] =
                 upper(self.row_bound[dof.axis][dof.index] + bound)?;
         }
-        Ok(())
+        Ok(strain)
     }
     fn assemble(
         &mut self,
@@ -432,6 +466,16 @@ impl MaterialViscosityWorkspace {
         region: Region,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), VoxelMaterialError> {
+        self.assemble_bulk_with_wall(state, region, None, cancelled)
+    }
+
+    fn assemble_bulk_with_wall(
+        &mut self,
+        state: &VoxelMaterialState,
+        region: Region,
+        moving: Option<super::moving::Walls<'_>>,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<(), VoxelMaterialError> {
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
         if self.gpu.is_some() {
             return self.assemble_cuda(state, region, cancelled);
@@ -468,7 +512,14 @@ impl MaterialViscosityWorkspace {
                             region.sample(state, d, hi, a)?,
                         ];
                         let volume = state.wet_volume(self.grid.cell_unchecked(p));
-                        self.strain(state, &dofs, multiply(2.0, multiply(mu, volume)?)?)?;
+                        let weight = multiply(2.0, multiply(mu, volume)?)?;
+                        if let Some(wall) = moving
+                            && dofs.iter().any(|sample| sample.mass == 0.)
+                        {
+                            self.rigid_normal(state, wall, &dofs, weight)?;
+                        } else {
+                            self.strain(state, &dofs, weight)?;
+                        }
                     }
                 }
             }

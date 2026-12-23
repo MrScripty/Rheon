@@ -39,16 +39,33 @@ budgets. The default implementation runs on the CPU. The
 convective momentum update offers donor-cell, limited linear and experimental
 centered transport with either absolute or incremental pressure.
 
-The [live 3D tanks](../../docs/implementation/voxel-live.md#water-surface-transport-in-the-dam-and-paddle)
-opt into [GeometricTank](step/forced.rs). This owner wraps a fresh sealed
-simulation with CPU or CUDA pressure and host donor momentum, optionally
-with a stationary floor block. The [geometric phase update](transport/geometric.rs) estimates a
+The [live 3D tanks](../../docs/implementation/voxel-live.md) opt into
+[geometric water–air transport](../../docs/implementation/voxel-geometric-transport.md).
+Pass a fresh single-grid simulation with host donor momentum to
+[GeometricTank::with_interface_substeps](step/forced.rs). It accepts masks, boxes, cut
+meshes, translating solids, periodic pairs and open faces. For a
+reversing duct use [OscillatingInlet::with_interface_substeps](step/ramp.rs).
+For prescribed motion in a stationary grid with open boundaries use
+[MovingCutTank](step/rigid.rs) and the
+[rotating bracket example](../../examples/voxel_moving_inlet.rs).
+The [geometric phase update](transport/geometric.rs) estimates a
 local interface plane, integrates outgoing slabs and limits their joint export
 of each phase. It borrows the candidate velocity buffers for face traces
 until momentum overwrites them. The same trace drives fraction transport
 and the density-weighted mass flux. `step` supports gravity and timestep
 retries. `step_forced` takes accelerations on MAC faces for a specified
 interval, so the caller must resample them after a stability rejection.
+For a thin layer at a closed face the solver can carry the
+[wall plane orientation](transport/geometric/wall.rs) through a local
+stretch. The fraction sets the offset on every step. Add
+`GeometricTank::interface_substeps_payload(sim.state())?` to the base memory
+budget for accepted and trial orientations. A geometric reversing
+duct also needs `integrated_inlet_payload`.
+Full-cell runs can enable surface tension and static outer wall
+angles. Check `capillary_timestep_limit()` before external forcing.
+For spherical drops and bubbles [sphere_fractions](sphere.rs) computes
+initial cell averages without rounding to a binary mask. See the
+[rising gas study](../../docs/implementation/voxel-rising-gas.md).
 The default simulation and its recordings retain donor phase transport.
 
 In an empty tank with two free-slip ends, [exactly repeated planes](span.rs)
@@ -132,8 +149,10 @@ The builder validates the indexed shell and accepts resolved concavities.
 The convex constructor remains available. The solver charges the shared
 geometry, source triangles and flux tree once. The thermal model adds three
 cell arrays. Add the optional momentum predictor separately to
-`minimum_payload_with_cut_cells`. Body motion and surface tension are
-unsupported. [Desktop drafts](../bin/desktop/README.md#import-a-fixed-solid-with-cut-cells)
+`minimum_payload_with_cut_cells`. For a translating mesh use
+`minimum_payload_with_cut_cells_and_motion` and see
+[translating solids](#translating-solids). Surface tension is unsupported
+on cut meshes. [Desktop drafts](../bin/desktop/README.md#import-a-fixed-solid-with-cut-cells)
 and [RVM17, RVM19 and RVM21 recordings](../../docs/api/recording.md#fixed-cut-cell-solids)
 store the placed mesh for independent replay.
 
@@ -329,7 +348,9 @@ call `sst::reynolds_stress` with `ReynoldsLaw::Linear` or
 `ReynoldsLaw::Qcr2000`. Call `quadratic_balance(cancelled)` on the
 layered solver to check the corresponding forces and power without
 advancing the flow. These diagnostic calls leave the stress used in
-`advance` unchanged.
+`advance` unchanged. To [advance with quadratic stress](../../docs/implementation/voxel-coupled-stress.md)
+call `enable_quadratic_stress()?` before the first accepted step.
+Linear SST remains the default.
 
 To compare [limited momentum transport](../../docs/implementation/voxel-graded-transport.md)
 with donor transport, call `enable_limited_momentum()?` before the first
@@ -876,8 +897,7 @@ pressure integration uses panel centers with one-sided linear extrapolation
 from two fluid pressure points where available and the adjacent pressure when
 a closed outer wall leaves only one point. The reported shear uses the same
 explicit wall stress applied to the fluid. The wetting controls apply to
-domain walls. Curved objects, moving-object coupling, and wetting on this
-immersed solid remain open.
+domain walls. Contact angles on this immersed solid remain open.
 
 The 8³ stratified hydrostatic fixture predicted a lift of `2.069296875 N`
 to within `1e-9 N` of the displaced liquid and gas weight. A linear shear
@@ -914,7 +934,7 @@ default to zero. The open SST wrapper can prescribe them on one plane.
 Open boundaries exchange sensible heat by advection. Outer wall conduction
 and contact-angle settings apply to solid faces.
 
-The donor transport balances each phase's volume against inward and outward
+Donor and geometric transport balance each phase's volume against inward and outward
 face fluxes. The volume-flux correction includes one pressure face so it can
 preserve prescribed inlet speeds while correcting the residual divergence.
 The reported transfers use the corrected fluxes. They include both phase
@@ -951,19 +971,22 @@ analytical gradient at the start of each interval. The fixture checks the
 balance of wall shear, applied force, and momentum change on every step.
 Run `cargo test --locked --no-default-features --test voxel_no_slip_contract -- --nocapture`.
 
-## Translating solid box
+## Translating solids
 
-`VoxelMaterialPhysics::solid_motion` selects a fixed box, prescribed translation
+`VoxelMaterialPhysics::solid_motion` selects a fixed solid, prescribed translation
 with constant acceleration, or free translation along selected periodic axes.
 Free translation takes a positive mass, initial velocity, and constant applied
-force. Gravity acts on both the fluid and the free box. The admitted profile
-uses one aligned box and uses periodic pairs or solid walls for exterior faces.
-Rotation, moving contact lines on the box, and translating reservoirs are
-outside this profile.
+force. Gravity acts on both the fluid and the free body. A box, a mask
+or a cut mesh can move in a single translating frame. Open faces can be
+transverse to the translation. Inlet tangential velocities are relative
+to the grid. The frame motion contributes to the world momentum carried by
+material entering or leaving. The archived moving-solid format excludes
+open boundaries and moving cut meshes. Rotation, deformation and contact
+angle dynamics are outside this model.
 
-The numerical grid follows the box. Fluid has zero relative normal speed at
+The numerical grid follows the solid. Fluid has zero relative normal speed at
 its faces and the viscosity update enforces tangential no slip. The unchanged
-box footprint still displaces both phases when it crosses the periodic seam.
+solid footprint still displaces both phases when it crosses the periodic seam.
 Add `solid_frame().translation_m` to grid positions and
 `solid_frame().velocity_m_s` to face speeds to recover world coordinates and
 velocities. Wrap world positions on the periodic axes for display. When a
@@ -974,8 +997,10 @@ frame contributes a uniform acceleration opposite the frame acceleration.
 
 Free translation uses the pressure-projected response to a unit frame speed
 change in each active direction. It solves the small response system so the
-combined box and fluid momentum changes by the applied and gravitational
-impulse over the interval. The projection incorporates the resulting velocity
+combined body and fluid momentum changes by the external impulse over the
+interval, including wall reactions and open-face momentum transfer.
+With open faces, each response subtracts a reference solve with the same
+prescribed boundary data. The projection incorporates the resulting velocity
 change and the box displacement uses the mean of the interval's endpoint
 velocities. The recorded fluid impulse is the conservative momentum exchange
 used by this update. The separate pressure and viscous forces and torques

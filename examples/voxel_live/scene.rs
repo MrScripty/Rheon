@@ -9,6 +9,7 @@ pub(super) enum Scene {
     Spill,
     Air,
     Paddle,
+    ForcedPaddle,
 }
 
 impl Scene {
@@ -20,6 +21,7 @@ impl Scene {
             Self::Spill => "grid3d-spill-return",
             Self::Air => "grid3d-air-only",
             Self::Paddle => "grid3d-paddle",
+            Self::ForcedPaddle => "grid3d-paddle-forced",
         }
     }
 
@@ -34,6 +36,7 @@ impl Scene {
             Self::Spill,
             Self::Air,
             Self::Paddle,
+            Self::ForcedPaddle,
         ]
         .into_iter()
         .find(|s| s.name() == name)?;
@@ -54,7 +57,7 @@ impl Scene {
                 [nx, ny, nz].iter().all(|v| (8..=256).contains(v))
                     && nx.checked_mul(ny)?.checked_mul(nz)? <= 144 * 72 * 48
             }
-            Self::Paddle => {
+            Self::Paddle | Self::ForcedPaddle => {
                 matches!(nx, 24 | 48) && (ny, nz, density) == (3 * nx / 8, nx, 5 * nx / 4)
             }
             _ => matches!(nx, 24 | 48) && (ny, nz, density) == (nx / 4, nx / 3, nx),
@@ -88,7 +91,7 @@ impl Scene {
                 match self {
                     Self::Dam { .. } => f64::from(x < (nx + 2) / 4 && y < ny.div_ceil(2)),
                     Self::Air => 0.,
-                    Self::Paddle => (0.095 / h - y as f64).clamp(0., 1.),
+                    Self::Paddle | Self::ForcedPaddle => (0.095 / h - y as f64).clamp(0., 1.),
                     Self::Spill | Self::Retained => {
                         // The wet extension behind the piston supplies the prescribed
                         // swept volume. A spanwise perturbation matches the live tank.

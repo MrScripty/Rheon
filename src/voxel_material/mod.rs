@@ -8,11 +8,14 @@ mod cuda_pressure;
 mod flux_tree;
 mod inlet;
 pub mod layered;
+mod moving;
+pub use moving::{FluidFragment, FragmentAperture, FragmentConnection, MovingTransportReport};
 mod pressure;
 mod pressure_work;
 mod solid_load;
 mod solid_motion;
 mod span;
+mod sphere;
 pub mod sst_column;
 pub use sst_column::ChannelForcing;
 mod state;
@@ -28,29 +31,32 @@ pub use capillarity::WallContactAngles;
 pub(crate) use pressure::multigrid_reference;
 pub use pressure::{
     CutPressureWeights, MaterialProjectionWorkspace, PressureBackend, ProjectedVelocity,
-    ProjectionReport,
+    ProjectionReport, RigidWallVelocity,
 };
 pub use pressure_work::{CutHydrostaticWork, CutPressureWork};
 pub use solid_load::{CutPressureBalance, CutPressureForces, CutWallLoad, ForceTorque, SolidLoad};
 pub use solid_motion::{SolidFrame, SolidMotion, TranslationReport};
+pub use sphere::sphere_fractions;
 pub use state::{MaterialPair, MaterialProperties, VoxelMaterialError, VoxelMaterialState};
 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
 pub use step::resident::{ChannelPlane, ResidentChannel, ResidentStep};
 pub use step::{
     AdaptiveCutCells, AdaptiveStepReport, AlignedWallLoad, BackwardStep, CutPressureResponse,
     CutWallWork, ForcedCutReport, ForcedCutSimulation, GeometricTank, MatchedPressure,
-    MomentTransfer, NormalPressure, OpenMomentum, OpenSstSimulation, OscillatingInlet,
-    RefinedCutCells, RefinedEnergy, RefinedEnergyStage, RefinedOpenMomentum, RefinedStepReport,
-    SubfacePressure, TemporalDifference, TemporalTolerance, VoxelConstituents, VoxelMaterialConfig,
-    VoxelMaterialPhysics, VoxelMaterialSimulation, VoxelMaterialStage, VoxelMaterialStepReport,
-    WallBlock,
+    MomentTransfer, MovingCutStep, MovingCutTank, NormalPressure, OpenMomentum, OpenSstSimulation,
+    OscillatingInlet, RefinedCutCells, RefinedEnergy, RefinedEnergyStage, RefinedOpenMomentum,
+    RefinedStepReport, SubfacePressure, TemporalDifference, TemporalTolerance, VoxelConstituents,
+    VoxelMaterialConfig, VoxelMaterialPhysics, VoxelMaterialSimulation, VoxelMaterialStage,
+    VoxelMaterialStepReport, WallBlock,
 };
 pub use stokes::{CutStokesReport, CutStokesSimulation};
 pub use thermal::{OpenHeat, ThermalConfig, ThermalInput, ThermalReport};
 pub(crate) use transport::BinaryDiffusion;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use transport::cut_phase_volumes;
-pub use transport::{MomentumTransport, OpenExchange, TransportReport};
+pub use transport::{
+    GasTagReport, MomentumTransport, OpenExchange, PhaseTransport, TransportReport,
+};
 pub use viscosity::{
     ChannelEddyViscosity, ChannelSstBalance, ChannelSstReport, CubicWallShear,
     CutWallCubicEstimate, CutWallEstimate, CutWallShear, CutWallYPlus, InterfaceViscosity,

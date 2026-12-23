@@ -3,6 +3,7 @@ mod planar;
 mod prism;
 mod reconstruction;
 mod response;
+mod rigid;
 pub(in crate::voxel_material) use response::WallStripAudit;
 use response::fallback_fraction;
 pub use response::{WallSourceResponse, WallStripRegion};
@@ -59,76 +60,85 @@ fn anchors(
     // A concave notch may have a second wall in the outward octant.
     // Search both transverse directions and check actual line of sight.
     let general = cut.source_mesh().policy() == crate::MeshPolicy::TwoSidedSurface;
-    let candidates = if general { 27 } else { 8 };
-    for mask in 0..candidates {
-        if span.is_some_and(|d| mask & (1 << d) != 0) {
-            continue;
-        }
-        let mut q = cell;
-        for d in 0..3 {
-            if general {
-                q[d] = (q[d] + (mask / 3_usize.pow(d as u32)) % 3).saturating_sub(1);
-            } else if mask & (1 << d) != 0 {
-                q[d] = if normal[d] >= 0.0 {
-                    q[d] + 1
-                } else {
-                    q[d].saturating_sub(1)
-                };
-            }
-        }
-        let Some(i) = grid.cell_index(q) else {
-            continue;
-        };
-        if cut.fluid_volumes()[i] != grid.cell_volume() {
-            continue;
-        }
-        let position = grid
-            .cell_position(q)
-            .ok_or(VoxelMaterialError::GeometryMismatch)?;
-        let mut distance = 0.0;
-        let mut length_sq = 0.0;
-        for d in 0..3 {
-            let dx = position[d] - wall.centroid_m[d];
-            distance += normal[d] * dx;
-            length_sq += dx * dx;
-        }
-        // A clipped centroid can be exactly on a cell face. Permit
-        // subtraction error at large absolute coordinates, but require
-        // a resolved normal distance even there.
-        let roundoff = 16.0 * f64::EPSILON * position.iter().map(|v| v.abs()).sum::<f64>();
-        if distance < half - roundoff.min(0.5 * half) {
-            continue;
-        }
-        // Reflection across the duct can exchange which of two mathematically
-        // equidistant centres rounds nearer. Split the area only when the
-        // offsets along the normal agree as well. This preserves the stencil
-        // of a planar wall and does not depend on the input velocities.
-        if let Some(s) = span
-            && best.count > 0
-        {
-            let tolerance = 16.
-                * f64::EPSILON
-                * (0..3)
-                    .filter(|&d| d != s)
-                    .map(|d| position[d].abs() + wall.centroid_m[d].abs() + h[d])
-                    .sum::<f64>();
-            if (length_sq.sqrt() - minimum.sqrt()).abs() <= tolerance
-                && (distance - best.points[0].1).abs() <= tolerance
-            {
-                best.points[best.count] = (q, distance);
-                best.count += 1;
+    // Preserve the one-cell stencil whenever possible. A second ring
+    // can reach the open end of a narrow slot without crossing a wall.
+    let max_radius = if general { 2 } else { 1 };
+    for radius in 1..=max_radius {
+        let width: usize = 2 * radius + 1;
+        let candidates = if general { width.pow(3) } else { 8 };
+        for mask in 0..candidates {
+            if span.is_some_and(|d| mask & (1 << d) != 0) {
                 continue;
             }
+            let mut q = cell;
+            for d in 0..3 {
+                if general {
+                    q[d] = (q[d] + (mask / width.pow(d as u32)) % width).saturating_sub(radius);
+                } else if mask & (1 << d) != 0 {
+                    q[d] = if normal[d] >= 0.0 {
+                        q[d] + 1
+                    } else {
+                        q[d].saturating_sub(1)
+                    };
+                }
+            }
+            let Some(i) = grid.cell_index(q) else {
+                continue;
+            };
+            if cut.fluid_volumes()[i] != grid.cell_volume() {
+                continue;
+            }
+            let position = grid
+                .cell_position(q)
+                .ok_or(VoxelMaterialError::GeometryMismatch)?;
+            let mut distance = 0.0;
+            let mut length_sq = 0.0;
+            for d in 0..3 {
+                let dx = position[d] - wall.centroid_m[d];
+                distance += normal[d] * dx;
+                length_sq += dx * dx;
+            }
+            // A clipped centroid can be exactly on a cell face. Permit
+            // subtraction error at large absolute coordinates, but require
+            // a resolved normal distance even there.
+            let roundoff = 16.0 * f64::EPSILON * position.iter().map(|v| v.abs()).sum::<f64>();
+            if distance < half - roundoff.min(0.5 * half) {
+                continue;
+            }
+            // Reflection across the duct can exchange which of two mathematically
+            // equidistant centres rounds nearer. Split the area only when the
+            // offsets along the normal agree as well. This preserves the stencil
+            // of a planar wall and does not depend on the input velocities.
+            if let Some(s) = span
+                && best.count > 0
+            {
+                let tolerance = 16.
+                    * f64::EPSILON
+                    * (0..3)
+                        .filter(|&d| d != s)
+                        .map(|d| position[d].abs() + wall.centroid_m[d].abs() + h[d])
+                        .sum::<f64>();
+                if (length_sq.sqrt() - minimum.sqrt()).abs() <= tolerance
+                    && (distance - best.points[0].1).abs() <= tolerance
+                {
+                    best.points[best.count] = (q, distance);
+                    best.count += 1;
+                    continue;
+                }
+            }
+            if length_sq < minimum
+                && (!general
+                    || cut
+                        .source_mesh()
+                        .visible_from_wall(wall.centroid_m, position, distance))
+            {
+                best.points[0] = (q, distance);
+                best.count = 1;
+                minimum = length_sq;
+            }
         }
-        if length_sq < minimum
-            && (!general
-                || cut
-                    .source_mesh()
-                    .visible_from_wall(wall.centroid_m, position, distance))
-        {
-            best.points[0] = (q, distance);
-            best.count = 1;
-            minimum = length_sq;
+        if best.count > 0 {
+            break;
         }
     }
     if best.count == 0 {
@@ -162,9 +172,20 @@ fn visit_terms(
     cut: &CutCellGeometry,
     wall: &CutCellWall,
     area: f64,
-    mut visit: impl FnMut(&[Dof; 4], f64, &[(Axis, f64)]) -> Result<(), VoxelMaterialError>,
+    visit: impl FnMut(&[Dof; 4], f64, &[(Axis, f64)]) -> Result<(), VoxelMaterialError>,
 ) -> Result<Option<WallSample>, VoxelMaterialError> {
     let mu = state.materials.viscosity(state.liquid_fraction[wall.cell]);
+    visit_terms_at_viscosity(state, cut, wall, area, mu, visit)
+}
+
+fn visit_terms_at_viscosity(
+    state: &VoxelMaterialState,
+    cut: &CutCellGeometry,
+    wall: &CutCellWall,
+    area: f64,
+    mu: f64,
+    mut visit: impl FnMut(&[Dof; 4], f64, &[(Axis, f64)]) -> Result<(), VoxelMaterialError>,
+) -> Result<Option<WallSample>, VoxelMaterialError> {
     if mu == 0.0 {
         return Ok(None);
     }
@@ -368,8 +389,9 @@ pub struct CutWallShear {
 }
 
 /// Dimensionless wall spacing at the viscous stage, before projection.
-/// Zero-viscosity patches are excluded. Mixed wall cells use effective
-/// density and viscosity. The peak refers to the first maximum of y+,
+/// Zero-viscosity patches are excluded. A moving wall uses the adjoining
+/// fluid control's density and viscosity in divided cells. Mixed controls
+/// use effective properties. The peak refers to the first maximum of y+,
 /// which can occur at a different patch from the maximum shear stress.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CutWallYPlus {
@@ -399,12 +421,13 @@ impl SpacingTotals {
         &mut self,
         state: &VoxelMaterialState,
         wall: &CutCellWall,
+        fraction: f64,
         area: f64,
         force_magnitude: f64,
         distance: f64,
     ) -> Result<(), VoxelMaterialError> {
         let stress = state.viscous_ratio(force_magnitude, area)?;
-        let (speed, Some(value)) = state.friction_and_spacing(wall, stress, distance)? else {
+        let (speed, Some(value)) = state.friction_and_spacing(fraction, stress, distance)? else {
             return Ok(());
         };
         if self.area == 0. || value > self.peak {
@@ -450,6 +473,7 @@ impl ShearTotals {
         &mut self,
         state: &VoxelMaterialState,
         wall: &CutCellWall,
+        fraction: f64,
         area: f64,
         [x, y, z]: [f64; 3],
         distance: Option<f64>,
@@ -467,7 +491,7 @@ impl ShearTotals {
         {
             self.spacing.invalid = self
                 .spacing
-                .add(state, wall, area, magnitude, distance)
+                .add(state, wall, fraction, area, magnitude, distance)
                 .is_err();
         }
     }
@@ -512,8 +536,14 @@ impl MaterialViscosityWorkspace {
             }
             Ok(())
         })?;
-        self.cut_shear_totals
-            .add(state, wall, area, force, sample.map(|p| p.distance));
+        self.cut_shear_totals.add(
+            state,
+            wall,
+            state.liquid_fraction[wall.cell],
+            area,
+            force,
+            sample.map(|p| p.distance),
+        );
         Ok(())
     }
 }

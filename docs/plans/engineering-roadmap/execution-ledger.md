@@ -3117,3 +3117,100 @@ optimization. The optimized analysis reproduced all three CSVs and
 the complete HTML report byte for byte. Chromium exercised 336 report
 selections. Strict Clippy, formatting, Ruff and the desktop all-target
 check passed.
+
+## 2026-12-21 — water and air around bodies
+
+The [geometric transport study](../../implementation/voxel-geometric-transport.md)
+compares geometric and donor runs on nine matched Lab scenes with native
+binary64 metrics. Both adapters ran outside the pinned sibling repository.
+The interaction recorder reproduced the moving blade and the breadth
+recorder reproduced the original cascade byte for byte with the new
+transport selection. The isolated single-grid owner retains the original
+recording contract. The live worker also uses PLIC on the reversing piston.
+Pressure half-cells account for both pressure entry and discharge.
+
+The CPU release library and selected material integration and live suites
+passed 545 tests with 69 ignored in the initial combined command. Separate
+runs passed the two long obstacle tests and all five periodic prism tests
+including a new analytical swept front. All eight CUDA-enabled live tests
+passed, including pressure symmetry and acceleration on the large grids.
+Strict Clippy, desktop all-target checking and formatting passed. Chromium
+checked the two methods in all nine scenes offline. The open drain retained
+about 5% of the initial water with PLIC. The physical accuracy of drainage
+and moving-body loads remains open.
+
+## 2026-12-21 — graded wake comparison
+
+The [coupled study](../../implementation/voxel-coupled-stress.md)
+completed twenty 120 s runs. The edge limiter was inactive in this set.
+Regional checks covered eight pairs and the offline report exercised
+300 case, window and station selections and 810 regional rows. The
+174 graded and 94 backstep Python tests passed in normal and optimized
+modes. The nine CSV outputs and HTML were byte-identical between modes.
+Ruff checks passed. Keep linear SST as the default.
+
+## 2026-12-21 — drainage and rising gas
+
+The [updated transport study](../../implementation/voxel-geometric-transport.md)
+isolated a corner wedge whose neighbor samples repeatedly reset the
+interface. Carrying wall orientations under diagonal stretch restored
+the analytic exit and reduced the 7 s residual from 2.068 L to
+0.563 mL in the stepped drain. Halving the time step caps left
+0.932 mL. Tests cover storage admission, complementary phases and
+replay after cancellation. The polygonal control has a different
+outer wall and a smaller initial volume.
+
+The nine scenes were rerun. Matched spatial and time refinement and
+eight cup controls exposed a grid dependence in gas distribution even
+without the cup. The first cascade drop differed by about 1% at
+0.5 s. No new case was added to the training set.
+
+The CPU library passed 404 tests with 48 ignored. The six targeted
+release suites passed all 32 tests including the long obstacle runs.
+The tightened wedge check, eight CUDA live tests, formatting, strict
+Clippy and desktop checks passed. The updated Lab capture adapters
+matched the moving blade and cascade binaries. All 14 slab checks
+matched the earlier study. Offline Chromium checked both comparisons
+in every scene and all four gas controls. The Lab pin remains unchanged.
+
+## 2026-12-21 — three grids and capillary transport
+
+The [rising gas study](../../implementation/voxel-rising-gas.md) records
+26 runs and 156 observed states. A sphere with the same gas volume
+as the original stepped pocket reduced the captured-volume range by
+68%. The new full-cell sphere initializer passed analytic cap and
+local subdivision tests. Geometric runs now admit constant surface
+tension and static domain wall angles on full Cartesian cells. Forced
+steps reject excess capillary intervals before starting a trial.
+The Hysing benchmark exposed spurious transverse flow from changes
+in the curvature stencil at free-slip ends. The correction restored
+repeated planes and left the original donor stencil intact.
+
+The CPU library passed 404 tests with 49 ignored. Separate runs
+passed the reversible 3D deformation test, 51 release integration tests,
+two CUDA capillarity tests and two rising-bubble example tests. Formatting,
+strict Clippy and desktop checks passed. An isolated fractional input
+adapter matched all six shared gas histories after serialization.
+The blade and cascade binary controls still matched. Offline Chromium
+checked 72 viewer selections and a 375-pixel viewport. No new training
+data or solver pin was published.
+
+## 2026-12-22 — moving mesh release check
+
+The [pipe regression](../../../tests/voxel_moving_cut/pipe_mouth.rs)
+now checks both ends of a water or air slug as the wall crosses a
+grid plane. The former aligned discrepancy of 0.786 voxel volumes
+fell below 1e-10. A separate sweep over eight square and octagonal
+tube placements gave less than 8e-14 voxel volumes of absolute error
+after one cell of travel for the seven admitted cases. A grid-centred
+octagon with a wall thickness of 0.25 cells returned `UnresolvedCell`
+at setup. This limits the range of usable geometry on that grid.
+
+The release CLI, library, desktop and live worker were built. The
+desktop opened the dam-break example. The moving bracket's 13 exported
+water inventories agreed with initial volume plus net inflow to within
+1.3e-16 m³. Targeted checks passed across 118 library tests, 96
+integration and example tests, 11 Lab live tests and four adapter tests.
+Ten Rust tests were ignored across the selected suites. Strict Clippy
+on the selected targets and formatting passed. The pinned Lab solver
+and training data remain unchanged.

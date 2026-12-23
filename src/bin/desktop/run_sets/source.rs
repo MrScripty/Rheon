@@ -219,6 +219,7 @@ impl<'a> SavedMember<'a> {
                 super::voxel_material::method_label(
                     member.spec.constituents(),
                     member.spec.momentum_transport(),
+                    member.spec.geometric_interface(),
                 ),
                 super::voxel_material::pressure_backend_label(member.spec.pressure_backend()),
             ),

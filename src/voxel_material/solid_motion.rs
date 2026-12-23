@@ -1,4 +1,4 @@
-//! Translation in a box-attached grid. No cells are created or removed as the
+//! Translation in a solid-attached grid. No cells are created or removed as the
 //! body moves through a periodic boundary.
 use super::{
     MaterialProjectionWorkspace, VoxelMaterialConfig, VoxelMaterialError, VoxelMaterialState,
@@ -47,11 +47,28 @@ impl SolidMotion {
         }
     }
 
+    /// Validate a configuration compatible with the legacy moving-solid
+    /// format, which cannot store open-face data. For a live simulation or
+    /// RVM22 with transverse openings, use [Self::validate_in_frame].
     pub fn validate(
         self,
         solid: bool,
         periodic: [bool; 3],
         has_open_faces: bool,
+    ) -> Result<(), VoxelMaterialError> {
+        if self != Self::Fixed && has_open_faces {
+            return Err(VoxelMaterialError::InvalidSolidMotion);
+        }
+        self.validate_in_frame(solid, periodic)
+    }
+
+    /// Validate motion in a solid-attached simulation. Openings must be
+    /// transverse to all moving axes. Validate them independently with
+    /// [super::OpenBoundaries::validate] using the same periodic axes.
+    pub fn validate_in_frame(
+        self,
+        solid: bool,
+        periodic: [bool; 3],
     ) -> Result<(), VoxelMaterialError> {
         let valid_vector = |values: [f64; 3], axes: [bool; 3]| {
             values
@@ -83,7 +100,7 @@ impl SolidMotion {
                     && valid_vector(applied_force_n, axes)
             }
         };
-        if !solid || has_open_faces || !valid {
+        if !solid || !valid {
             return Err(VoxelMaterialError::InvalidSolidMotion);
         }
         Ok(())
@@ -139,6 +156,8 @@ impl MotionWorkspace {
             config,
             before_mass,
             after_mass,
+            net_open_mass_kg,
+            relative_open_impulse_ns,
             domain_wall_force_n,
         } = inputs;
         let SolidMotion::FreeTranslation {
@@ -181,7 +200,13 @@ impl MotionWorkspace {
             let wall_reaction =
                 super::sum(domain_wall_force_n.iter().flatten().map(|force| force[d]))?;
             let fluid_force = checked(multiply(after_mass, config.gravity[d])? - wall_reaction)?;
-            let external = checked(applied_impulse[d] + multiply(dt, fluid_force)?)?;
+            // The openings have no pressure traction along a periodic axis.
+            // Convert the actual staggered transport impulse to the inertial
+            // frame at the velocity used for this interval's mass flux.
+            let open_impulse = checked(
+                relative_open_impulse_ns[d] + multiply(net_open_mass_kg, frame.velocity_m_s[d])?,
+            )?;
+            let external = checked(applied_impulse[d] + multiply(dt, fluid_force)? + open_impulse)?;
             target[d] =
                 checked(before[d] + multiply(total_before, frame.velocity_m_s[d])? + external)?;
             rhs[d] = checked(
@@ -190,20 +215,33 @@ impl MotionWorkspace {
                     + external,
             )?;
 
-            // A response column is the projected change of momentum when the
-            // frame is accelerated through one m/s over a unit interval.
-            self.basis.iter_mut().for_each(|field| field.fill(0.0));
-            fill_shift(candidate, axis, -1.0, &mut self.basis[d]);
+            // A column is the change in projected momentum per 1 m/s frame
+            // increment. With inlets or imposed pressure the projection is
+            // affine. Difference two solves with identical boundary data and
+            // dt to remove the response to that data exactly once.
+            let affine = !candidate.open.is_empty();
+            for (field, predictor) in self.basis.iter_mut().zip(&candidate.velocity) {
+                if affine {
+                    field.copy_from_slice(predictor);
+                } else {
+                    field.fill(0.0);
+                }
+            }
+            fill_shift(candidate, axis, -1.0, &mut self.basis[d])?;
             let unit = projection.project(
                 candidate,
                 self.basis.each_ref().map(Vec::as_slice),
-                1.0,
+                if affine { dt } else { 1.0 },
                 config.pressure,
                 &mut cancelled,
             )?;
             let response = momentum(candidate, Axis::ALL.map(|a| unit.velocity(a)), axes)?;
             for row in 0..3 {
-                matrix[row][d] = response[row];
+                matrix[row][d] = if affine {
+                    checked(response[row] - reference[row])?
+                } else {
+                    response[row]
+                };
             }
             matrix[d][d] = checked(matrix[d][d] + total_after)?;
         }
@@ -231,6 +269,8 @@ pub(crate) struct TranslationInputs<'a> {
     pub config: VoxelMaterialConfig,
     pub before_mass: f64,
     pub after_mass: f64,
+    pub net_open_mass_kg: f64,
+    pub relative_open_impulse_ns: [f64; 3],
     pub domain_wall_force_n: [[[f64; 3]; 2]; 3],
 }
 
@@ -355,19 +395,26 @@ pub(crate) fn shift_predictor(
     Ok(())
 }
 
-fn fill_shift(state: &VoxelMaterialState, axis: Axis, change: f64, values: &mut [f64]) {
+fn fill_shift(
+    state: &VoxelMaterialState,
+    axis: Axis,
+    change: f64,
+    values: &mut [f64],
+) -> Result<(), VoxelMaterialError> {
     let [nx, ny, nz] = state.grid.face_counts(axis);
     for z in 0..nz {
         for y in 0..ny {
             for x in 0..nx {
                 let p = [x, y, z];
                 if state.face_active(axis, p) {
-                    values[state.grid.face_unchecked(axis, p)] = change;
+                    let i = state.grid.face_unchecked(axis, p);
+                    values[i] = checked(values[i] + change)?;
                 }
             }
         }
     }
     state.periodic.copy_seam(&state.grid, axis, values);
+    Ok(())
 }
 
 // On a periodic axis, summing cell-centered momentum with the mean of the

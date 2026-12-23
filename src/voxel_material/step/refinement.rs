@@ -509,6 +509,7 @@ impl RefinedCutCells {
         let phase = state.liquid_fraction()[0];
         if state.generation() != 0
             || state.uses_wall_strips()
+            || state.solid_frame().is_some()
             || parent.response.is_some()
             || state
                 .open
@@ -1203,13 +1204,13 @@ impl RefinedCutCells {
             })?;
         }
         let shared = viscosity != ViscousCoupling::Local;
+        let outer = parent.begin_diffusion(outer, dt, None, cancelled, [0.; 3])?;
+        let inner = child.begin_diffusion(inner, dt, None, cancelled, [0.; 3])?;
         if !shared && matches!(audit, StepAudit::None) {
-            let outer = parent.finish_prediction(outer, dt, None, cancelled, None)?;
-            let inner = child.finish_prediction(inner, dt, None, cancelled, None)?;
+            let outer = parent.finish_prediction(outer, None, cancelled, None)?;
+            let inner = child.finish_prediction(inner, None, cancelled, None)?;
             return Ok((outer, inner, None));
         }
-        let outer = parent.begin_diffusion(outer, dt, None, cancelled)?;
-        let inner = child.begin_diffusion(inner, dt, None, cancelled)?;
         match audit {
             StepAudit::Open(tracker) => {
                 tracker.before_diffusion(parent, child, block, shared, dt, cancelled)?

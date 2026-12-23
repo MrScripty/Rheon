@@ -1,0 +1,816 @@
+//! Prescribed rigid motion in world coordinates. Each trial owns its
+//! endpoint mesh. No caller-visible pose or field changes before commit.
+mod fill;
+mod tag;
+use super::{
+    MaterialPair, MomentumTransport, OccupiedSolid, PressureBackend, ProjectionReport, SolidMotion,
+    ViscosityReport, VoxelMaterialConfig, VoxelMaterialError as Error, VoxelMaterialPhysics,
+    VoxelMaterialSimulation as Simulation, VoxelMaterialStage as Stage,
+    VoxelMaterialState as State, check_limit, checked, impose_inlets, net_open_volume, roundoff,
+    upper,
+};
+use crate::{
+    Axis, CollisionMesh, CutCellGeometry, GridGeometry,
+    voxel_material::{
+        FluidFragment, FragmentAperture, FragmentConnection, GasTagReport, MovingTransportReport,
+        RigidWallVelocity,
+        moving::fragments::{Budget, Fragments, Interval, mean_fraction},
+        moving::{Walls, next_pose},
+        pressure::FragmentProjection,
+        sum,
+        transport::{GasTag, Sweep},
+    },
+};
+
+/// An experimental world-fixed Cartesian tank with prescribed rigid
+/// cut meshes. Supply motion to [Self::step] or [Self::step_bodies].
+/// Openings and exterior walls stay fixed in world coordinates.
+pub struct MovingCutTank {
+    sim: Simulation,
+    report: Option<MovingCutStep>,
+    fragments: Option<Fragments>,
+}
+
+/// Diagnostics of one accepted interval for a moving solid.
+#[derive(Debug, Clone, Copy)]
+pub struct MovingCutStep {
+    /// Accepted interval length, in seconds.
+    pub dt: f64,
+    /// Rejected attempts before this interval. Exact-step calls report zero.
+    pub retries: usize,
+    /// Time after the step in seconds.
+    pub time: f64,
+    pub generation: u64,
+    /// Projection enforcing the finite change in available cell volume.
+    pub sweep_projection: ProjectionReport,
+    /// Projection enforcing the instantaneous wall velocity at the new pose.
+    pub projection: ProjectionReport,
+    /// Largest endpoint face speed times dt divided by its normal grid
+    /// spacing. Includes individual split apertures before area averaging.
+    pub endpoint_courant: f64,
+    /// Old total wet volume minus new total wet volume, in m³.
+    pub geometry_residual_m3: f64,
+    /// Displacement work, summed as pressure correction times lost fluid
+    /// volume. This excludes end pressure, advection and viscous stresses.
+    pub sweep_pressure_work_j: f64,
+    pub transport: MovingTransportReport,
+    pub viscosity: ViscosityReport,
+    /// Water and gas errors against the initial inventory plus all
+    /// accepted net inflows, in m³.
+    pub cumulative_phase_errors_m3: [f64; 2],
+}
+
+impl MovingCutTank {
+    /// Adopt a fresh isothermal cut-cell simulation configured with
+    /// [SolidMotion::Fixed] on the world grid. Requires donor momentum
+    /// and host transport and viscosity. The pressure backend is retained.
+    /// No local subcycling, refinement, diffusion, thermal coupling,
+    /// interfacial tension, ramped inlets or alternative traction rules.
+    pub fn new(mut sim: Simulation) -> Result<Self, Error> {
+        if sim.state.generation() != 0
+            || sim.state.cut_cell_geometry().is_none()
+            || sim.solid_motion != SolidMotion::Fixed
+            || sim.momentum_transport() != MomentumTransport::DonorCell
+            || sim.transport.diffusion.is_some()
+            || sim.transport.local.is_some()
+            || sim.inlet_ramp.is_some()
+            || sim.thermal.is_some()
+            || sim.capillarity.is_some()
+            || sim.state.uses_planar_wall_traction()
+            || sim.state.prism_traction.is_some()
+            || sim.state.refinement_axes().contains(&true)
+            || sim.state.developed_axis.is_some()
+            || sim.strips.is_some()
+            || sim.response.is_some()
+            || sim.uses_cuda_viscosity()
+            || sim.uses_cuda_momentum()
+        {
+            return Err(Error::InvalidSettings);
+        }
+        // The swept tree changes whenever a face opens or closes. Release
+        // the original tree and charge the temporary one to each attempt.
+        if let Some(tree) = sim.transport.flux_tree.take() {
+            sim.allocated_bytes -= tree.allocated_bytes();
+        }
+        sim.transport.phase_scheme = crate::voxel_material::transport::PhaseScheme::Plic;
+        Ok(Self {
+            sim,
+            report: None,
+            fragments: None,
+        })
+    }
+
+    /// Resolve two disjoint fluid pockets in the same voxel around an
+    /// upright rectangular prism. The body may translate and turn about Y.
+    /// The input fraction is uniform across any initially separated parts.
+    /// Uses a CPU pressure backend. A gas label can mark each pocket.
+    pub fn new_with_fragmented_prism(
+        grid: GridGeometry,
+        materials: MaterialPair,
+        initial: &[f64],
+        config: VoxelMaterialConfig,
+        physics: VoxelMaterialPhysics<'_>,
+        backend: PressureBackend,
+        mesh: &CollisionMesh,
+    ) -> Result<Self, Error> {
+        Self::with_fragments(
+            grid,
+            materials,
+            initial,
+            config,
+            physics,
+            backend,
+            |g, limit| CutCellGeometry::from_fragmented_prism(g, mesh, limit),
+        )
+    }
+
+    /// Move a watertight triangle shell in a fixed tank with optional
+    /// pressure and velocity openings. Rotation may be about any axis.
+    /// A voxel can use up to four rectangular controls. Each control
+    /// must have at most one connected fluid region at both endpoints.
+    /// Open portions of internal faces carry pressure and phase flux.
+    /// Unresolved geometry fails transactionally with [Error::MovingGeometry].
+    /// Refine the mesh for unresolved poses or shorten the step for a
+    /// divider that cannot be shared between otherwise admissible poses.
+    ///
+    /// Supply a fraction per Cartesian cell. Initially separated parts
+    /// inherit the same fraction. Requires one layer of exterior clearance,
+    /// CPU pressure, no periodic axes and zero surface tension.
+    pub fn new_with_fragmented_shell(
+        grid: GridGeometry,
+        materials: MaterialPair,
+        initial: &[f64],
+        config: VoxelMaterialConfig,
+        physics: VoxelMaterialPhysics<'_>,
+        backend: PressureBackend,
+        mesh: &CollisionMesh,
+    ) -> Result<Self, Error> {
+        Self::new_with_fragmented_bodies(
+            grid,
+            materials,
+            initial,
+            config,
+            physics,
+            backend,
+            &[mesh],
+        )
+    }
+
+    /// Allow up to four fluid controls per cell for an assembly of up to
+    /// 16 shells. The clearance and ordering rules of [Self::step_bodies]
+    /// and the physics limits of [Self::new_with_fragmented_shell] apply.
+    /// Use [Self::initialize_fragment_fractions] if a solid initially
+    /// separates air and water within one cell.
+    pub fn new_with_fragmented_bodies(
+        grid: GridGeometry,
+        materials: MaterialPair,
+        initial: &[f64],
+        config: VoxelMaterialConfig,
+        physics: VoxelMaterialPhysics<'_>,
+        backend: PressureBackend,
+        meshes: &[&CollisionMesh],
+    ) -> Result<Self, Error> {
+        Self::with_fragments(
+            grid,
+            materials,
+            initial,
+            config,
+            physics,
+            backend,
+            |g, limit| CutCellGeometry::from_fragmented_bodies(g, meshes, limit),
+        )
+    }
+
+    fn with_fragments(
+        grid: GridGeometry,
+        materials: MaterialPair,
+        initial: &[f64],
+        config: VoxelMaterialConfig,
+        physics: VoxelMaterialPhysics<'_>,
+        backend: PressureBackend,
+        build: impl FnOnce(&GridGeometry, usize) -> Result<CutCellGeometry, crate::CutCellError>,
+    ) -> Result<Self, Error> {
+        if backend.is_cuda()
+            || physics.surface_tension_n_m != 0.
+            || physics.periodic_axes.contains(&true)
+        {
+            return Err(Error::UnsupportedCutCellPhysics);
+        }
+        let mut budget = Budget {
+            used: 0,
+            limit: config.memory_limit,
+        };
+        let cut = build(&grid, budget.remaining()).map_err(|e| budget.error(e))?;
+        let seed_inlets = cut.has_split_cells() && physics.open_boundaries.has_velocity_inlet();
+        let count = cut.body_count();
+        let sim = Simulation::new_with_geometry(
+            grid,
+            materials,
+            initial,
+            config,
+            physics,
+            backend,
+            Some(OccupiedSolid::Cut(cut)),
+        )?;
+        let mut tank = Self::new(sim)?;
+        budget.used = tank.allocated_bytes();
+        tank.fragments = Some(Fragments::initial(tank.state(), &mut budget)?);
+        tank.sim.allocated_bytes = budget.used;
+        if seed_inlets {
+            let fixed = [RigidWallVelocity::STATIONARY; crate::cut_cell::MAX_CUT_BODIES];
+            tank.initialize_body_velocities(&fixed[..count], |_, _| 0.)?;
+        }
+        Ok(tank)
+    }
+
+    /// Cell-scale fields. Split voxels report volume averages and their
+    /// faces report area averages. Use [Self::fragments],
+    /// [Self::fragment_connections] and [Self::fragment_apertures]
+    /// to inspect individual fluid controls and their flow paths.
+    pub fn state(&self) -> &State {
+        self.sim.state()
+    }
+
+    /// Individual fluid controls in partitioned voxels. Empty parts are omitted.
+    pub fn fragments(&self) -> impl Iterator<Item = FluidFragment> + '_ {
+        self.fragments
+            .iter()
+            .flat_map(|p| p.fragments(self.state().pressure().is_some()))
+    }
+
+    /// Individual open Cartesian subfaces touching partitioned voxels.
+    pub fn fragment_apertures(&self) -> impl Iterator<Item = FragmentAperture> + '_ {
+        self.fragments.iter().flat_map(Fragments::apertures)
+    }
+
+    /// Open paths between fluid controls of the same voxel. Separate
+    /// pockets have no path through these internal connections.
+    pub fn fragment_connections(&self) -> impl Iterator<Item = FragmentConnection> + '_ {
+        self.fragments.iter().flat_map(Fragments::connections)
+    }
+
+    /// Set independent initial water fractions in partitioned regions.
+    /// Values must lie in [0, 1]. Ordinary cells keep the input field.
+    /// Updates the volume-weighted display and initial inventory together.
+    /// Call before tagging gas or stepping. A later velocity initialization retains
+    /// the individual fractions when computing each pressure coefficient.
+    pub fn initialize_fragment_fractions(
+        &mut self,
+        mut fraction: impl FnMut(FluidFragment) -> f64,
+    ) -> Result<(), Error> {
+        let data = self
+            .fragments
+            .as_mut()
+            .ok_or(Error::UnsupportedCutCellPhysics)?;
+        let sim = &mut self.sim;
+        if sim.state.generation() != 0 || sim.transport.gas_tag.is_some() {
+            return Err(Error::InvalidSettings);
+        }
+        let mut budget = Budget {
+            used: sim.allocated_bytes,
+            limit: sim.config.memory_limit,
+        };
+        let mut values = budget.filled(data.fraction.len(), [0.; crate::cut_cell::MAX_PARTS])?;
+        let trial = &mut sim.candidate.liquid_fraction;
+        trial.copy_from_slice(sim.state.liquid_fraction());
+        let mut parts = data.fragments(false);
+        for (row, c) in values.iter_mut().zip(data.geometry.cells()) {
+            for (index, f) in row.iter_mut().enumerate() {
+                if c.volume_m3[index] == 0. {
+                    continue;
+                }
+                let p = parts.next().ok_or(Error::GeometryMismatch)?;
+                *f = fraction(p);
+                if !(0.0..=1.0).contains(f) {
+                    return Err(Error::InvalidFraction { cell: c.cell });
+                }
+                let rho = sim.state.materials().density(*f);
+                if !rho.is_normal() || !(rho * p.volume_m3).is_normal() {
+                    return Err(Error::ArithmeticFailure);
+                }
+            }
+            trial[c.cell] = mean_fraction(c, *row)?;
+        }
+        drop(parts);
+        sim.reference_volumes = super::phase_volumes(&sim.state, trial)?;
+        sim.state.liquid_fraction.copy_from_slice(trial);
+        data.fraction.copy_from_slice(&values);
+        Ok(())
+    }
+
+    pub fn pressure_backend(&self) -> PressureBackend {
+        self.sim.pressure_backend()
+    }
+
+    /// Host arrays retained between steps. A trial also needs a second
+    /// clipped pose and temporary storage for clipping and flux closure.
+    pub fn allocated_bytes(&self) -> usize {
+        self.sim.allocated_bytes()
+    }
+
+    pub fn last_report(&self) -> Option<MovingCutStep> {
+        self.report
+    }
+
+    /// Sample a fresh predictor on active faces and project it to match
+    /// the initial rigid velocity. Prescribed inlets and blocked faces
+    /// retain their configured values. The initialization pressure is
+    /// discarded. The time and accepted pose stay unchanged.
+    pub fn initialize_velocity(
+        &mut self,
+        wall: RigidWallVelocity,
+        velocity: impl FnMut(Axis, [usize; 3]) -> f64,
+    ) -> Result<ProjectionReport, Error> {
+        self.initialize_body_velocities(&[wall], velocity)
+    }
+
+    /// As in [Self::initialize_velocity], with one velocity per mesh in
+    /// the order of [CutCellGeometry::from_closed_bodies]. Include
+    /// [RigidWallVelocity::STATIONARY] for fixed parts.
+    pub fn initialize_body_velocities(
+        &mut self,
+        walls: &[RigidWallVelocity],
+        mut velocity: impl FnMut(Axis, [usize; 3]) -> f64,
+    ) -> Result<ProjectionReport, Error> {
+        let sim = &mut self.sim;
+        if sim.state.generation() != 0 {
+            return Err(Error::InvalidSettings);
+        }
+        let wall = Walls(walls);
+        wall.validate(&sim.state)?;
+        let trial = &mut sim.candidate;
+        let grid = &trial.grid;
+        for a in Axis::ALL {
+            let d = a.index();
+            let [nx, ny, _] = grid.face_counts(a);
+            for i in 0..grid.face_len(a) {
+                let p = [i % nx, i / nx % ny, i / (nx * ny)];
+                trial.velocity[d][i] = if trial.face_active(a, p) {
+                    checked(velocity(a, p))?
+                } else {
+                    0.
+                };
+            }
+            trial
+                .periodic
+                .copy_seam(&trial.grid, a, &mut trial.velocity[d]);
+        }
+        impose_inlets(trial);
+        if let Some(initial) = self.fragments.as_ref()
+            && !initial.geometry.cells().is_empty()
+        {
+            trial
+                .liquid_fraction
+                .copy_from_slice(sim.state.liquid_fraction());
+            let mut budget = Budget {
+                used: sim.allocated_bytes,
+                limit: sim.config.memory_limit,
+            };
+            let mut data = Fragments::initial(trial, &mut budget)?;
+            if data.fraction.len() != initial.fraction.len() {
+                return Err(Error::GeometryMismatch);
+            }
+            data.fraction.copy_from_slice(&initial.fraction);
+            let out = sim
+                .projection
+                .project_fragment_wall(
+                    trial,
+                    data.input(true, budget.remaining()),
+                    wall,
+                    1.,
+                    sim.config.pressure,
+                    || false,
+                )
+                .map_err(|e| aggregate(e, budget.used, budget.limit))?;
+            for a in Axis::ALL {
+                sim.state.velocity[a.index()].copy_from_slice(&out.base.velocity[a.index()]);
+            }
+            data.publish(&out.patches, &out.pressure);
+            data.tag = self
+                .fragments
+                .as_mut()
+                .and_then(|initial| initial.tag.take());
+            self.fragments = Some(data);
+            return Ok(out.base.report);
+        }
+        let projected = sim.projection.initialize_rigid_wall(
+            &sim.state,
+            trial.velocity.each_ref().map(Vec::as_slice),
+            wall,
+            sim.config.pressure,
+            || false,
+        )?;
+        for a in Axis::ALL {
+            sim.state.velocity[a.index()].copy_from_slice(projected.velocity(a));
+        }
+        Ok(projected.report())
+    }
+
+    /// Accept one interval of at most `max_dt` seconds for a single body.
+    /// The motion callback receives each proposed duration in seconds.
+    /// Return the velocity about the original pivot for that interval,
+    /// recomputing the mean speed on retries for a prescribed path.
+    /// Use the returned [MovingCutStep::dt] to advance that path.
+    pub fn step_up_to(
+        &mut self,
+        max_dt: f64,
+        mut motion: impl FnMut(f64) -> RigidWallVelocity,
+        cancelled: impl FnMut(Stage) -> bool,
+    ) -> Result<MovingCutStep, Error> {
+        if self
+            .state()
+            .cut_cell_geometry()
+            .is_none_or(|c| c.body_count() != 1)
+        {
+            return Err(Error::InvalidSolidMotion);
+        }
+        self.step_bodies_up_to(max_dt, |_, dt| motion(dt), cancelled)
+    }
+
+    /// As [Self::step_up_to] for all bodies in constructor order. The
+    /// callback receives the body index and trial duration in seconds.
+    /// Retry with half the duration for a stability limit, excessive
+    /// divergence, or an unresolved moving cut. All bodies and fields
+    /// advance together. A failed attempt leaves the accepted state
+    /// unchanged. At most sixteen halvings are tried.
+    pub fn step_bodies_up_to(
+        &mut self,
+        max_dt: f64,
+        mut motion: impl FnMut(usize, f64) -> RigidWallVelocity,
+        mut cancelled: impl FnMut(Stage) -> bool,
+    ) -> Result<MovingCutStep, Error> {
+        if !max_dt.is_normal() || max_dt < 0. {
+            return Err(Error::InvalidTimeStep);
+        }
+        let count = self
+            .state()
+            .cut_cell_geometry()
+            .ok_or(Error::GeometryMismatch)?
+            .body_count();
+        let mut walls = [RigidWallVelocity::STATIONARY; crate::cut_cell::MAX_CUT_BODIES];
+        let walls = walls.get_mut(..count).ok_or(Error::InvalidSolidMotion)?;
+        let mut dt = max_dt;
+        let mut retries = 0;
+        loop {
+            for (id, w) in walls.iter_mut().enumerate() {
+                *w = motion(id, dt);
+            }
+            match self.step_bodies(dt, walls, &mut cancelled) {
+                Ok(mut step) => {
+                    step.retries = retries;
+                    self.report = Some(step);
+                    return Ok(step);
+                }
+                Err(
+                    Error::Courant { .. }
+                    | Error::ViscousStability { .. }
+                    | Error::Divergence { .. }
+                    | Error::MovingGeometry(
+                        crate::CutCellError::UnresolvedCell { .. }
+                        | crate::CutCellError::BodyClearance,
+                    ),
+                ) if retries < 16
+                    && (dt * 0.5).is_normal()
+                    && self.state().time() + dt * 0.5 > self.state().time() =>
+                {
+                    retries += 1;
+                    dt *= 0.5;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Advance exactly `dt` seconds using a constant pivot velocity and
+    /// world angular velocity. The pivot is given at the start of the
+    /// interval. Update it by `dt * translation_m_s` before continuing
+    /// that motion. To retry a shorter step, resample any prescribed motion.
+    ///
+    /// A step is rejected if the bound on vertex travel exceeds half the
+    /// smallest cell width or an endpoint normal speed would carry fluid
+    /// over one grid spacing in this interval. The pose must pass the same geometric
+    /// checks as the original. Errors and cancellation preserve the last
+    /// accepted geometry, fields, report, clock and memory charge.
+    pub fn step(
+        &mut self,
+        dt: f64,
+        wall: RigidWallVelocity,
+        cancelled: impl FnMut(Stage) -> bool,
+    ) -> Result<MovingCutStep, Error> {
+        self.step_bodies(dt, &[wall], cancelled)
+    }
+
+    /// Advance the bodies together in a single conservative step.
+    /// Supply one entry per mesh in the construction order. Use
+    /// [RigidWallVelocity::STATIONARY] for a fixed object.
+    ///
+    /// Each pair of swept bounding boxes must remain separated by more
+    /// than one cell along some coordinate axis. Contact dynamics are
+    /// excluded. The step and retry rules in [Self::step] apply to every
+    /// body. A failed trial preserves all the accepted poses together.
+    pub fn step_bodies(
+        &mut self,
+        dt: f64,
+        walls: &[RigidWallVelocity],
+        mut cancelled: impl FnMut(Stage) -> bool,
+    ) -> Result<MovingCutStep, Error> {
+        let sim = &mut self.sim;
+        if cancelled(Stage::BeforeTransport) {
+            return Err(Error::Cancelled);
+        }
+        let wall = Walls(walls);
+        let start = wall.validate(&sim.state)?.clone();
+        let used = sim.allocated_bytes;
+        let limit = sim.config.memory_limit;
+        let next =
+            next_pose(&start, wall, dt, limit - used).map_err(|err| aggregate(err, used, limit))?;
+        let additional = if std::ptr::eq(start.fluid_volumes(), next.fluid_volumes()) {
+            0
+        } else {
+            next.allocated_bytes()
+        };
+        let trial = used
+            .checked_add(additional)
+            .ok_or(Error::CapacityOverflow)?;
+        check_limit(trial, limit)?;
+        let mut persistent = (used - start.allocated_bytes())
+            .checked_add(next.allocated_bytes())
+            .ok_or(Error::CapacityOverflow)?;
+        let mut memory = Budget { used: trial, limit };
+        let mut interval = Interval::new(
+            &sim.state,
+            &next,
+            self.fragments.as_ref(),
+            sim.transport.gas_tag.as_ref().map(GasTag::fraction),
+            wall,
+            dt,
+            &mut memory,
+        )?;
+        if let Some(data) = &interval {
+            if sim.pressure_backend().is_cuda() {
+                return Err(Error::UnsupportedCutCellPhysics);
+            }
+            if let Some(previous) = &self.fragments {
+                persistent = (persistent - previous.allocated_bytes())
+                    .checked_add(data.next.allocated_bytes())
+                    .ok_or(Error::CapacityOverflow)?;
+            }
+        }
+        sim.candidate.set_cut_pose(&next);
+        let accepted = attempt(
+            sim,
+            &next,
+            wall,
+            dt,
+            memory.used,
+            interval.as_mut().filter(|parts| parts.active()),
+            &mut cancelled,
+        );
+        let (report, reference, budgets) = match accepted {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                sim.candidate.set_cut_pose(&start);
+                return Err(err);
+            }
+        };
+        std::mem::swap(&mut sim.candidate, &mut sim.state);
+        sim.candidate.set_cut_pose(&next);
+        sim.allocated_bytes = persistent;
+        // Strict meshes own no per-part data between steps. Any
+        // interval-only controls have already published their averages.
+        if self.fragments.is_some() {
+            self.fragments = interval.map(|p| p.next);
+        }
+        sim.reference_volumes = reference;
+        sim.accumulated_budgets = budgets;
+        if let Some(tag) = &mut sim.transport.gas_tag {
+            tag.commit();
+        }
+        self.report = Some(report);
+        Ok(report)
+    }
+}
+
+fn aggregate(err: Error, used: usize, limit: usize) -> Error {
+    match err {
+        Error::BufferLimit { required, .. } => match used.checked_add(required) {
+            Some(required) => Error::BufferLimit { required, limit },
+            None => Error::CapacityOverflow,
+        },
+        other => other,
+    }
+}
+
+// A small open area may carry little volume even though the projected
+// normal speed is too large to resolve with the current step. Check the
+// endpoint independently of the time-integrated transport. A retry then
+// resamples the whole motion, preserving both pressure constraints.
+fn endpoint_courant(state: &State, fragments: Option<&Fragments>, dt: f64) -> Result<f64, Error> {
+    let mut speeds = Axis::ALL.map(|a| state.velocity(a).iter().fold(0_f64, |m, u| m.max(u.abs())));
+    if let Some(fragments) = fragments {
+        for patch in fragments.apertures() {
+            let d = patch.axis.index();
+            speeds[d] = speeds[d].max(patch.velocity_m_s.abs());
+        }
+        for link in fragments.connections() {
+            let d = link.axis.index();
+            speeds[d] = speeds[d].max(link.velocity_m_s.abs());
+        }
+    }
+    let mut actual = 0_f64;
+    for (speed, h) in speeds.into_iter().zip(state.geometry().spacing()) {
+        actual = actual.max(checked(speed * dt / h)?);
+    }
+    if actual > 1. {
+        return Err(Error::Courant { actual, limit: 1. });
+    }
+    Ok(actual)
+}
+
+fn attempt(
+    sim: &mut Simulation,
+    next: &CutCellGeometry,
+    wall: Walls<'_>,
+    dt: f64,
+    used: usize,
+    mut interval: Option<&mut Interval>,
+    cancelled: &mut impl FnMut(Stage) -> bool,
+) -> Result<(MovingCutStep, [f64; 2], [f64; 2]), Error> {
+    let time = checked(sim.state.time() + dt)?;
+    if time <= sim.state.time() {
+        return Err(Error::ClockOverflow);
+    }
+    let generation = sim
+        .state
+        .generation()
+        .checked_add(1)
+        .ok_or(Error::ClockOverflow)?;
+    let limit = sim.config.memory_limit;
+    let projection = if let Some(data) = interval.as_ref() {
+        sim.projection
+            .project_fragment_sweep(
+                &sim.state,
+                next,
+                data.input(limit - used),
+                wall,
+                (dt, sim.config.pressure),
+                || cancelled(Stage::Transport),
+            )
+            .map_err(|e| aggregate(e, used, limit))?
+    } else {
+        let base = sim
+            .projection
+            .project_sweep(
+                &sim.state,
+                next,
+                wall,
+                dt,
+                (sim.config.pressure, limit - used),
+                || cancelled(Stage::Transport),
+            )
+            .map_err(|e| aggregate(e, used, limit))?;
+        FragmentProjection {
+            base,
+            patches: Vec::new(),
+            pressure: Vec::new(),
+            allocated_bytes: 0,
+        }
+    };
+    let FragmentProjection {
+        base: sweep,
+        mut patches,
+        pressure,
+        allocated_bytes,
+    } = projection;
+    let geometry_residual_m3 = sweep.geometry_residual_m3;
+    let sweep_projection = sweep.report;
+    let mut sweep_pressure_work_j = sum(next
+        .fluid_volumes()
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| sweep.pressure[i] * (sim.state.wet_volume(i) - v)))?;
+    if let Some(data) = interval.as_mut() {
+        sweep_pressure_work_j =
+            checked(sweep_pressure_work_j + data.work_correction(&pressure, sweep.pressure)?)?;
+        data.next.store_relative_velocity(&patches)?;
+    }
+    let transport_used = used
+        .checked_add(allocated_bytes)
+        .ok_or(Error::CapacityOverflow)?;
+    check_limit(transport_used, limit)?;
+    let transport = sim
+        .transport
+        .sweep(
+            &sim.state,
+            &mut sim.candidate,
+            Sweep {
+                rates: sweep.rates,
+                velocity: sweep.velocity,
+                dt,
+                wall,
+                split: interval
+                    .as_deref_mut()
+                    .map(|data| (data, patches.as_mut_slice())),
+            },
+            limit - transport_used,
+            || cancelled(Stage::Transport),
+        )
+        .map_err(|err| aggregate(err, transport_used, limit))?;
+    drop((patches, pressure));
+    let mut reference = sim.reference_volumes;
+    let mut budgets = sim.accumulated_budgets;
+    let mut cumulative_phase_errors_m3 = [0.; 2];
+    let grid = sim.state.geometry();
+    let volume = grid.cell_volume() * grid.cell_len() as f64;
+    for d in 0..2 {
+        let (net, moved) = net_open_volume(&transport.open_exchange, d)?;
+        reference[d] = checked(reference[d] + net)?;
+        budgets[d] =
+            upper(budgets[d] + roundoff(8, volume + moved)? + transport.phase_budgets_m3[d])?;
+        let actual = (reference[d] - transport.phase_volumes[d]).abs();
+        cumulative_phase_errors_m3[d] = actual;
+        if actual > budgets[d] {
+            return Err(Error::Balance {
+                stage: "cumulative moving phase volume",
+                actual,
+                budget: budgets[d],
+            });
+        }
+    }
+    let mut poses = [RigidWallVelocity::STATIONARY; crate::cut_cell::MAX_CUT_BODIES];
+    for (pose, start) in poses.iter_mut().zip(wall.0) {
+        *pose = start.at(dt)?;
+    }
+    let endpoint = Walls(&poses[..wall.0.len()]);
+    let viscosity = sim.viscosity.apply_rigid_wall(
+        &mut sim.candidate,
+        endpoint,
+        interval.as_ref().map(|data| &data.next),
+        dt,
+        || cancelled(Stage::Viscosity),
+    )?;
+    if cancelled(Stage::Gravity) {
+        return Err(Error::Cancelled);
+    }
+    sim.gravity(dt)?;
+    let trial = &mut sim.candidate;
+    let projection = if let Some(data) = interval.as_mut() {
+        data.next.add_predictor(trial)?;
+        let out = sim
+            .projection
+            .project_fragment_wall(
+                trial,
+                data.next.input(false, limit - used),
+                endpoint,
+                dt,
+                sim.config.pressure,
+                || cancelled(Stage::Projection),
+            )
+            .map_err(|e| aggregate(e, used, limit))?;
+        data.next.publish(&out.patches, &out.pressure);
+        for axis in Axis::ALL {
+            trial.velocity[axis.index()].copy_from_slice(&out.base.velocity[axis.index()]);
+        }
+        trial.pressure.copy_from_slice(out.base.pressure);
+        out.base.report
+    } else {
+        let projected = sim.projection.project_rigid_walls(
+            trial,
+            trial.velocity.each_ref().map(Vec::as_slice),
+            endpoint.0,
+            dt,
+            sim.config.pressure,
+            || cancelled(Stage::Projection),
+        )?;
+        for axis in Axis::ALL {
+            trial.velocity[axis.index()].copy_from_slice(projected.velocity(axis));
+        }
+        trial.pressure.copy_from_slice(projected.pressure());
+        projected.report()
+    };
+    let endpoint_courant = endpoint_courant(trial, interval.map(|data| &data.next), dt)?;
+    trial.pressure_available = true;
+    trial.time = time;
+    trial.generation = generation;
+    if cancelled(Stage::BeforeCommit) {
+        return Err(Error::Cancelled);
+    }
+    Ok((
+        MovingCutStep {
+            time,
+            dt,
+            retries: 0,
+            generation,
+            sweep_projection,
+            projection,
+            endpoint_courant,
+            geometry_residual_m3,
+            sweep_pressure_work_j,
+            transport,
+            viscosity,
+            cumulative_phase_errors_m3,
+        },
+        reference,
+        budgets,
+    ))
+}
