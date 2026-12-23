@@ -181,7 +181,19 @@ impl Graph {
             } else {
                 None
             };
+        // Evaluated patches, starting at the current multiple of the length.
+        const AHEAD: usize = 1024;
+        let mut ahead = Vec::new().into_iter();
+        let total = panels.len();
         for (i, panel) in panels.iter_mut().enumerate() {
+            if i % AHEAD == 0
+                && let Some(motion) = &mut patches
+            {
+                let window = |i| input.old.fixed_patch(i);
+                ahead = motion
+                    .patches(i..total.min(i + AHEAD), window, &mut *cancel)?
+                    .into_iter();
+            }
             if i % 1024 == 0 && cancel() {
                 return Err(Error::Cancelled);
             }
@@ -222,9 +234,8 @@ impl Graph {
             };
             panel.ports = [input.port(owners[0])?, input.port(owners[1])?];
             panel.speed = speed;
-            let opening = if let Some(motion) = &mut patches {
-                let w = input.old.fixed_patch(i).map_err(Error::MovingGeometry)?;
-                Some(motion.patch(w, &mut *cancel)?)
+            let opening = if patches.is_some() {
+                Some(ahead.next().ok_or(Error::GeometryMismatch)??)
             } else if let Some(super::Openings::Prism(motion)) = &sweep.apertures {
                 let opening = if i < count {
                     motion.fragment_face(input.old, input.next, i)
