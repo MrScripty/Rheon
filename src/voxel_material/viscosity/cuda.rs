@@ -2,8 +2,24 @@
 //! kernel only needs one integrated coefficient per cell and each dual mass.
 use super::{
     Axis, MaterialViscosityWorkspace, Region, VoxelMaterialError, VoxelMaterialState, checked,
-    multiply,
+    in_order, multiply,
 };
+use crate::observation::CalculationStage;
+use crate::voxel_material::{coordinate, moving::Walls};
+
+/// Set every value from its index on all threads.
+fn fill(
+    values: &mut [f64],
+    find: impl Fn(usize) -> Result<f64, VoxelMaterialError> + Sync,
+) -> Result<(), VoxelMaterialError> {
+    let stage = CalculationStage::FieldUpdate;
+    crate::parallel::try_for_each_chunk_mut(values, stage, 2048, |start, values| {
+        for (i, value) in values.iter_mut().enumerate() {
+            *value = find(start + i)?;
+        }
+        Ok(())
+    })
+}
 
 /// A value that only its exclusive owner can use. The device handle cannot
 /// be shared between threads. This wrapper lets many threads read the host
@@ -48,41 +64,34 @@ impl MaterialViscosityWorkspace {
         &mut self,
         state: &VoxelMaterialState,
         region: Region,
+        moving: Option<Walls<'_>>,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), VoxelMaterialError> {
         // The first force buffer is longer than the cell field. Both scratch
         // sets are disposable until the native call has copied inputs out.
         // An empty channel uses the same native operator with full volumes.
-        for i in 0..self.grid.cell_len() {
-            if i % 4096 == 0 && cancelled() {
-                return Err(VoxelMaterialError::Cancelled);
-            }
+        let grid = state.geometry();
+        let mut weights = std::mem::take(&mut self.ku[0]);
+        let result = fill(&mut weights[..grid.cell_len()], |i| {
             if state.solid_index(i)
-                || matches!(region, Region::Exterior(..))
-                    && region.covered(crate::voxel_material::coordinate(&self.grid, i))
+                || matches!(region, Region::Exterior(..)) && region.covered(coordinate(grid, i))
             {
                 // Zero also suppresses every mixed edge touching this cell.
-                self.ku[0][i] = 0.;
-                continue;
+                return Ok(0.);
             }
             let mu = checked(self.bulk_viscosity(state, i))?;
-            self.ku[0][i] = multiply(mu, state.wet_volume(i))?;
-        }
+            multiply(mu, state.wet_volume(i))
+        });
+        self.ku[0] = weights;
+        result?;
         for axis in Axis::ALL {
-            let d = axis.index();
-            let [nx, ny, nz] = self.grid.face_counts(axis);
-            for k in 0..nz {
-                if cancelled() {
-                    return Err(VoxelMaterialError::Cancelled);
-                }
-                for j in 0..ny {
-                    for i in 0..nx {
-                        let p = [i, j, k];
-                        self.row_bound[d][self.grid.face_unchecked(axis, p)] =
-                            region.bound_mass(state, axis, p)?;
-                    }
-                }
+            if cancelled() {
+                return Err(VoxelMaterialError::Cancelled);
             }
+            let [nx, ny, _] = grid.face_counts(axis);
+            fill(&mut self.row_bound[axis.index()], |i| {
+                region.bound_mass(state, axis, [i % nx, i / nx % ny, i / (nx * ny)])
+            })?;
         }
         let [dissipation, scale, power, tiny] = self
             .gpu
@@ -92,6 +101,7 @@ impl MaterialViscosityWorkspace {
             .assemble(
                 self.grid.spacing(),
                 state.periodic.0,
+                moving.is_some(),
                 state.velocity.each_ref().map(Vec::as_slice),
                 self.ku.each_mut().map(Vec::as_mut_slice),
                 self.row_bound.each_mut().map(Vec::as_mut_slice),
@@ -107,6 +117,26 @@ impl MaterialViscosityWorkspace {
         self.strain_work_scale = checked(scale)?;
         self.prescribed_power = checked(power)?;
         self.power_roundoff.tiny = checked(tiny)?;
-        Ok(())
+        let Some(walls) = moving else {
+            return Ok(());
+        };
+        // The device leaves out the strains between a wall and a free face.
+        in_order(
+            self,
+            3 * grid.cell_len(),
+            cancelled,
+            |this, i| {
+                let p = coordinate(grid, i / 3);
+                if region.covered(p) || state.solid_cell(p) {
+                    return Ok(None);
+                }
+                let row = this.normal_strain(state, region, p, i % 3)?;
+                Ok(row.0.iter().any(|dof| dof.mass == 0.).then_some(row))
+            },
+            |this, _, row| match row {
+                Some((dofs, weight)) => this.rigid_normal(state, walls, &dofs, weight),
+                None => Ok(()),
+            },
+        )
     }
 }

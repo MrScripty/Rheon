@@ -683,7 +683,7 @@ impl MaterialViscosityWorkspace {
     ) -> Result<(), VoxelMaterialError> {
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
         if self.gpu.is_some() {
-            return self.assemble_cuda(state, region, cancelled);
+            return self.assemble_cuda(state, region, moving, cancelled);
         }
         for a in &mut self.ku {
             a.fill(0.0);
