@@ -132,16 +132,19 @@ impl CollisionMesh {
     /// tiny/ill-conditioned triangles, invalid topology for solids and excessive
     /// work. No automatic welding, hole filling or arbitrary-solid inference.
     pub fn new(
-        vertices: Vec<[f64; 3]>,
-        triangles: Vec<[usize; 3]>,
+        mut vertices: Vec<[f64; 3]>,
+        mut triangles: Vec<[usize; 3]>,
         policy: MeshPolicy,
     ) -> Result<Self, MeshCollisionError> {
         if vertices.is_empty() || triangles.is_empty() {
             return Err(MeshCollisionError::Empty);
         }
-        if vertices.capacity() > MAX_MESH_VERTICES || triangles.capacity() > MAX_MESH_TRIANGLES {
+        if vertices.len() > MAX_MESH_VERTICES || triangles.len() > MAX_MESH_TRIANGLES {
             return Err(MeshCollisionError::ResourceLimit);
         }
+        // A list that grew item by item can hold up to twice the memory.
+        vertices.shrink_to_fit();
+        triangles.shrink_to_fit();
         if policy == MeshPolicy::ConvexSolid
             && (triangles.len() > MAX_CONVEX_TRIANGLES
                 || vertices.len().saturating_mul(triangles.len()) > MAX_CONVEX_CHECKS)
