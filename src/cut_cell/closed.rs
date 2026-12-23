@@ -2,12 +2,17 @@
 //! The input's surface admission alone carries no inside/outside guarantee.
 use super::{Budget, CutCellError, ROUND, Scale};
 use crate::CollisionMesh;
+use crate::voxel_material::ordered::{LoopError, in_order_by};
 use std::array;
+
+mod tree;
+use tree::Tree;
 
 type Point = [f64; 3];
 type Result<T> = std::result::Result<T, CutCellError>;
 /// Each shell has its own topology check. Bound all triangle-pair work
 /// across one construction, even when the source consists of many shells.
+/// An evenly meshed solid with 100,000 triangles needs a small part of it.
 pub(super) struct Checks {
     visits: usize,
     tests: usize,
@@ -16,8 +21,8 @@ pub(super) struct Checks {
 impl Default for Checks {
     fn default() -> Self {
         Self {
-            visits: 8_000_000,
-            tests: 1_000_000,
+            visits: 64_000_000,
+            tests: 8_000_000,
         }
     }
 }
@@ -58,29 +63,46 @@ pub(super) fn validate_with_work(
             hi: array::from_fn(|d| a[d].max(b[d]).max(c[d])),
         };
     }
-    // The sweep is bounded even for a mesh whose every projection overlaps.
-    boxes.sort_unstable_by(|a, b| a.lo[0].total_cmp(&b.lo[0]).then(a.id.cmp(&b.id)));
-    let Checks { visits, tests } = work;
-    for (k, a) in boxes.iter().enumerate() {
-        for b in &boxes[k + 1..] {
-            if b.lo[0] > a.hi[0] + ROUND {
-                break;
+    let tree = Tree::new(&mut boxes, budget)?;
+    // Few triangles per batch bound the work done before a limit applies.
+    in_order_by(
+        2,
+        work,
+        mesh.triangles().len(),
+        &mut || false,
+        |_, k| {
+            let mut tests = 0;
+            let mut apart = true;
+            let visits = tree.later_neighbours(k, |a, b| {
+                tests += 1;
+                let [a, b] = [a.min(b), a.max(b)].map(|id| mesh.triangles()[id]);
+                apart = separate(a, b, &points);
+                apart
+            });
+            Ok((visits, tests, apart))
+        },
+        |work, _, (visits, tests, apart)| {
+            for (left, used) in [(&mut work.visits, visits), (&mut work.tests, tests)] {
+                *left = left
+                    .checked_sub(used)
+                    .ok_or(CutCellError::RasterizationLimit)?;
             }
-            *visits = visits
-                .checked_sub(1)
-                .ok_or(CutCellError::RasterizationLimit)?;
-            if (1..3).any(|d| a.hi[d] + ROUND < b.lo[d] || b.hi[d] + ROUND < a.lo[d]) {
-                continue;
+            if apart {
+                Ok(())
+            } else {
+                Err(CutCellError::IntersectingTriangles)
             }
-            *tests = tests
-                .checked_sub(1)
-                .ok_or(CutCellError::RasterizationLimit)?;
-            if !separate(mesh.triangles()[a.id], mesh.triangles()[b.id], &points) {
-                return Err(CutCellError::IntersectingTriangles);
-            }
-        }
+        },
+    )
+}
+
+impl LoopError for CutCellError {
+    fn cancelled() -> Self {
+        unreachable!("the shell check has no way to cancel")
     }
-    Ok(())
+    fn allocation_failed() -> Self {
+        Self::AllocationFailed
+    }
 }
 
 // A directed edge (a,b) occurs exactly once and has exactly one reverse.

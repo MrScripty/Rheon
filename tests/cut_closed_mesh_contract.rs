@@ -210,3 +210,57 @@ fn polygonal_sleeve_preserves_the_open_bore_and_annular_area() {
         near(plane[8 + 16 * 8], 1. / 256., 1e-16);
     }
 }
+
+/// Ball of `bands` rows with twice as many columns.
+fn ball(radius: f64, bands: usize) -> (Vec<Point>, Vec<[usize; 3]>) {
+    use std::f64::consts::PI;
+    let columns = 2 * bands;
+    let mut vertices = vec![[0.5, 0.5, 0.5 - radius], [0.5, 0.5, 0.5 + radius]];
+    for i in 1..bands {
+        let (r, z) = (PI * i as f64 / bands as f64).sin_cos();
+        vertices.extend((0..columns).map(|j| {
+            let (sin, cos) = (PI * (j as f64 + 0.3) / bands as f64).sin_cos();
+            [
+                0.5 + radius * r * cos,
+                0.5 + radius * r * sin,
+                0.5 - radius * z,
+            ]
+        }));
+    }
+    let at = |i: usize, j: usize| 2 + (i - 1) * columns + j % columns;
+    let mut triangles = Vec::new();
+    for j in 0..columns {
+        triangles.push([0, at(1, j + 1), at(1, j)]);
+        triangles.push([1, at(bands - 1, j), at(bands - 1, j + 1)]);
+        for i in 1..bands - 1 {
+            triangles.push([at(i, j), at(i, j + 1), at(i + 1, j)]);
+            triangles.push([at(i, j + 1), at(i + 1, j + 1), at(i + 1, j)]);
+        }
+    }
+    (vertices, triangles)
+}
+
+#[test]
+fn a_detailed_solid_is_accepted_and_still_checked_for_intersections() {
+    let g = grid();
+    let (v, t) = ball(0.31, 150);
+    assert_eq!(t.len(), 89_400);
+    let volume = t
+        .iter()
+        .map(|t| t.map(|i| v[i].map(|x| x - 0.5)))
+        .map(|[a, b, c]| {
+            a[0] * (b[1] * c[2] - b[2] * c[1])
+                + a[1] * (b[2] * c[0] - b[0] * c[2])
+                + a[2] * (b[0] * c[1] - b[1] * c[0])
+        })
+        .sum::<f64>()
+        / 6.;
+    let limit = 1 << 30;
+    let cut = CutCellGeometry::from_closed_mesh(&g, &make(v.clone(), t.clone()), limit).unwrap();
+    near(1. - cut.fluid_volumes().iter().sum::<f64>(), volume, 1e-10);
+    // Push one point near the bottom out through the opposite side.
+    let mut pierced = v;
+    pierced[2 + 300 * 20 + 7][2] = 0.85;
+    let result = CutCellGeometry::from_closed_mesh(&g, &make(pierced, t), limit);
+    assert_eq!(result.unwrap_err(), CutCellError::IntersectingTriangles);
+}
