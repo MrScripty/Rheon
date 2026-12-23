@@ -5,8 +5,9 @@
 //! concave bracket can surround another body, so also bound successive
 //! cross sections of the shell. Any one full set of sections covers
 //! the solid, even if a section has multiple disconnected components.
-use super::{Axis, Bounds, CollisionMesh, Point, Scale};
-use std::array;
+//! Solids that interlock more closely are compared cell by cell.
+use super::{Axis, Bounds, Cells, CollisionMesh, Error, Point, Scale};
+use std::{array, sync::Arc};
 
 const SLICES: usize = 8;
 const DIRECTIONS: [Point; 10] = [
@@ -86,14 +87,52 @@ impl Bounds {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(in crate::cut_cell) struct Cover {
     pub outer: Bounds,
     spans: [Span; DIRECTIONS.len()],
     sections: [[Bounds; SLICES]; 3],
+    /// Present if the bounds overlap those of another solid.
+    cells: Option<Arc<Cells>>,
 }
 
 impl Cover {
+    pub(in crate::cut_cell) fn allocated_bytes(&self) -> usize {
+        self.cells.as_ref().map_or(0, |c| c.allocated_bytes())
+    }
+
+    fn difference(outer: Bounds, domain: Bounds) -> Bounds {
+        Bounds {
+            lo: array::from_fn(|d| outer.lo[d] - domain.lo[d]),
+            hi: array::from_fn(|d| outer.hi[d] - domain.hi[d]),
+        }
+    }
+
+    /// Rounding allowance around the exact bounds of the mesh.
+    pub(super) fn margin(&self, domain: Bounds) -> Bounds {
+        Self::difference(self.outer, domain)
+    }
+
+    /// Require a gap wider than a cell between two solids. Find the cells
+    /// that each can touch only if their bounds do not show it.
+    pub(in crate::cut_cell) fn certify<E: From<Error>>(
+        [a, b]: [&mut Self; 2],
+        find: [&dyn Fn() -> Result<Cells, E>; 2],
+    ) -> Result<(), E> {
+        if a.separate(b) {
+            return Ok(());
+        }
+        for (cover, find) in [&mut *a, &mut *b].into_iter().zip(find) {
+            if cover.cells.is_none() {
+                cover.cells = Some(Arc::new(find()?));
+            }
+        }
+        match (&a.cells, &b.cells) {
+            (Some(a), Some(b)) if a.separate(b) => Ok(()),
+            _ => Err(Error::BodyClearance.into()),
+        }
+    }
+
     pub(super) fn new(mesh: &CollisionMesh, scale: &Scale, domain: Bounds) -> Self {
         let outer = domain.padded(scale);
         let mut spans = [Span::EMPTY; DIRECTIONS.len()];
@@ -104,10 +143,7 @@ impl Cover {
             }
         }
         // Use the same world and lattice uncertainty on all supports.
-        let margin = Bounds {
-            lo: array::from_fn(|d| outer.lo[d] - domain.lo[d]),
-            hi: array::from_fn(|d| outer.hi[d] - domain.hi[d]),
-        };
+        let margin = Self::difference(outer, domain);
         for (span, n) in spans.iter_mut().zip(DIRECTIONS) {
             let error = margin.projection(n);
             span.lo += error.lo;
@@ -138,6 +174,7 @@ impl Cover {
             outer,
             spans,
             sections,
+            cells: None,
         }
     }
 
@@ -167,10 +204,11 @@ impl Cover {
             outer,
             spans,
             sections,
+            cells: None,
         }
     }
 
-    pub(in crate::cut_cell) fn separate(&self, other: &Self) -> bool {
+    fn separate(&self, other: &Self) -> bool {
         if self.outer.separate(other.outer) {
             return true;
         }
@@ -205,5 +243,13 @@ impl Cover {
             .sections
             .iter()
             .all(|row| row.iter().any(|b| b.covers(p, face)))
+            && self.cells.as_ref().is_none_or(|cells| {
+                // A face belongs to the closed cells on both of its sides.
+                let mut low = p;
+                if let Some(axis) = face {
+                    low[axis.index()] = low[axis.index()].saturating_sub(1);
+                }
+                cells.contains(p) || cells.contains(low)
+            })
     }
 }

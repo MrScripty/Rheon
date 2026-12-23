@@ -2,12 +2,15 @@
 //! Retain compact per-body sources for future poses and one outward-wound
 //! BVH for column integrals and wall visibility. A gap wider than a cell
 //! excludes two distinct bodies touching the same cut cell or aperture.
+//! One solid may surround another, like a housing and its rotor.
+mod cells;
 mod cover;
 use super::{
     Axis, Budget, CollisionMesh, CutCellError as Error, CutCellGeometry, GridGeometry,
     MAX_CUT_BODIES, MeshPolicy, ROUND, Scale, Sum, clipping, closed, coordinate, supports_counts,
 };
 use crate::mesh_collision::MeshCollisionError;
+pub(super) use cells::Cells;
 pub(super) use cover::Cover;
 use std::array;
 
@@ -86,8 +89,19 @@ pub(super) fn allocated(parts: &Vec<Body>) -> usize {
     parts.capacity() * size_of::<Body>()
         + parts
             .iter()
-            .map(|b| b.mesh.allocated_bytes())
+            .map(|b| b.mesh.allocated_bytes() + b.cover.allocated_bytes())
             .sum::<usize>()
+}
+
+/// Cells that a solid can touch within `drift` of its position.
+pub(super) fn touched(
+    mesh: &CollisionMesh,
+    scale: &Scale,
+    drift: Bounds,
+    limit: usize,
+) -> Result<Cells> {
+    let corner = |i: usize| scale.lattice(mesh.vertices()[i]);
+    Cells::new(mesh.triangles().iter().map(|t| t.map(corner)), drift, limit)
 }
 
 fn mapped(err: MeshCollisionError) -> Error {
@@ -101,9 +115,10 @@ fn mapped(err: MeshCollisionError) -> Error {
 impl CutCellGeometry {
     /// Clip one to sixteen closed solids in input order. Each solid must
     /// satisfy [Self::from_closed_mesh]. Every pair of solids must leave
-    /// a certified gap wider than one grid cell. Tests use bounding boxes,
-    /// diagonal projections and bounds on individual cross sections.
-    /// Uncertain separations and contact are rejected.
+    /// a certified gap wider than one grid cell. One solid may surround
+    /// another, like a housing and its rotor. If simple bounds overlap,
+    /// at least one cell that neither solid touches must lie between them.
+    /// A gap of two cells always passes. Contact is rejected.
     ///
     /// The aggregate is limited to 100,000 vertices and 100,000 triangles.
     /// The byte limit covers managed capacities, including the combined
@@ -216,9 +231,23 @@ impl CutCellGeometry {
             if (0..3).any(|d| bounds.lo[d] < 1. || bounds.hi[d] > (grid.counts()[d] - 1) as f64) {
                 return Err(Error::ExteriorClearance);
             }
-            let cover = Cover::new(&mesh, &scale, bounds);
-            if bodies.iter().any(|v| !v.cover.separate(&cover)) {
-                return Err(Error::BodyClearance);
+            let mut cover = Cover::new(&mesh, &scale, bounds);
+            let margin = cover.margin(bounds);
+            let room = limit - budget.used;
+            for other in &mut bodies {
+                let before = other.cover.allocated_bytes() + cover.allocated_bytes();
+                let bounds = other.mesh.bounds();
+                let theirs = other.cover.margin(Bounds {
+                    lo: scale.lattice(bounds.0),
+                    hi: scale.lattice(bounds.1),
+                });
+                let find = |mesh, margin| touched(mesh, &scale, margin, room);
+                Cover::certify(
+                    [&mut other.cover, &mut cover],
+                    [&|| find(&other.mesh, theirs), &|| find(&mesh, margin)],
+                )?;
+                let added = other.cover.allocated_bytes() + cover.allocated_bytes() - before;
+                budget.charge(budget.used + added)?;
             }
             if mesh.policy() == MeshPolicy::TwoSidedSurface {
                 let retained = budget.used;
