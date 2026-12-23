@@ -3,7 +3,7 @@
 //! integrated residuals. In PᵀAP internal edges cancel and every crossing
 //! edge retains its original conductance, including periodic seam edges.
 //! Full cells inside a solid have no transfer and no incident edges.
-use super::{PressureError, PressureOperator, allocate, compensated_sum};
+use super::{PressureError, PressureOperator, allocate, block_sum};
 
 const DAMPING: f64 = 2.0 / 3.0;
 const COARSE_SWEEPS: usize = 16;
@@ -177,7 +177,8 @@ impl Multigrid {
         let gauge = op.has_gauge();
         if gauge {
             rhs[self.reference] = 0.0;
-            rhs[self.reference] = -compensated_sum(rhs.iter().copied());
+            let values = &*rhs;
+            rhs[self.reference] = -block_sum(values.len(), |i| values[i]);
         }
         let counts = op.geometry().counts();
         let diagonal = op.prepared_diagonal()?;
@@ -333,6 +334,7 @@ fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &
 
 #[cfg(test)]
 mod tests {
+    use super::super::compensated_sum;
     use super::*;
     use crate::{
         Axis, GridGeometry, SolidMask, operator::OpenPressureBoundary, periodic::PeriodicAxes,
