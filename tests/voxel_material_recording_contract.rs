@@ -278,13 +278,17 @@ fn spanning_box_header_preserves_the_periodic_plane_at_256() {
 
 #[test]
 fn elongated_voxel_domain_preserves_the_largest_interior_box_plane() {
-    check_elongated_voxel_archive(PressureBackend::Cpu);
+    for backend in [PressureBackend::Cpu, PressureBackend::Multigrid] {
+        check_elongated_voxel_archive(backend);
+    }
 }
 
 #[test]
 #[ignore = "requires an NVIDIA CUDA device and the cuda Cargo feature"]
 fn cuda_steps_and_records_the_elongated_voxel_domain() {
-    check_elongated_voxel_archive(PressureBackend::Cuda);
+    for backend in [PressureBackend::Cuda, PressureBackend::CudaMultigrid] {
+        check_elongated_voxel_archive(backend);
+    }
 }
 
 fn check_elongated_voxel_archive(backend: PressureBackend) {
@@ -327,11 +331,20 @@ fn check_elongated_voxel_archive(backend: PressureBackend) {
     .unwrap();
     let run = header(&sim);
     let limits = RecordingLimits {
-        max_database_bytes: 4 << 20,
-        max_record_bytes: 512 << 10,
+        max_database_bytes: 16 << 20,
+        max_record_bytes: 2 << 20,
         max_records: 2,
     };
     let path = path();
+    // The upper planes need a second byte. A zero suffix is not canonical.
+    let (head, high) = run.configuration.split_at(run.configuration.len() - 12);
+    assert_eq!(high, "030000030000");
+    let mut padded = run.clone();
+    padded.configuration = format!("{head}000000000000");
+    assert!(matches!(
+        voxel_material_metadata(&padded),
+        Err(RecordingError::Invalid("voxel solid box plane encoding"))
+    ));
     let mut writer = StepRecorder::create(&path, run, limits).unwrap();
     writer
         .append(&voxel_material_publication(&sim, 0, limits.max_record_bytes).unwrap())

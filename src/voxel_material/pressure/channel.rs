@@ -151,7 +151,7 @@ impl Basis {
         let (rows, columns) = self.table[n..].split_at(n * n);
         output.fill(0.);
         // Poll after about a million multiply-adds, or every plane for
-        // large strides. A full 256³ transform is too long to run blindly.
+        // large strides. A full 3D transform is too long to run blindly.
         let mut remaining = 0_usize;
         let mut poll = |work| {
             if remaining == 0 {

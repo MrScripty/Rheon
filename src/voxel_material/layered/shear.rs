@@ -50,7 +50,7 @@ impl<'a> From<&'a mut Velocity> for Momentum<'a> {
 
 pub(super) struct Recorder {
     // Interior planes are numbered 1..nx, and slot zero means disabled.
-    slot: [u8; MAX_VOXEL_AXIS_CELLS],
+    slot: [u16; MAX_VOXEL_AXIS_CELLS],
     current: Vec<XyShear>,
     next: Vec<XyShear>,
 }
@@ -69,7 +69,7 @@ impl LayeredSstSimulation {
             if i == 0 || i >= m.nx || slot[i] != 0 {
                 return Err(Error::InvalidSettings);
             }
-            slot[i] = u8::try_from(n + 1).map_err(|_| Error::InvalidSettings)?;
+            slot[i] = u16::try_from(n + 1).map_err(|_| Error::InvalidSettings)?;
         }
         if let Some(r) = &self.shear {
             return if r.slot == slot {

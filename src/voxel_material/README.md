@@ -100,13 +100,17 @@ must charge their own memory when composing the complete mode. The coupled
 owner includes both state buffers, transport, stress and PCG, with base payload
 `8*(14*N+9*sum_face_lengths)` plus optional hierarchy and model storage.
 Admission also checks actual vector capacities.
-The numerical API and voxel archive reader support 4–256 cells per axis.
+The numerical API and voxel archive reader support 4–1000 cells per axis.
 The configured memory budget applies to the complete grid and its enabled
-physical models. The desktop draft editor supports 4–128 cells per axis.
+physical models. It limits most cases first. A step holds roughly 300 bytes
+per cell on the host, so 200³ needs about 2.4 GB and 1000³ about 300 GB.
+CUDA pressure adds about 90 bytes per cell on the device. Large axes suit
+long channels, wakes and thin spans. The desktop draft editor supports
+4–128 cells per axis.
 See [128³ setup and verification](../../docs/implementation/voxel-128.md).
 
-A 256 × 4 × 4 channel with an immersed box, open X faces and periodic Z
-stepped and recorded on CPU and CUDA. Its archive preserved box plane 255.
+A 1000 × 4 × 4 channel with an immersed box, open X faces and periodic Z
+stepped and recorded on CPU and CUDA. Its archive preserved box plane 999.
 Whole-step CPU measurements cover motion, hydrostatic layers and rest.
 [CPU solve speed](../../docs/implementation/solve-speed.md)
 
@@ -1028,10 +1032,11 @@ Run `cargo test --locked --no-default-features --test voxel_solid_motion_contrac
 `SolidMask::from_convex_mesh` samples a validated closed convex mesh at
 cell centres. `SolidMask::from_cells` accepts explicit occupied cells,
 including concave geometry. `VoxelMaterialSimulation::new_with_solid_mask`
-accepts 4–256 cells per axis, a clear outer cell layer, and one face-connected
+accepts 4–1000 cells per axis, a clear outer cell layer, and one face-connected
 fluid domain. Convex rasterization clips each X row to the intersection of
 the mesh half-spaces using the same rounded contact tests as point queries.
-The work bound is `ny * nz * (nx + triangles) <= 128_000_000`. Mesh
+The work bound is `rows * (nx + triangles) <= 2_000_000_000`, counting only
+X rows within one cell of the mesh bounds. Mesh
 validation still applies its own triangle and complexity limits. The
 numerical surface follows grid faces and displaces whole cell volumes.
 

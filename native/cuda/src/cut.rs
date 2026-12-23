@@ -228,7 +228,12 @@ mod tests {
 
     #[test]
     fn invalid_dimensions_cannot_reach_cuda() {
-        for counts in [[0, 8, 8], [8, 3, 8], [8, 8, 257], [usize::MAX; 3]] {
+        for counts in [
+            [0, 8, 8],
+            [8, 3, 8],
+            [8, 8, MAX_GRID_AXIS + 1],
+            [usize::MAX; 3],
+        ] {
             assert!(matches!(
                 CutWorkspace::new(counts, 0),
                 Err(Error::InvalidInput)

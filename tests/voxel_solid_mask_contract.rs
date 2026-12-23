@@ -145,12 +145,34 @@ fn convex_cylinder_with_256_triangles_fits_a_128_cubed_domain() {
 }
 
 #[test]
-fn convex_rasterization_rejects_excessive_row_work() {
-    let grid = GridGeometry::new([256; 3], [1.0 / 256.0; 3], [0.0; 3]).unwrap();
+fn convex_rasterization_limits_the_rows_near_the_body() {
+    let mesh = cylinder(512);
+    let grid = |nx: u64, lo: [f64; 3], size: [f64; 3]| {
+        let counts = [nx, 1000, 1000];
+        let h = std::array::from_fn(|d| size[d] / counts[d] as f64);
+        GridGeometry::new(counts, h, lo).unwrap()
+    };
+    // Nearly every row crosses the bounds, giving over 2.1 billion tests.
+    let close = grid(200, [0.0, 0.18, 0.24], [1.0, 0.64, 0.52]);
     assert_eq!(
-        SolidMask::from_convex_mesh(&grid, &cylinder(512)),
+        SolidMask::from_convex_mesh(&close, &mesh),
         Err(SolidMaskError::RasterizationLimit)
     );
+    // All million rows would also exceed the limit here. The body needs few.
+    let far = grid(16, [-0.5, -12.0, -12.0], [2.0, 25.0, 25.0]);
+    let mask = SolidMask::from_convex_mesh(&far, &mesh).unwrap();
+    let inside = |cell| mesh.contains_or_touches(far.cell_position(cell).unwrap());
+    let mut count = 0;
+    for z in 485..515 {
+        for y in 480..520 {
+            for x in 0..16 {
+                assert_eq!(mask.contains_cell([x, y, z]), inside([x, y, z]));
+                count += usize::from(inside([x, y, z]));
+            }
+        }
+    }
+    assert!(count > 0);
+    assert_eq!(mask.occupied_count(), count);
 }
 
 fn assert_impermeable(sim: &VoxelMaterialSimulation, mask: &SolidMask) {
@@ -525,4 +547,26 @@ fn multigrid_128_water_air_cylinder_matches_displaced_voxel_buoyancy() {
     assert!(force[0].abs().max(force[1].abs()) < 1e-7);
     assert!(max_speed < 1e-8);
     assert!(report.projection.actual_divergence_max <= config.pressure.divergence_limit);
+}
+
+#[test]
+fn convex_mask_is_unchanged_at_the_far_end_of_the_largest_axis() {
+    let n = rheon::voxel_material::MAX_VOXEL_AXIS_CELLS;
+    let mesh = octahedron([0.0; 3], 0.75, MeshPolicy::ConvexSolid);
+    let h = 0.125;
+    for d in 0..3 {
+        let mut counts = [16; 3];
+        counts[d] = n as u64;
+        let mut origin = [-8.0 * h; 3];
+        origin[d] = -(n as f64 - 8.0) * h;
+        let grid = GridGeometry::new(counts, [h; 3], origin).unwrap();
+        let mask = SolidMask::from_convex_mesh(&grid, &mesh).unwrap();
+        let small = GridGeometry::new([16; 3], [h; 3], [-8.0 * h; 3]).unwrap();
+        let expected = SolidMask::from_convex_mesh(&small, &mesh).unwrap();
+        assert_eq!(mask.occupied_count(), expected.occupied_count());
+        for mut cell in expected.cells() {
+            cell[d] += n - 16;
+            assert!(mask.contains_cell(cell));
+        }
+    }
 }

@@ -93,11 +93,13 @@ pub struct Workspace {
     multigrid: bool,
 }
 
-const MAX_GRID_AXIS: usize = 256;
-/// The two five-field fine allocations use at most 1.25 GiB. The multigrid
+const MAX_GRID_AXIS: usize = 1000;
+/// The two five-field fine allocations use 80 bytes per cell. The multigrid
 /// hierarchy adds eight fields per coarse cell through the last 2³ level.
 pub const MAX_CELLS: usize = MAX_GRID_AXIS.pow(3);
-const _: () = assert!(MAX_CELLS * 8 <= i32::MAX as usize);
+// Kernels index cells and one face component with signed 32-bit integers.
+// Field offsets within a shared allocation use size_t.
+const _: () = assert!(MAX_CELLS + MAX_CELLS / 4 + 1024 <= i32::MAX as usize);
 const _: () = assert!(MAX_CELLS * 8 * size_of::<f64>() <= isize::MAX as usize);
 
 // SAFETY: Every native operation selects the same device on the calling thread
@@ -134,8 +136,8 @@ impl Workspace {
         let native_count = i32::try_from(count).map_err(|_| Error::InvalidInput)?;
         let mut native = std::ptr::null_mut();
         // SAFETY: Each dimension is positive, nx*ny divides count, and the
-        // bound above covers the fine allocations and signed offsets. For
-        // multigrid, 4..=256 also bounds the depth to eight levels in total.
+        // bound above covers the fine allocations and signed cell indices. For
+        // multigrid, 4..=1000 also bounds the depth to ten levels in total.
         // Native writes a single pointer to this uniquely borrowed stack slot.
         status("initialize pressure device", unsafe {
             rheon_cuda_pcg_create(nx, ny, native_count, i32::from(multigrid), &mut native)
@@ -267,3 +269,6 @@ impl Solve<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod scale_tests;

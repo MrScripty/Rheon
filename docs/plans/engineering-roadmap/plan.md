@@ -86,7 +86,7 @@ These paths have different coverage.
 
 | Capability | Evidence and limits |
 |---|---|
-| Incompressible flow | The [voxel solver](../../../src/voxel_material/README.md) supports CPU and CUDA multigrid, prescribed openings, fixed cut meshes, load reporting and selected Water/Air and thermal cases. Check model compatibility before combining options. The desktop supports 128³. The numerical API accepts up to 256 cells per axis within the memory budget. |
+| Incompressible flow | The [voxel solver](../../../src/voxel_material/README.md) supports CPU and CUDA multigrid, prescribed openings, fixed cut meshes, load reporting and selected Water/Air and thermal cases. Check model compatibility before combining options. The desktop supports 128³. The numerical API accepts up to 1000 cells per axis within the memory budget. |
 | Inlet pressure | On the [open bracket](../../implementation/voxel-inlet-inertia.md), the momentum reaction to inlet acceleration was 0.076% to 0.077% high at 128³. All ten grid pairs with matching wall cuts improved. This term vanishes at constant inlet speed. |
 | Laminar flow | The [developed channel](../../implementation/voxel-inlet-startup.md#straight-channels) reached 0.86% velocity profile error and −0.70% wall shear error at 16 cells across the gap and 128 steps. These results depend on the chosen end conditions. |
 | Developing laminar flow | On the [smooth plate](../../implementation/voxel-plate-entrance.md), prescribing a developing inlet at 0.25 m reduced downstream friction error from 0.795% to 0.118% RMS under joint refinement. With uniform inflow at the leading edge the same error rose from 2.688% to 8.943%. The profile option is available through the open SST API. |

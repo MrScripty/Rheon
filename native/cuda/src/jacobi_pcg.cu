@@ -59,9 +59,9 @@ struct Pcg {
 
     double* pressure() const { return vectors; }
     double* residual() const { return vectors + count; }
-    double* direction() const { return vectors + 2 * count; }
-    double* product() const { return vectors + 3 * count; }
-    double* preconditioned() const { return vectors + 4 * count; }
+    double* direction() const { return vectors + size_t(2) * count; }
+    double* product() const { return vectors + size_t(3) * count; }
+    double* preconditioned() const { return vectors + size_t(4) * count; }
     size_t vector_size() const { return sizeof(double) * count; }
 };
 
@@ -162,7 +162,7 @@ extern "C" int rheon_cuda_pcg_start(Pcg* p, const double* const* fields, const d
     p->gauge = gauge;
     int code = 0;
     for (int field = 0; field < 5 && !code; ++field) {
-        code = cudaMemcpyAsync(p->stencil + field * p->count, fields[field], p->vector_size(),
+        code = cudaMemcpyAsync(p->stencil + size_t(field) * p->count, fields[field], p->vector_size(),
                                cudaMemcpyHostToDevice, p->stream);
     }
     if (!code) code = cudaMemcpyAsync(p->residual(), rhs, p->vector_size(),

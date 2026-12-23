@@ -339,7 +339,7 @@ impl fmt::Display for VoxelMaterialError {
                 "no visible full fluid sample for wall shear at cell {cell}, refine the mesh or grid"
             ),
             Self::UnsupportedWallRefinement => f.write_str("wall refinement needs a fresh fixed cut mesh with one pure fluid, matching incoming material, and no heat or diffusion"),
-            Self::InvalidRefinementPadding => f.write_str("use 2 to 256 coarse cells of padding and a cap at least as large as the initial padding"),
+            Self::InvalidRefinementPadding => write!(f, "use 2 to {} coarse cells of padding and a cap at least as large as the initial padding", super::MAX_VOXEL_AXIS_CELLS),
             Self::InvalidRefinementTolerance => f.write_str("refinement needs a positive normal finite velocity tolerance"),
             Self::RefinementGeometry(e) => write!(f,"refined cut geometry failed ({e})"),
             Self::UnsupportedAdaptiveModel => write!(

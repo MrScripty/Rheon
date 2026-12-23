@@ -204,7 +204,7 @@ struct Owner {
         shape = {{x, y, z}, x * y * z, 0, {}};
         size_t field_count = shape.cells;
         for (int d = 0; d < 3; ++d)
-            field_count += 4 * shape.faces(d);
+            field_count += size_t(4) * shape.faces(d);
         if (bytes != field_count * sizeof(double) + blocks(shape.cells) * sizeof(Totals)) return -4;
         int code = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
         if (!code) code = cudaMalloc(&data, bytes);
@@ -212,7 +212,7 @@ struct Owner {
         fields.mu = data;
         double* next = data + shape.cells;
         for (int d = 0; d < 3; ++d) {
-            int n = shape.faces(d);
+            const size_t n = shape.faces(d);
             fields.u[d] = next;
             fields.mass[d] = next + n;
             fields.ku[d] = next + 2 * n;
@@ -272,7 +272,7 @@ struct Owner {
 
 extern "C" int rheon_cut_create(int x, int y, int z, size_t bytes, cut::Owner** out) {
     *out = nullptr;
-    if (x < 4 || x > 256 || y < 4 || y > 256 || z < 4 || z > 256) return -4;
+    if (x < 4 || x > 1000 || y < 4 || y > 1000 || z < 4 || z > 1000) return -4;
     DeviceScope scope(0);
     if (scope.status == cudaErrorNoDevice) return -3;
     if (scope.status) return scope.status;

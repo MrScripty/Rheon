@@ -14,8 +14,8 @@ struct Level {
     double* x;
     double* work;
 
-    __device__ double& boundary(int i) const { return stencil[n + i]; }
-    __device__ double& edge(int d, int i) const { return stencil[(2 + d) * n + i]; }
+    __device__ double& boundary(int i) const { return stencil[size_t(n) + i]; }
+    __device__ double& edge(int d, int i) const { return stencil[size_t(2 + d) * n + i]; }
 };
 
 struct Neighbors {
@@ -197,8 +197,9 @@ __global__ void transpose_lift(Level a, int gauge) {
 }
 
 struct Hierarchy {
-    // The largest supported shape is 256³, coarsened to at most 2³.
-    Level level[8]{};
+    // Halving 1000 cells with odd sizes rounded up reaches two in nine steps.
+    static constexpr int max_levels = 10;
+    Level level[max_levels]{};
     int last = 0;
     double* storage = nullptr;
 
@@ -208,7 +209,7 @@ struct Hierarchy {
         level[0] = finest;
         size_t values = 0;
         while (level[last].nx > 2 || level[last].ny > 2 || level[last].nz > 2) {
-            if (last == 7) return -4;
+            if (last == max_levels - 1) return -4;
             const Level& fine = level[last++];
             Level& a = level[last];
             a.nx = (fine.nx + 1) / 2;
@@ -223,10 +224,10 @@ struct Hierarchy {
         for (int i = 1; i <= last; ++i) {
             Level& a = level[i];
             a.stencil = next;
-            a.rhs = next + 5 * a.n;
-            a.x = next + 6 * a.n;
-            a.work = next + 7 * a.n;
-            next += 8 * a.n;
+            a.rhs = next + size_t(5) * a.n;
+            a.x = next + size_t(6) * a.n;
+            a.work = next + size_t(7) * a.n;
+            next += size_t(8) * a.n;
         }
         return 0;
     }

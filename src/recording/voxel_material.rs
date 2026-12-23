@@ -122,6 +122,10 @@ const MASK_AND_WALL_BYTES: usize = SOLID_MASK_BYTES + 2;
 const SPANNING_BOX_BYTES: usize = MASK_AND_WALL_BYTES + 1;
 const MULTIGRID_BYTES: usize = SPANNING_BOX_BYTES + 1;
 const CUT_BYTES: usize = MULTIGRID_BYTES + 32 + 1;
+/// Any profile may end with the high bytes of its six solid box planes. The
+/// suffix appears only when a plane exceeds 255, so earlier archives keep
+/// their exact encoding and earlier readers reject the longer text.
+const WIDE_BOX_BYTES: usize = 6;
 const SOLID_OCCUPANCY: &str = "solid_occupancy";
 const SOLID_BITS: &str = "cell_center occupancy bits; Cartesian XYZ; x-fast; low bit first";
 const SOLID_STAGE: &str = "constructor_geometry";
@@ -384,18 +388,20 @@ impl VoxelMaterialMetadata {
             }
         }
         let span = self.solid_box.and_then(SolidBox::spanning_axis);
+        let mut high = [0u8; WIDE_BOX_BYTES];
         if let Some(solid) = self.solid_box {
             let (lo, mut hi) = solid.bounds();
             if let Some(axis) = span {
-                // A pair of zeros encodes the two periodic planes, including
-                // an upper plane of 256 that cannot fit in a byte.
+                // A pair of zeros encodes the two periodic planes.
                 hi[axis.index()] = 0;
             }
-            for (byte, index) in bytes[THERMAL_BYTES..SOLID_BYTES]
+            for ((byte, high), index) in bytes[THERMAL_BYTES..SOLID_BYTES]
                 .iter_mut()
+                .zip(&mut high)
                 .zip(lo.into_iter().chain(hi))
             {
-                *byte = index as u8;
+                let plane = u16::try_from(index).expect("box planes lie on a supported axis");
+                [*byte, *high] = plane.to_le_bytes();
             }
         }
         if !self.open_boundaries.is_empty() {
@@ -548,9 +554,14 @@ impl VoxelMaterialMetadata {
         } else {
             (PERIODIC_PREFIX, PERIODIC_BYTES)
         };
-        let mut out = String::with_capacity(prefix.len() + length * 2);
+        let suffix: &[u8] = if high == [0; WIDE_BOX_BYTES] {
+            &[]
+        } else {
+            &high
+        };
+        let mut out = String::with_capacity(prefix.len() + (length + suffix.len()) * 2);
         out.push_str(prefix);
-        for byte in &bytes[..length] {
+        for byte in bytes[..length].iter().chain(suffix) {
             use std::fmt::Write;
             write!(&mut out, "{byte:02x}").unwrap();
         }
@@ -589,11 +600,17 @@ impl VoxelMaterialMetadata {
             .configuration
             .strip_prefix(prefix)
             .ok_or(RecordingError::Unsupported("voxel configuration version"))?;
-        if text.len() != length * 2 {
+        let wide = length >= SOLID_BYTES && text.len() == (length + WIDE_BOX_BYTES) * 2;
+        if text.len() != length * 2 && !wide {
             return Err(RecordingError::Invalid("voxel configuration length"));
         }
         let mut bytes = [0u8; CUT_BYTES];
-        for (out, chunk) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        let mut high = [0u8; WIDE_BOX_BYTES];
+        for (out, chunk) in bytes[..length]
+            .iter_mut()
+            .chain(&mut high)
+            .zip(text.as_bytes().chunks_exact(2))
+        {
             let digit = |c| match c {
                 b'0'..=b'9' => Some(c - b'0'),
                 b'a'..=b'f' => Some(c - b'a' + 10),
@@ -604,6 +621,12 @@ impl VoxelMaterialMetadata {
                 .map(|(a, b)| a * 16 + b)
                 .ok_or(RecordingError::Invalid("voxel configuration encoding"))?;
         }
+        if wide && high == [0; WIDE_BOX_BYTES] {
+            return Err(RecordingError::Invalid("voxel solid box plane encoding"));
+        }
+        let planes: [usize; 6] = std::array::from_fn(|i| {
+            usize::from(u16::from_le_bytes([bytes[THERMAL_BYTES + i], high[i]]))
+        });
         let cut_mesh_sha256 = (length == CUT_BYTES)
             .then(|| bytes[MULTIGRID_BYTES..CUT_BYTES - 1].try_into().unwrap());
         let phase_transport = if matches!(prefix, PLIC_PREFIX | PLIC_CUT_PREFIX) {
@@ -728,9 +751,9 @@ impl VoxelMaterialMetadata {
             return Err(RecordingError::Invalid("voxel spanning box encoding"));
         }
         let solid_box = if length == SPANNING_BOX_BYTES || bytes[SPANNING_BOX_BYTES] == 1 {
-            let lo = std::array::from_fn(|d| usize::from(bytes[THERMAL_BYTES + d]));
+            let lo = std::array::from_fn(|d| planes[d]);
             let hi = std::array::from_fn(|d| {
-                let upper = usize::from(bytes[THERMAL_BYTES + 3 + d]);
+                let upper = planes[3 + d];
                 if lo[d] == 0 && upper == 0 {
                     grid.counts()[d]
                 } else {
@@ -745,19 +768,16 @@ impl VoxelMaterialMetadata {
             // PLIC always represents the periodic span by a zero pair, even
             // where the upper plane would fit in one byte.
             if phase_transport == PhaseTransport::PlicWithInterfaceSubsteps
-                && bytes[THERMAL_BYTES + 3 + axis.index()] != 0
+                && planes[3 + axis.index()] != 0
             {
                 return Err(RecordingError::Invalid("voxel spanning box bounds"));
             }
             Some(solid)
         } else if matches!(length, SOLID_BYTES | MOVING_BYTES)
-            || ((length == OPEN_BYTES || length >= TWO_LIQUID_BYTES)
-                && bytes[THERMAL_BYTES..SOLID_BYTES]
-                    .iter()
-                    .any(|&byte| byte != 0))
+            || ((length == OPEN_BYTES || length >= TWO_LIQUID_BYTES) && planes != [0; 6])
         {
-            let lo = std::array::from_fn(|d| usize::from(bytes[THERMAL_BYTES + d]));
-            let hi = std::array::from_fn(|d| usize::from(bytes[THERMAL_BYTES + 3 + d]));
+            let lo = std::array::from_fn(|d| planes[d]);
+            let hi = std::array::from_fn(|d| planes[3 + d]);
             Some(
                 SolidBox::new(grid, lo, hi)
                     .map_err(|_| RecordingError::Invalid("voxel solid box bounds"))?,

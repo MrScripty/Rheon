@@ -42,17 +42,18 @@ struct Resident {
         if (int e = projection.init(g,stream.s,limit-bytes)) return e;
         *used = bytes + projection.bytes;
         if (int e = cudaMalloc(&storage,bytes)) return e;
+        const size_t n = g.n;
         velocity[0] = storage;
-        velocity[1] = storage + 3*g.n;
-        advected = storage + 6*g.n;
-        pressure[0] = storage + 9*g.n;
-        pressure[1] = storage + 10*g.n;
-        flux = storage + 11*g.n;
-        rhs = storage + 12*g.n;
-        residual = storage + 13*g.n;
-        mu = storage + 14*g.n;
-        stats = storage + 15*g.n;
-        planes = reinterpret_cast<Plane*>(storage + 25*g.n);
+        velocity[1] = storage + 3*n;
+        advected = storage + 6*n;
+        pressure[0] = storage + 9*n;
+        pressure[1] = storage + 10*n;
+        flux = storage + 11*n;
+        rhs = storage + 12*n;
+        residual = storage + 13*n;
+        mu = storage + 14*n;
+        stats = storage + 15*n;
+        planes = reinterpret_cast<Plane*>(storage + 25*n);
         drive = reinterpret_cast<Driving*>(planes + g.ny*(bins+1));
         return cudaMemsetAsync(pressure[0],0,g.n*sizeof(double),stream.s);
     }
@@ -96,7 +97,10 @@ static_assert(sizeof(Plane)==28*sizeof(double) && sizeof(Driving)==2*sizeof(doub
 extern "C" int rheon_channel_create(int nx, int ny, int nz, const double* h,
                                     const double* seed, size_t limit, size_t* used,
                                     double* out, channel::Resident** owner) {
-    if (nx<4 || ny<4 || nz<4 || nx>256 || ny>256 || nz>256) return -4;
+    if (nx<4 || ny<4 || nz<4 || nx>1000 || ny>1000 || nz>1000) return -4;
+    // Kernels address all three velocity components with one int. The padded
+    // transform is never longer than those components.
+    if (3 * int64_t(nx) * ny * nz + 1024 > INT32_MAX) return -4;
     DeviceScope scope(0);
     if (scope.status) return scope.status;
     channel::Grid grid{nx,ny,nz,nx*ny*nz,h[0],h[1],h[2]};

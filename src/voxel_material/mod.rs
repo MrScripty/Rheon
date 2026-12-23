@@ -68,13 +68,22 @@ pub use wall_units::{CutWallStencil, CutWallUnits, WallDistances};
 use crate::{Axis, GridGeometry};
 
 /// Largest axis supported by the numerical state, solid masks and voxel
-/// recordings. Interior solid box planes still fit the archive's byte fields.
-pub const MAX_VOXEL_AXIS_CELLS: usize = 256;
+/// recordings. The memory budget usually limits the complete grid first.
+pub const MAX_VOXEL_AXIS_CELLS: usize = 1000;
+
+/// Payload sums multiply the cell count by at most a few hundred bytes. This
+/// keeps them representable on 32-bit targets, where 1000³ cells would wrap.
+const MAX_VOXEL_CELLS: usize = if usize::BITS >= 64 {
+    MAX_VOXEL_AXIS_CELLS.pow(3)
+} else {
+    256_usize.pow(3)
+};
 
 pub(crate) fn supports_counts(grid: &GridGeometry) -> bool {
     grid.counts()
         .iter()
         .all(|n| (4..=MAX_VOXEL_AXIS_CELLS).contains(n))
+        && grid.cell_len() <= MAX_VOXEL_CELLS
 }
 
 pub(crate) fn allocate(n: usize) -> Result<Vec<f64>, VoxelMaterialError> {
