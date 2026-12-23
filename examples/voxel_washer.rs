@@ -203,7 +203,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     let angle = |t: f64| 0.5 * SWING * (1. - (TAU * FREQUENCY * t).cos());
     println!(
-        "s,dt,retries,angle_rad,angular_momentum_kg_m2_s,kinetic_energy_j,top_m,spilled_m3,water_error_m3,iterations"
+        "s,dt,retries,angle_rad,angular_momentum_kg_m2_s,kinetic_energy_j,torque_n_m,power_w,top_m,spilled_m3,water_error_m3,iterations"
     );
     let start = Instant::now();
     let mut steps = 0;
@@ -226,14 +226,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?;
         steps += 1;
         let water = measure(tank.state());
+        // Load of the water on the agitator, and the power that drives it.
+        let load = tank.body_loads()[1];
         println!(
-            "{:.6},{:.3e},{},{:.5},{:.5},{:.5},{:.4},{:.3e},{:.2e},{}",
+            "{:.6},{:.3e},{},{:.5},{:.5},{:.5},{:.4},{:.4},{:.4},{:.3e},{:.2e},{}",
             r.time,
             r.dt,
             r.retries,
             angle(r.time),
             water.angular_momentum,
             water.kinetic_energy_j,
+            load.total().torque_n_m[1],
+            -load.power_w(),
             water.top_m,
             water.spilled,
             r.cumulative_phase_errors_m3[0],

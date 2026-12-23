@@ -44,7 +44,7 @@ impl fmt::Display for CutCellError {
             Self::IntersectingTriangles => f.write_str(
                 "nonincident mesh features intersect or cannot be separated at this precision",
             ),
-            Self::BodyClearance => f.write_str("could not certify more than one cell of clearance between swept solids"),
+            Self::BodyClearance => f.write_str("could not certify a full cell of clearance between swept solids"),
             Self::NonConvexMesh => f.write_str("cut cells require a validated closed convex mesh"),
             Self::ExteriorClearance => f.write_str(
                 "leave at least one clear cell around the mesh except at both ends of a periodic prism, which must coincide with the period planes",

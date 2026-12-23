@@ -546,9 +546,9 @@ impl MovingCutTank {
     /// Supply one entry per mesh in the construction order. Use
     /// [RigidWallVelocity::STATIONARY] for a fixed object.
     ///
-    /// Each pair of swept bounding boxes must remain separated by more
-    /// than one cell along some coordinate axis. Contact dynamics are
-    /// excluded. The step and retry rules in [Self::step] apply to every
+    /// Two bodies must keep at least one full cell between them that
+    /// neither touches during the step. One may sit inside another, such
+    /// as a rotor in a housing. Contact dynamics are excluded. The step and retry rules in [Self::step] apply to every
     /// body. A failed trial preserves all the accepted poses together.
     pub fn step_bodies(
         &mut self,
