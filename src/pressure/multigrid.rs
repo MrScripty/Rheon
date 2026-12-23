@@ -529,4 +529,36 @@ mod tests {
         println!("{coarse} and {fine} iterations");
         assert!(fine <= coarse + coarse / 2, "{coarse} to {fine}");
     }
+
+    #[test]
+    fn a_solve_at_the_rounding_floor_stops_early() {
+        use crate::{PressureError, PressureSettings, PressureWorkspace};
+        let grid = GridGeometry::new([12; 3], [0.1; 3], [0.0; 3]).unwrap();
+        let density = Axis::ALL.map(|axis| vec![1000.; grid.face_len(axis)]);
+        let op = PressureOperator::with_periodic_face_densities(
+            &grid,
+            density.each_ref().map(Vec::as_slice),
+            PeriodicAxes([false; 3]),
+        )
+        .unwrap();
+        let mut weights = Axis::ALL.map(|axis| vec![0.0; grid.face_len(axis)]);
+        let mut diagonal = vec![0.0; grid.cell_len()];
+        let prepared = op
+            .prepare_box(weights.each_mut().map(Vec::as_mut_slice), &mut diagonal)
+            .unwrap();
+        let mut rhs = vec![0.0; grid.cell_len()];
+        (rhs[0], rhs[1000]) = (1.0, -1.0);
+        let settings = PressureSettings {
+            relative_residual: 1e-10,
+            absolute_residual: 0.0,
+            // No rounded pressure can satisfy this.
+            divergence_limit: 1e-30,
+            max_iterations: 5000,
+        };
+        let mut workspace = PressureWorkspace::with_multigrid(&grid, 1 << 30).unwrap();
+        match workspace.solve_rhs(&prepared, &rhs, 1.0, settings, || false) {
+            Err(PressureError::Breakdown { iteration }) => assert!(iteration < 200, "{iteration}"),
+            other => panic!("{other:?}"),
+        }
+    }
 }

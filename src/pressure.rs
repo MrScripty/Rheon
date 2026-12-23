@@ -241,6 +241,42 @@ pub(crate) fn pressure_threshold(
     Ok(threshold)
 }
 
+/// Detects an iterate at the rounding floor. A sliver cell can need a
+/// smaller residual than the pressure can represent, so its divergence
+/// limit stays out of reach. The updates are then lost to rounding and
+/// every check returns the same report.
+#[derive(Default)]
+pub(crate) struct Stall {
+    last: Option<[u64; 3]>,
+    repeats: usize,
+}
+
+impl Stall {
+    const LIMIT: usize = 8;
+
+    /// Record a rejected report.
+    pub(crate) fn check(&mut self, report: PressureReport) -> Result<(), PressureError> {
+        let key = [
+            report.true_residual_l2,
+            report.true_residual_max,
+            report.predicted_divergence_max,
+        ]
+        .map(f64::to_bits);
+        self.repeats = if self.last == Some(key) {
+            self.repeats + 1
+        } else {
+            0
+        };
+        self.last = Some(key);
+        if self.repeats == Self::LIMIT {
+            return Err(PressureError::Breakdown {
+                iteration: report.iterations,
+            });
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn full_pressure_report(
     operator: &PressureOperator<'_>,
     rhs: &[f64],
@@ -799,6 +835,7 @@ impl PressureWorkspace {
         let first = usize::from(gauge == Some(0));
         let mut rz = self.precondition(operator)?;
         self.preconditioned.copy_to(&mut self.direction);
+        let mut stall = Stall::default();
         for iteration in 1..=settings.max_iterations {
             if cancelled() {
                 return Err(PressureError::Cancelled {
@@ -837,6 +874,9 @@ impl PressureWorkspace {
                 report = self.true_report(operator, dt, iteration)?;
                 if accepted(report) {
                     return Ok(report);
+                }
+                if self.multigrid.is_some() {
+                    stall.check(report)?;
                 }
                 // Seeded and multigrid PCG both use a reduced system. A full
                 // residual rejection caused only by the excluded gauge row is

@@ -1,6 +1,6 @@
 use super::{PressureBackend, VoxelMaterialError, allocate, capacity, check_limit, payload};
 use crate::pressure::{
-    check_rhs_compatibility, full_pressure_report, pressure_threshold, residual_l2,
+    Stall, check_rhs_compatibility, full_pressure_report, pressure_threshold, residual_l2,
     residual_report, validate_pressure_settings,
 };
 use crate::{
@@ -274,6 +274,7 @@ impl PressureSystem<'_> {
                 residual[i] = 0.;
             }
             let mut solver = begin(residual, gauge)?;
+            let mut stall = Stall::default();
             for iteration in 1..=count {
                 if cancelled() {
                     return Err(PressureError::Cancelled {
@@ -296,6 +297,7 @@ impl PressureSystem<'_> {
                     if qualifies(report) {
                         return Ok(report);
                     }
+                    stall.check(report)?;
                     if let Some(i) = gauge {
                         residual[i] = 0.0;
                     }
