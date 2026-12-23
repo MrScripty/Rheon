@@ -44,6 +44,13 @@ pub(super) struct Graph {
     pub panels: Vec<Panel>,
 }
 
+impl Row {
+    pub(super) fn add_source(&mut self, part: usize, rate: f64) -> Result<(), Error> {
+        self.source[part] = checked(self.source[part] + rate)?;
+        Ok(())
+    }
+}
+
 impl FragmentInput<'_> {
     pub(super) fn check(self, old: &CutCellGeometry, next: &CutCellGeometry) -> Result<(), Error> {
         if !self.old.matches_pose(old) || !self.next.matches_pose(next) {
@@ -267,7 +274,14 @@ impl Graph {
                 }
                 panel.area = old;
             }
-            if panel.area <= 0. || distance <= 0. {
+            if panel.area <= 0. {
+                // Open at one end only, with a mean opening below rounding.
+                // Another interval or pose can resolve it.
+                return Err(Error::MovingGeometry(crate::CutCellError::UnresolvedCell {
+                    cell: owners[0].cell,
+                }));
+            }
+            if distance <= 0. {
                 return Err(Error::ArithmeticFailure);
             }
             let rho = match panel.ports.map(|p| input.density(sweep.state, p)) {

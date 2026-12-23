@@ -2,7 +2,7 @@ mod adaptive;
 mod forced;
 mod rigid;
 pub use forced::{ForcedCutReport, ForcedCutSimulation, GeometricTank};
-pub use rigid::{MovingCutStep, MovingCutTank};
+pub use rigid::{FreeBody, FreeBodyStep, MovingCutStep, MovingCutTank};
 mod aligned_wall;
 pub use aligned_wall::AlignedWallLoad;
 mod open_momentum;

@@ -14,7 +14,7 @@ use crate::{
     Axis, GridGeometry, PressureError, PressureOperator, PressureReport, PressureSettings,
     PressureWorkspace,
 };
-pub(super) use fragments::{FragmentFlow, FragmentInput, FragmentProjection};
+pub(super) use fragments::{FragmentFlow, FragmentInput, FragmentProjection, coupling};
 pub(super) use head::HydrostaticHead;
 pub use rigid::RigidWallVelocity;
 pub use wet::CutPressureWeights;
@@ -299,6 +299,11 @@ pub struct MaterialProjectionWorkspace {
     allocated_bytes: usize,
 }
 impl MaterialProjectionWorkspace {
+    /// Mean face velocity of the last sweep, until the next projection.
+    pub(super) fn swept_velocity(&self) -> &[Vec<f64>; 3] {
+        &self.face_density
+    }
+
     pub(super) fn use_channel_modes(
         &mut self,
         state: &VoxelMaterialState,

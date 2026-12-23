@@ -42,7 +42,7 @@ pub(super) fn aperture(mut raw: Moment) -> Result<Moment> {
         return Err(Invalid::InsufficientPrecision.into());
     }
     for x in &mut raw[1..] {
-        if x.abs() > a * (0.5 + ROUND) {
+        if x.abs() > 0.5 * a + ROUND {
             return Err(Invalid::InsufficientPrecision.into());
         }
         *x = x.clamp(-0.5 * a, 0.5 * a);
