@@ -134,6 +134,114 @@ fn panel(
 }
 
 #[test]
+fn wetting_controls_enable_solid_faces_and_skip_periodic_faces() {
+    let mut app = app();
+    app.voxel_periodic_axes[0] = true;
+    let ctx = context();
+    let paint = |app: &mut App, events| {
+        frame(&ctx, events, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.contents_setup_ui(ui));
+        })
+    };
+    let click = |app: &mut App, output: &egui::FullOutput, label| {
+        let position = button_center(output, label);
+        paint(app, pointer(position, true));
+        paint(app, pointer(position, false))
+    };
+    let output = paint(&mut app, vec![]);
+    let output = click(&mut app, &output, "Water/Air tension preset");
+    assert_eq!(app.voxel_surface_tension, 0.072);
+    click(&mut app, &output, "Wall contact angles");
+    let output = paint(&mut app, vec![]);
+    let output = click(&mut app, &output, "X− wetting");
+    assert!(app.voxel_wall_contact_angles.is_empty());
+    let output = click(&mut app, &output, "Y− wetting");
+    assert_eq!(app.voxel_wall_contact_angles.0[1], [Some(90.0), None]);
+    let request = app.capture_contents_request().unwrap().voxel.unwrap();
+    assert_eq!(
+        request.revision.members[0].spec.wall_contact_angles(),
+        app.voxel_wall_contact_angles
+    );
+    click(&mut app, &output, "Y− wetting");
+    assert!(app.voxel_wall_contact_angles.is_empty());
+}
+
+#[test]
+fn limited_momentum_can_be_selected_in_voxel_contents_setup() {
+    use rheon::voxel_material::MomentumTransport;
+    let mut app = app();
+    let ctx = context();
+    let paint = |app: &mut App, events| {
+        frame(&ctx, events, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.contents_setup_ui(ui));
+        })
+    };
+    for (from, to, expected) in [
+        (
+            "Donor cell",
+            "Limited linear",
+            MomentumTransport::LimitedLinear,
+        ),
+        (
+            "Limited linear",
+            "Centered SSPRK3",
+            MomentumTransport::Centered,
+        ),
+        (
+            "Centered SSPRK3",
+            "SSPRK3 · incremental pressure",
+            MomentumTransport::Incremental,
+        ),
+    ] {
+        let controls = paint(&mut app, vec![]);
+        let combo = button_center(&controls, from);
+        paint(&mut app, pointer(combo, true));
+        paint(&mut app, pointer(combo, false));
+        let menu = paint(&mut app, vec![]);
+        let item = button_center(&menu, to);
+        paint(&mut app, pointer(item, true));
+        paint(&mut app, pointer(item, false));
+        assert_eq!(app.voxel_momentum_transport, expected);
+        let request = app.capture_contents_request().unwrap();
+        assert_eq!(request.voxel.unwrap().spec().momentum_transport(), expected);
+    }
+}
+
+#[test]
+fn solid_box_can_span_a_periodic_axis_from_contents_setup() {
+    let mut app = app();
+    app.voxel_periodic_axes[2] = true;
+    app.voxel_solid.planes = Some([[1; 3], [3; 3]]);
+    let ctx = context();
+    let paint = |app: &mut App, events| {
+        frame(&ctx, events, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.contents_setup_ui(ui));
+        })
+    };
+    let controls = paint(&mut app, vec![]);
+    let section = button_center(&controls, "Immersed solid");
+    paint(&mut app, pointer(section, true));
+    paint(&mut app, pointer(section, false));
+    let panel = paint(&mut app, vec![]);
+    let span = button_center(&panel, "Span periodic Z");
+    paint(&mut app, pointer(span, true));
+    paint(&mut app, pointer(span, false));
+    let planes = Some([[1, 1, 0], [3, 3, 4]]);
+    assert_eq!(app.voxel_solid.planes, planes);
+    let request = app.capture_contents_request().unwrap();
+    assert_eq!(request.voxel.unwrap().spec().solid_planes(), planes);
+
+    app.voxel_periodic_axes[2] = false;
+    assert!(app.contents_run_readiness().is_err());
+    let panel = paint(&mut app, vec![]);
+    let span = button_center(&panel, "Span periodic Z");
+    paint(&mut app, pointer(span, true));
+    paint(&mut app, pointer(span, false));
+    assert_eq!(app.voxel_solid.planes, Some([[1; 3], [3; 3]]));
+    app.contents_run_readiness().unwrap();
+}
+
+#[test]
 fn ordinary_startup_does_not_seed_and_valid_contents_controls_route_voxel_intent() {
     let mut ordinary = App::default();
     assert!(!ordinary.configure_arguments(Vec::<String>::new()).unwrap());
@@ -360,3 +468,242 @@ mod audit;
 
 #[path = "voxel_material_ordinary_audit.rs"]
 mod ordinary_audit;
+
+#[test]
+fn cut_bracket_import_and_local_substeps_are_reachable_in_the_solid_panel() {
+    let mut app = app();
+    app.draft_file_action(crate::voxel_material_authoring::DraftFileAction::Load(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/scenes/voxelized-octahedron.json"),
+    ))
+    .unwrap();
+    app.voxel_solid.path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples/scenes/cut-bracket.obj")
+        .to_string_lossy()
+        .into_owned();
+    let ctx = context();
+    let paint = |app: &mut App, events| {
+        frame(&ctx, events, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.contents_setup_ui(ui));
+        })
+    };
+    let click = |app: &mut App, label: &str| {
+        let point = button_center(&paint(app, vec![]), label);
+        paint(app, pointer(point, true));
+        paint(app, pointer(point, false));
+    };
+    click(&mut app, "Immersed solid");
+    click(&mut app, "Import solid mesh");
+    click(&mut app, "Import cut cells");
+    assert!(app.voxel_solid.mask.is_none());
+    assert!(!app.voxel_solid.cut.as_ref().unwrap().local_transport);
+    click(&mut app, "Local transport substeps");
+    let error = app.contents_run_readiness().unwrap_err();
+    assert!(error.contains("heat transfer"), "{error}");
+    assert!(app.voxel_thermal.is_some());
+    click(&mut app, "Local transport substeps");
+    let request = app.capture_contents_request().unwrap();
+    assert!(!request.voxel.unwrap().spec().cut().unwrap().local_transport);
+}
+
+#[test]
+fn embedded_examples_and_file_open_are_ready_without_starting_workers() {
+    for name in ["bracket", "periodic-bracket", "translation", "octahedron"] {
+        let mut app = App::default();
+        assert!(
+            !app.configure_arguments(arguments(&["--example", name]))
+                .unwrap()
+        );
+        assert!(!app.cylinder && app.scene.open && app.scene.contents_selected());
+        assert!(app.worker.is_none() && app.pending_voxel.is_none());
+        app.contents_run_readiness().unwrap();
+        if name == "bracket" {
+            let cut = app.voxel_solid.cut.as_ref().unwrap();
+            assert!((cut.geometry().solid_volume_m3() - 0.08778).abs() < 1e-12);
+            assert!(app.scene.contents.inspect_cut);
+            assert_eq!((app.size, app.steps), (8, 2));
+        }
+    }
+    let mut file = App::default();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/scenes/cut-bracket.json"
+    );
+    assert!(
+        !file
+            .configure_arguments(arguments(&["--draft", path]))
+            .unwrap()
+    );
+    file.contents_run_readiness().unwrap();
+    assert!(file.scene.contents.inspect_cut);
+}
+
+#[test]
+fn bracket_wall_spacing_follows_the_selected_interval_and_marker() {
+    let mut app = App::default();
+    // The periodic example starts from rest. The short bracket has an
+    // imposed inlet and can already have shear on the first update.
+    app.configure_arguments(arguments(&["--example", "periodic-bracket"]))
+        .unwrap();
+    let request = app.capture_contents_request().unwrap();
+    let history = request.preview_history().unwrap();
+    let mut sim = request.voxel.as_ref().unwrap().spec().construct().unwrap();
+    for step in 0..=2 {
+        if step > 0 {
+            sim.step(request.requested_dt, |_| false).unwrap();
+        }
+        history
+            .publish(
+                0,
+                history::PreviewFrame::capture_voxel(&sim, history.preview_edge, 0.).unwrap(),
+            )
+            .unwrap();
+    }
+    app.history = Some(history.clone());
+    app.running_request = Some(request);
+    let y = sim
+        .last_report()
+        .unwrap()
+        .viscosity
+        .cut_wall_shear
+        .unwrap()
+        .y_plus
+        .unwrap();
+    assert!(y.peak > y.mean && y.mean > 0.);
+    let peak = crate::voxel_results::format_y_plus(y.peak);
+    let ctx = context();
+    ctx.style_mut(|style| style.spacing.item_spacing = egui::vec2(8., 7.));
+    let paint = |app: &mut App, step, events| {
+        let selected = history.view(0, step, false).unwrap().1;
+        frame(&ctx, events, |ctx| {
+            app.voxel_result_panel(ctx, selected.as_deref());
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.viewport.show_scene(
+                    ui,
+                    crate::viewport::ViewInputs {
+                        frame: selected.clone(),
+                        emitter: None,
+                        workers: &[],
+                        grid_edge: sim.state().geometry().counts()[0],
+                        inspector: None,
+                        scene: None,
+                        editable_scene: false,
+                        cut: sim.state().cut_cell_geometry(),
+                    },
+                );
+            });
+        })
+    };
+    let shows = |out: &egui::FullOutput, prefix: &str| {
+        out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text().starts_with(prefix)
+                && s.clip_rect.intersects(egui::Rect::from_min_size(t.pos, t.galley.size())))
+        })
+    };
+    let initial = paint(&mut app, 0, vec![]);
+    assert!(shows(&initial, "Initial state"));
+    assert!(!shows(&initial, "Wall spacing"));
+    let interval = paint(&mut app, 2, vec![]);
+    assert!(shows(&interval, "Wall spacing · y+"));
+    assert!(shows(&interval, &format!("Peak  {peak}")));
+    assert!(shows(&interval, "Peak shear "));
+    let chart = button_center(&interval, "Peak y+");
+    paint(&mut app, 2, pointer(chart, true));
+    let chart = paint(&mut app, 2, pointer(chart, false));
+    assert!(shows(&chart, "y+  ·  0–"));
+    let marker = button_center(&chart, "Mark peak y+");
+    paint(&mut app, 2, pointer(marker, true));
+    let marked = paint(&mut app, 2, pointer(marker, false));
+    assert!(shows(&marked, &format!("Peak y+ {peak}")));
+    assert!(!shows(&marked, "Peak shear "));
+    let zero = paint(&mut app, 1, vec![]);
+    assert!(shows(&zero, "Zero shear gives y+ = 0"));
+    assert!(!shows(&zero, "Peak y+ "));
+    paint(&mut app, 2, pointer(marker, true));
+    let hidden = paint(&mut app, 2, pointer(marker, false));
+    assert!(!shows(&hidden, "Peak y+ "));
+}
+
+#[test]
+fn failed_or_mixed_open_keeps_startup_intact() {
+    for args in [
+        arguments(&["--example", "missing"]),
+        arguments(&["--example", "bracket", "--collision-run"]),
+        arguments(&["--draft"]),
+        arguments(&["--draft", "--collision-mesh"]),
+        arguments(&["--draft", "Cargo.toml"]),
+    ] {
+        let mut app = App::default();
+        assert!(app.configure_arguments(args).is_err());
+        assert!(app.cylinder && app.worker.is_none() && app.scene.contents.editor.is_none());
+    }
+}
+
+#[test]
+fn bracket_button_opens_and_dropped_file_requires_confirmation() {
+    let ctx = context();
+    let mut app = App::default();
+    let out = frame(&ctx, vec![], |ctx| app.show_draft_bar(ctx));
+    let pos = button_center(&out, "Open bracket");
+    for pressed in [true, false] {
+        frame(&ctx, pointer(pos, pressed), |ctx| app.show_draft_bar(ctx));
+    }
+    assert!(app.scene.contents_selected());
+    app.contents_run_readiness().unwrap();
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/scenes/voxelized-octahedron.json");
+    for replace in [false, true] {
+        let _ = ctx.run(
+            egui::RawInput {
+                dropped_files: vec![egui::DroppedFile {
+                    path: Some(path.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            |ctx| app.show_draft_bar(ctx),
+        );
+        assert!(app.voxel_solid.cut.is_some());
+        frame(&ctx, vec![], |ctx| app.show_draft_bar(ctx));
+        let out = frame(&ctx, vec![], |ctx| app.show_draft_bar(ctx));
+        let button = if replace {
+            "Replace draft"
+        } else {
+            "Keep editing"
+        };
+        let pos = button_center(&out, button);
+        for pressed in [true, false] {
+            frame(&ctx, pointer(pos, pressed), |ctx| app.show_draft_bar(ctx));
+        }
+        assert_eq!(app.voxel_solid.cut.is_some(), !replace);
+        assert_eq!(app.voxel_solid.mask.is_some(), replace);
+        assert_eq!(app.scene.contents.inspect_cut, !replace);
+        app.contents_run_readiness().unwrap();
+    }
+}
+
+#[test]
+fn creating_a_draft_switches_out_of_particle_setup_only_on_success() {
+    let mut app = App::default();
+    let ctx = context();
+    app.setup_workflow = SetupWorkflow::AcceptedSession;
+    app.scene.contents.new_grid_edge = Some(1);
+    app.scene.contents.create_requested = true;
+    app.service_initial_contents_commands(&ctx);
+    assert!(app.scene.contents.editor.is_none() && app.cylinder);
+    assert!(app.setup_workflow == SetupWorkflow::AcceptedSession);
+    app.scene.contents.new_grid_edge = Some(8);
+    app.scene.contents.create_requested = true;
+    app.service_initial_contents_commands(&ctx);
+    assert!(app.scene.contents_selected() && app.scene.open && !app.cylinder);
+    assert!(app.setup_workflow == SetupWorkflow::Preview);
+    app.scene
+        .contents
+        .editor
+        .as_mut()
+        .unwrap()
+        .fill_air()
+        .unwrap();
+    app.steps = 2;
+    app.contents_run_readiness().unwrap();
+}

@@ -77,7 +77,7 @@ impl Inspector {
         let Some(reader) = &s.reader else {
             return Ok(0);
         };
-        if reader.run().solver != rheon::recording::VOXEL_MATERIAL_SOLVER {
+        if !rheon::recording::is_voxel_material_solver(&reader.run().solver) {
             return Ok(0);
         }
         match rheon::recording::voxel_material_metadata(reader.run()) {

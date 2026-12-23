@@ -55,7 +55,7 @@ pub enum HitFacing {
 pub struct SurfaceHit {
     pub surface: SurfaceStamp,
     pub triangle: usize,
-    /// Parameter on start + t*(end-start), in [0,1].
+    /// Parameter `t` in `[0, 1]` along `start + t * (end - start)`.
     pub parameter: f64,
     pub position: [f64; 3],
     /// Weights for the three indexed vertices; finite and nonnegative.

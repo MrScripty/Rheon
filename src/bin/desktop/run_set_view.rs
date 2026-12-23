@@ -1,6 +1,7 @@
 //! Explicit immutable manifest selection; cold inspection never starts a model.
 use super::{archive_view::ArchiveView, run_sets::*};
 use eframe::egui;
+use rheon::voxel_material::PressureBackend;
 use std::path::{Path, PathBuf};
 
 pub use super::run_sets::source::SavedRunSet;
@@ -94,7 +95,11 @@ impl RunSetView {
             if !self.feedback.is_empty(){ui.label(&self.feedback);}
         });
     }
-    pub fn show(&mut self, ctx: &egui::Context, archive: &mut ArchiveView) -> Option<SavedRunSet> {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        archive: &mut ArchiveView,
+    ) -> Option<(SavedRunSet, Option<PressureBackend>)> {
         let mut rerun = None;
         egui::TopBottomPanel::top("saved-set-navigation").show(ctx, |ui| {
             ui.heading("Saved run set");
@@ -107,7 +112,30 @@ impl RunSetView {
             let Some(revision)=&self.revision else{return;};
             ui.small(format!("{} saved members",revision.member_count()));
             ui.label(format!("{} · {} baseline {}", revision.set_id(), if revision.voxel().is_some(){"voxel material"}else if revision.is_configured(){"configured Session"}else{"native"}, revision.baseline_member_id()));
-            if ui.button("Rerun saved set from zero").clicked(){rerun=Some(revision.clone());self.active=false;}
+            let selected = revision.voxel().map(|voxel| voxel.members[0].spec.pressure_backend());
+            let available = selected.is_none_or(PressureBackend::is_compiled);
+            if let Some(cut)=revision.voxel().and_then(|v|v.members[0].spec.cut()){
+                ui.small(format!("Fixed cut cells · {:.6e} m³ displaced",cut.geometry().solid_volume_m3()));
+                if cut.local_transport {
+                    ui.small("Local transport substeps enabled. CUDA reruns also accelerate interior momentum and viscosity.");
+                }
+            }
+            if ui.add_enabled(available, egui::Button::new("Rerun saved set from zero")).clicked() {
+                rerun = Some((revision.clone(), None));
+                self.active = false;
+            }
+            if let Some(current) = selected {
+                if !available {
+                    ui.small("The saved solver requires a CUDA build on x86-64 Linux. You can inspect the archive or rerun with a CPU solver.");
+                }
+                for backend in crate::voxel_material_setup::PRESSURE_BACKENDS.into_iter().filter(|&b| b != current) {
+                    let label = format!("Rerun with {}", voxel_material::pressure_backend_label(backend));
+                    if ui.add_enabled(backend.is_compiled(), egui::Button::new(label)).clicked() {
+                        rerun = Some((revision.clone(), Some(backend)));
+                        self.active = false;
+                    }
+                }
+            }
             ui.small("Ready verifies the exact closed artifact and typed intent; failed/cancelled outcomes retain their meaning. Archives are inspection data, not restart checkpoints.");
             ui.small("Status is cached from explicit open. Inspect rechecks the exact pinned member before selection.");
             for (index,member) in revision.members().enumerate() {

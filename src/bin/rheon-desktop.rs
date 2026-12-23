@@ -54,6 +54,8 @@ use rheon::recording::comparison as native_comparison;
 use saved_comparison as comparison;
 #[path = "desktop/authoring_history.rs"]
 mod authoring_history;
+#[path = "desktop/draft_bar.rs"]
+mod draft_bar;
 #[path = "desktop/force_run_policy.rs"]
 mod force_run_policy;
 #[cfg(test)]
@@ -99,6 +101,8 @@ mod voxel_material_integration_tests;
 mod voxel_material_launch;
 #[path = "desktop/voxel_material_setup.rs"]
 mod voxel_material_setup;
+#[path = "desktop/voxel_results.rs"]
+mod voxel_results;
 #[path = "desktop/workflow_inspector.rs"]
 mod workflow_inspector;
 use eframe::egui;
@@ -172,7 +176,7 @@ impl Request {
             .edge(self.domain_side, self.size as usize)
     }
     fn preview_history(&self) -> Result<Arc<LiveHistory>, String> {
-        if self.voxel.is_some() {
+        if let Some(voxel) = &self.voxel {
             return LiveHistory::with_voxel_resolution(
                 self.preview_edge()?,
                 self.steps,
@@ -180,6 +184,10 @@ impl Request {
                     .checked_mul(1024 * 1024)
                     .ok_or("Voxel history budget overflow")?,
                 self.preview_resolution.exact(),
+                voxel
+                    .spec()
+                    .restore_solid_mask()
+                    .map_err(|e| e.to_string())?,
             );
         }
         LiveHistory::with_resolution(
@@ -193,13 +201,22 @@ impl Request {
         )
     }
     fn track_label(&self, index: usize) -> String {
-        if self.voxel.is_some() {
-            return if index == 0 {
-                voxel_material_execution::METHOD
-            } else {
-                "Unavailable voxel track"
+        if let Some(voxel) = &self.voxel {
+            if index != 0 || voxel.revision.members.is_empty() {
+                return "Unavailable voxel track".into();
             }
-            .into();
+            let spec = voxel.spec();
+            let method = run_sets::voxel_material::method_label(
+                spec.constituents(),
+                spec.momentum_transport(),
+            );
+            return match spec.pressure_backend() {
+                rheon::voxel_material::PressureBackend::Cpu => method.into(),
+                backend => format!(
+                    "{method} · {}",
+                    run_sets::voxel_material::pressure_backend_label(backend)
+                ),
+            };
         }
         if let Some(configured) = &self.configured_set {
             let Some(member) = configured.revision.members.get(index) else {
@@ -257,7 +274,9 @@ struct Worker {
 }
 impl Worker {
     fn cancel(&self) {
-        if let Some(slot) = &self.child {
+        if let Some(pause) = &self.history.voxel_pause {
+            pause.cancel(&self.cancel);
+        } else if let Some(slot) = &self.child {
             accepted_session::model_process::cancel(slot, &self.cancel);
         } else {
             self.cancel.store(true, Ordering::Relaxed);
@@ -523,6 +542,9 @@ fn run_simulations(
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled; accepted preview frames retained".into());
         }
+        // Bind once per track. Initial publication, integration and every
+        // accepted publication must use the same immutable force snapshot.
+        let track_fields = request.fields_for_track(track).cloned();
         let h = request.domain_side / request.size as f64;
         let grid =
             GridGeometry::new([request.size; 3], [h; 3], [0.0; 3]).map_err(|e| e.to_string())?;
@@ -631,32 +653,22 @@ fn run_simulations(
             });
             set.parent_sha256 = Some(parent);
             publish_saved_revision(&request, set, &format!("member-{track}-started.json"))?;
-            match request.fields_for_track(track) {
-                Some(fields) => inspector.begin_bound_carrier_with_force_fields(
-                    sim.native()?,
-                    &path,
-                    request.recording_limits,
-                    run,
-                    Some(fields),
-                ),
-                None => inspector.begin_bound_carrier(
-                    sim.native()?,
-                    &path,
-                    request.recording_limits,
-                    run,
-                ),
-            }?
+            inspector.begin_bound_carrier_with_force_fields(
+                sim.native()?,
+                &path,
+                request.recording_limits,
+                run,
+                track_fields.as_ref(),
+            )?
         } else {
-            match request.fields_for_track(track) {
-                Some(fields) => inspector.begin_carrier_with_force_fields(
+            inspector
+                .begin_carrier_with_force_fields(
                     sim.native()?,
                     &path,
                     request.recording_limits,
-                    Some(fields),
-                ),
-                None => inspector.begin_carrier(sim.native()?, &path, request.recording_limits),
-            }
-            .map_err(|e| format!("Carrier recording start at {} failed: {e}", path.display()))?
+                    track_fields.as_ref(),
+                )
+                .map_err(|e| format!("Carrier recording start at {} failed: {e}", path.display()))?
         };
         use rheon::recording::provider::runtime::RuntimeTerminationCause;
         let mut termination_cause = RuntimeTerminationCause::StorageFailure;
@@ -706,7 +718,7 @@ fn run_simulations(
                         |spec| spec.spec.source_at(step),
                     ),
                     cancel,
-                    request.fields_for_track(track),
+                    track_fields.as_ref(),
                 );
                 let step_seconds = start.elapsed().as_secs_f64();
                 history.end_step()?;
@@ -722,14 +734,11 @@ fn run_simulations(
                         configured.runtime_observation(),
                     )?;
                 } else {
-                    match request.fields_for_track(track) {
-                        Some(fields) => inspector.record_carrier_with_force_fields(
-                            &mut recorder,
-                            sim.native()?,
-                            Some(fields),
-                        ),
-                        None => inspector.record_carrier(&mut recorder, sim.native()?),
-                    }?;
+                    inspector.record_carrier_with_force_fields(
+                        &mut recorder,
+                        sim.native()?,
+                        track_fields.as_ref(),
+                    )?;
                 }
                 termination_cause = RuntimeTerminationCause::NumericalFailure;
                 if frozen.is_some() && r.dt.to_bits() != request.requested_dt.to_bits() {
@@ -1208,10 +1217,11 @@ impl SetupWorkflow {
 enum SetupAction {
     Run(SetupWorkflow),
     RunContents,
+    SetVoxelPaused(bool),
     Cancel,
 }
 fn running_setup_ui(ui: &mut egui::Ui, request: &Request) {
-    ui.heading("Running setup");
+    ui.heading("Run settings");
     ui.label(request.setup_workflow().label());
     ui.small("Inputs frozen at launch.");
     let samples = request
@@ -1226,9 +1236,67 @@ fn running_setup_ui(ui: &mut egui::Ui, request: &Request) {
         request.steps,
         settings::duration(request.requested_dt)
     ));
-    if request.voxel.is_some() {
-        ui.small(voxel_material_execution::METHOD);
-        ui.small("Filled incompressible Water/Air · starts at rest · closed free-slip walls");
+    if let Some(voxel) = &request.voxel {
+        if let Some(member) = voxel.revision.members.first() {
+            let constituents = member.spec.constituents();
+            ui.small(run_sets::voxel_material::method_label(
+                constituents,
+                member.spec.momentum_transport(),
+            ));
+            ui.small(run_sets::voxel_material::pressure_backend_label(
+                voxel.spec().pressure_backend(),
+            ));
+            let open = member.spec.open_boundaries();
+            let startup = if open.has_velocity_inlet() {
+                "projected inlet flow at startup"
+            } else if !member.spec.starts_at_rest() {
+                "projected relative flow at startup"
+            } else {
+                "starts at rest"
+            };
+            use rheon::voxel_material::VoxelConstituents;
+            let fluid = match constituents {
+                VoxelConstituents::LiquidGas => "Water/Air",
+                VoxelConstituents::ImmiscibleLiquids => "immiscible liquids",
+                VoxelConstituents::MiscibleLiquids { .. } => "miscible liquids",
+            };
+            ui.small(format!("Filled incompressible {fluid} · {startup}"));
+            if open.is_empty() {
+                ui.small(voxel_material_setup::boundary_label(
+                    member.spec.periodic_axes(),
+                ));
+            } else {
+                ui.small(voxel_material_setup::open_boundary_label(open));
+            }
+            ui.small(format!(
+                "Surface tension {:.4} N/m",
+                member.spec.surface_tension()
+            ));
+            voxel_material_setup::show_wetting(ui, member.spec.wall_contact_angles());
+            voxel_material_setup::show_no_slip(ui, member.spec.no_slip_walls());
+            if member.spec.thermal().is_some() {
+                ui.small("Heat transfer enabled");
+            }
+            if let Some([lo, hi]) = member.spec.solid_planes() {
+                ui.small(format!("Solid box {lo:?} to {hi:?} grid planes"));
+            } else if member.spec.has_solid_mask() {
+                ui.small("Voxelized immersed solid");
+            } else if let Some(cut) = member.spec.cut() {
+                ui.small(format!(
+                    "Fixed cut cells · {:.6e} m³ displaced",
+                    cut.geometry().solid_volume_m3()
+                ));
+                if cut.local_transport {
+                    ui.small(if member.spec.cuda_bulk() {
+                        "Local substeps · GPU momentum and viscosity"
+                    } else {
+                        "Local substeps"
+                    });
+                } else if member.spec.cuda_bulk() {
+                    ui.small("GPU momentum and viscosity · CPU near surfaces");
+                }
+            }
+        }
         ui.small("Actual accepted intervals may be shorter than the requested maximum.");
     } else if request.configured_set.is_some() {
         ui.small("Sealed full liquid · starts at rest · no inlet");
@@ -1406,9 +1474,7 @@ impl TimelineControls {
                     ui,
                     format!(
                         "{} · Step {} / {}",
-                        if frame.voxel.is_some() {
-                            voxel_material_execution::METHOD.to_owned()
-                        } else if frame.material_color.is_some() {
+                        if frame.voxel.is_none() && frame.material_color.is_some() {
                             "Material fluid".to_owned()
                         } else {
                             track_caption.to_owned()
@@ -1468,6 +1534,7 @@ impl TimelineControls {
 }
 
 struct App {
+    draft_bar: draft_bar::DraftBar,
     scene: scene_ui::SceneUi,
     setup_workflow: SetupWorkflow,
     ai_comparison: Option<ai_comparison::ComparisonApp>,
@@ -1508,6 +1575,15 @@ struct App {
     status: String,
     running_request: Option<Request>,
     pending_voxel: Option<voxel_material_launch::PendingVoxel>,
+    voxel_periodic_axes: [bool; 3],
+    voxel_pressure_backend: rheon::voxel_material::PressureBackend,
+    voxel_surface_tension: f64,
+    voxel_wall_contact_angles: rheon::voxel_material::WallContactAngles,
+    voxel_no_slip_walls: rheon::voxel_material::NoSlipWalls,
+    voxel_momentum_transport: rheon::voxel_material::MomentumTransport,
+    voxel_thermal: Option<run_sets::voxel_material::ThermalSetup>,
+    voxel_solid: voxel_material_setup::VoxelSolidControls,
+    voxel_open: rheon::voxel_material::OpenBoundaries,
     closing: bool,
     history: Option<Arc<LiveHistory>>,
     viewport: viewport::Viewport,
@@ -1525,6 +1601,7 @@ impl Default for App {
     fn default() -> Self {
         let thread_limit = available_threads();
         Self {
+            draft_bar: Default::default(),
             scene: scene_ui::SceneUi::default(),
             setup_workflow: SetupWorkflow::default(),
             ai_comparison: None,
@@ -1568,6 +1645,15 @@ impl Default for App {
             status: "Ready — rotating two-ended pressure emitter.".into(),
             running_request: None,
             pending_voxel: None,
+            voxel_periodic_axes: [false; 3],
+            voxel_pressure_backend: Default::default(),
+            voxel_surface_tension: 0.0,
+            voxel_wall_contact_angles: Default::default(),
+            voxel_no_slip_walls: Default::default(),
+            voxel_momentum_transport: Default::default(),
+            voxel_thermal: None,
+            voxel_solid: Default::default(),
+            voxel_open: Default::default(),
             closing: false,
             history: None,
             viewport: viewport::Viewport::default(),
@@ -1593,53 +1679,59 @@ impl App {
                     ui.selectable_value(&mut self.inspector_open, false, "Settings");
                     ui.selectable_value(&mut self.inspector_open, true, "Inspector");
                 });
-                self.archive.controls(
-                    ui,
-                    self.worker.is_none(),
-                    rheon::recording::RecordingLimits {
-                        max_database_bytes: (self.recording_database_mib as u64)
-                            .saturating_mul(1024 * 1024),
-                        max_record_bytes: self.recording_record_mib.saturating_mul(1024 * 1024),
-                        max_records: 10001,
-                    },
-                );
-                self.run_sets.controls(ui, self.worker.is_none());
-                let workflow = ui.button("Inspect executed workflow");
-                if workflow.clicked() {
-                    self.workflow.open_from(workflow.id);
-                }
-                if ui
-                    .add_enabled(
+                ui.collapsing("Results & archives", |ui| {
+                    self.archive.controls(
+                        ui,
                         self.worker.is_none(),
-                        egui::Button::new("Open saved comparisons"),
-                    )
-                    .clicked()
-                {
-                    self.saved_comparison_active = true;
-                }
+                        rheon::recording::RecordingLimits {
+                            max_database_bytes: (self.recording_database_mib as u64)
+                                .saturating_mul(1024 * 1024),
+                            max_record_bytes: self.recording_record_mib.saturating_mul(1024 * 1024),
+                            max_records: 10001,
+                        },
+                    );
+                    self.run_sets.controls(ui, self.worker.is_none());
+                    let workflow = ui.button("Inspect executed workflow");
+                    if workflow.clicked() {
+                        self.workflow.open_from(workflow.id);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.worker.is_none(),
+                            egui::Button::new("Open saved comparisons"),
+                        )
+                        .clicked()
+                    {
+                        self.saved_comparison_active = true;
+                    }
+                });
                 if self.archive.active || self.run_sets.active || self.saved_comparison_active {
                     return;
                 }
                 ui.separator();
-                let displayed_workflow = self
-                    .running_request
-                    .as_ref()
-                    .filter(|_| self.worker.is_some())
-                    .map_or(self.setup_workflow, Request::setup_workflow);
-                ui.add_enabled_ui(self.worker.is_none() && !self.closing, |ui| {
-                    egui::ComboBox::from_label("Setup")
-                        .selected_text(displayed_workflow.label())
-                        .show_ui(ui, |ui| {
-                            for workflow in [SetupWorkflow::Preview, SetupWorkflow::AcceptedSession]
-                            {
-                                ui.selectable_value(
-                                    &mut self.setup_workflow,
-                                    workflow,
-                                    workflow.label(),
-                                );
-                            }
-                        });
-                });
+                if (!self.scene.contents_selected() || self.setup_workflow != SetupWorkflow::Preview)
+                    && !self.viewing_voxel_result()
+                {
+                    let displayed_workflow = self
+                        .running_request
+                        .as_ref()
+                        .filter(|_| self.worker.is_some())
+                        .map_or(self.setup_workflow, Request::setup_workflow);
+                    ui.add_enabled_ui(self.worker.is_none() && !self.closing, |ui| {
+                        egui::ComboBox::from_label("Setup")
+                            .selected_text(displayed_workflow.label())
+                            .show_ui(ui, |ui| {
+                                for workflow in [SetupWorkflow::Preview, SetupWorkflow::AcceptedSession]
+                                {
+                                    ui.selectable_value(
+                                        &mut self.setup_workflow,
+                                        workflow,
+                                        workflow.label(),
+                                    );
+                                }
+                            });
+                    });
+                }
                 // Keep actions outside scrolling content. Dispatch only after this
                 // frame's form edits and package-readiness invalidation.
                 let action = self.run_controls(ui);
@@ -1673,7 +1765,7 @@ impl App {
                         } else if let Some(request) = self
                             .running_request
                             .as_ref()
-                            .filter(|_| self.worker.is_some())
+                            .filter(|_| self.worker.is_some() || self.viewing_voxel_result())
                         {
                             running_setup_ui(ui, request);
                         } else {
@@ -1699,6 +1791,15 @@ impl App {
                         self.status = error;
                     }
                 }
+                SetupAction::SetVoxelPaused(paused) => {
+                    if let Some(pause) = self
+                        .worker
+                        .as_ref()
+                        .and_then(|w| w.history.voxel_pause.as_ref())
+                    {
+                        pause.set_requested(paused);
+                    }
+                }
                 SetupAction::Cancel => self.cancel(),
             }
             ctx.request_repaint();
@@ -1714,13 +1815,38 @@ impl App {
         let mut action = None;
         if let Some(worker) = &self.worker {
             if self.pending_voxel.is_some() {
-                ui.small("Preparing voxel Water/Air · current result held");
+                ui.small("Preparing voxel materials · current result held");
             }
             let n = worker.progress.load(Ordering::Relaxed);
             ui.add(
                 egui::ProgressBar::new(n as f32 / worker.total as f32)
                     .text(format!("{n}/{} steps", worker.total)),
             );
+            if n < worker.total
+                && !worker.cancel.load(Ordering::Relaxed)
+                && let Some(pause) = &worker.history.voxel_pause
+            {
+                use voxel_material_execution::PauseState;
+                let state = pause.state();
+                let running = state == PauseState::Running;
+                let label = if running {
+                    "Pause simulation"
+                } else {
+                    "Resume simulation"
+                };
+                if ui.button(label).clicked() {
+                    action = Some(SetupAction::SetVoxelPaused(running));
+                }
+                match state {
+                    PauseState::Running => (),
+                    PauseState::Requested => {
+                        ui.small("Pausing after the current interval");
+                    }
+                    PauseState::Paused => {
+                        ui.small("Simulation paused");
+                    }
+                }
+            }
             if ui
                 .add_sized(
                     [ui.available_width(), 32.0],
@@ -1733,13 +1859,29 @@ impl App {
             if let Some((_, step, elapsed)) = worker.history.timing() {
                 ui.small(format!("Calculating step {step} · {elapsed:.3} s"));
             }
+        } else if self.viewing_voxel_result() {
+            let label = if self.scene.contents.id().is_some() {
+                "Edit draft"
+            } else {
+                "Back to setup"
+            };
+            if ui
+                .add_enabled(
+                    !self.closing,
+                    egui::Button::new(label).min_size(egui::vec2(ui.available_width(), 32.)),
+                )
+                .clicked()
+            {
+                self.edit_voxel_draft();
+            }
         } else if self.scene.contents_selected() {
             let readiness = self.contents_run_readiness();
             let disabled = readiness.as_ref().err().map_or("", String::as_str);
             if ui
                 .add_enabled(
                     readiness.is_ok(),
-                    egui::Button::new("Simulate contents")
+                    egui::Button::new(egui::RichText::new("Simulate contents").strong())
+                        .fill(egui::Color32::from_rgb(16, 103, 132))
                         .min_size(egui::vec2(ui.available_width(), 32.0)),
                 )
                 .on_disabled_hover_text(disabled)
@@ -1748,8 +1890,7 @@ impl App {
                 action = Some(SetupAction::RunContents);
             }
             if let Err(error) = readiness {
-                ui.colored_label(egui::Color32::YELLOW, "Initial contents run unavailable")
-                    .on_hover_text(error);
+                ui.colored_label(egui::Color32::YELLOW, error);
             }
         } else {
             let readiness = self
@@ -2229,15 +2370,21 @@ impl App {
         self.service_draft_file_action(ctx);
         if self.scene.contents.create_requested {
             self.scene.contents.create_requested = false;
-            let result = GridGeometry::new(
-                [self.size; 3],
-                [self.domain_side / self.size as f64; 3],
-                [0.0; 3],
-            )
-            .map_err(|e| e.to_string())
-            .and_then(|grid| self.scene.create_contents(grid));
-            if let Err(error) = result {
-                self.status = error;
+            let edge = self.scene.contents.new_grid_edge.unwrap_or(self.size);
+            let result =
+                GridGeometry::new([edge; 3], [self.domain_side / edge as f64; 3], [0.0; 3])
+                    .map_err(|e| e.to_string())
+                    .and_then(|grid| {
+                        voxel_material_authoring::native_authoring_geometry(&grid)?;
+                        self.scene.create_contents(grid)
+                    });
+            match result {
+                Ok(()) => {
+                    self.size = edge;
+                    self.enter_voxel_draft("New voxel draft".into());
+                    self.status = "Choose a material and paint the initial contents.".into();
+                }
+                Err(error) => self.status = error,
             }
         }
         if std::mem::take(&mut self.scene.contents.run_requested)
@@ -2606,7 +2753,7 @@ impl App {
                         ui.label("Local recording directory");
                         ui.add(egui::TextEdit::singleline(&mut self.recording_directory).desired_width(ui.available_width()));
                         ui.add(egui::DragValue::new(&mut self.recording_database_mib).range(1..=16384).suffix(" MiB database cap"));
-                        ui.add(egui::DragValue::new(&mut self.recording_record_mib).range(1..=64).suffix(" MiB per publication"));
+                        ui.add(egui::DragValue::new(&mut self.recording_record_mib).range(1..=rheon::recording::RecordingLimits::MAX_RECORD_BYTES / (1024 * 1024)).suffix(" MiB per publication"));
                         ui.small("Retention: keep all; stop at limits. Caps apply per track/database; comparisons create separate archives. Record quota = requested steps + constructor. Files persist after reset; delete explicitly outside Rheon.");
                         ui.small("Rollback journal uses additional temporary disk, at most approximately one database plus sector/page overhead. SQLite/allocator memory is outside the payload limit.");
                     });
@@ -2766,8 +2913,8 @@ impl App {
                                  not pressure recomputed on the displayed accepted particles.",
                             );
                         } else {
-                            ui.label(&row.label).on_hover_text(if self.running_request.as_ref().is_some_and(|r| r.voxel.is_some()) {
-                                "Filled-box two-material voxel method; Jacobi is its pressure component".to_owned()
+                            ui.label(&row.label).on_hover_text(if let Some(voxel) = self.running_request.as_ref().and_then(|r| r.voxel.as_ref()) {
+                                format!("Filled two-material voxel method · {}", run_sets::voxel_material::pressure_backend_label(voxel.spec().pressure_backend()))
                             } else { format!("Native baseline/fallback implementation: {}",row.method.label()) });
                             ui.label(format!(
                                 "{} iterations · divergence {:.2e}",
@@ -2870,11 +3017,15 @@ impl eframe::App for App {
                 }
                 return;
             }
-            if let Some(revision) = self.run_sets.show(ctx, &mut self.archive) {
+            if let Some((revision, pressure_override)) = self.run_sets.show(ctx, &mut self.archive)
+            {
                 let result = match revision {
                     run_set_view::SavedRunSet::Native(set) => self.rerun_saved(set),
                     run_set_view::SavedRunSet::Configured(set) => self.rerun_configured(set),
-                    run_set_view::SavedRunSet::Voxel(set) => self.rerun_voxel(set),
+                    run_set_view::SavedRunSet::Voxel(set) => match pressure_override {
+                        Some(backend) => self.rerun_voxel_on(set, backend),
+                        None => self.rerun_voxel(set),
+                    },
                 };
                 if let Err(error) = result {
                     self.status = error;
@@ -2899,6 +3050,7 @@ impl eframe::App for App {
         if self.playing && self.pending_voxel.is_none() {
             self.play_time += self.playback_speed * ctx.input(|i| i.stable_dt.min(0.1)) as f64;
         }
+        self.show_draft_bar(ctx);
         if self.scene.open && ctx.content_rect().width() < 1100.0 {
             self.scene_run_strip(ctx);
         } else {
@@ -2924,7 +3076,17 @@ impl eframe::App for App {
         let previous_context = self.scene.context;
         if self.pending_voxel.is_some() {
             self.scene.show_preparing(ctx);
+        } else if self.viewing_voxel_result() && self.scene.open {
+            self.voxel_result_panel(
+                ctx,
+                retained_view
+                    .as_ref()
+                    .and_then(|(_, frame)| frame.as_deref()),
+            );
         } else {
+            if self.voxel_solid.cut.is_none() {
+                self.scene.contents.inspect_cut = false;
+            }
             let contents_readiness = self.contents_run_readiness();
             self.scene.show(
                 ctx,
@@ -2961,6 +3123,52 @@ impl eframe::App for App {
             .filter(|_| retained)
             .map_or(self.domain_side, |r| r.domain_side);
         self.viewport.domain_side = domain_side;
+        self.viewport.draft_voxel_solid = if !retained && self.scene.contents_selected() {
+            self.scene.contents.editor.as_ref().and_then(|editor| {
+                let grid = editor.document().geometry();
+                let counts = grid.counts();
+                let (lo, hi) = self
+                    .voxel_solid
+                    .solid(grid, self.voxel_periodic_axes)
+                    .ok()??
+                    .bounds();
+                Some(
+                    [lo, hi]
+                        .map(|planes| std::array::from_fn(|d| planes[d] as f32 / counts[d] as f32)),
+                )
+            })
+        } else {
+            None
+        };
+        let solid_mask = if retained {
+            self.history.as_ref().and_then(|h| h.voxel_solid.as_ref())
+        } else if self.scene.contents_selected() {
+            self.voxel_solid.mask.as_ref().filter(|mask| {
+                self.scene
+                    .contents
+                    .editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.document().geometry() == mask.geometry())
+            })
+        } else {
+            None
+        };
+        self.viewport.set_voxel_mask(solid_mask);
+        let cut =
+            if retained {
+                self.running_request
+                    .as_ref()
+                    .and_then(|request| request.voxel.as_ref())
+                    .and_then(|source| source.spec().cut())
+            } else if self.scene.contents_selected() {
+                self.voxel_solid.cut.as_ref().filter(|cut| {
+                    self.scene.contents.editor.as_ref().is_some_and(|editor| {
+                        editor.document().geometry() == cut.geometry().geometry()
+                    })
+                })
+            } else {
+                None
+            };
         let emitter = self
             .running_request
             .as_ref()
@@ -3007,6 +3215,7 @@ impl eframe::App for App {
                                 .map(|h| &h.inspector),
                             scene: Some(&mut self.scene),
                             editable_scene,
+                            cut: cut.map(|c| c.geometry()),
                         },
                     );
                 });
@@ -3392,7 +3601,7 @@ mod tests {
         let mut cancelled_app = App::default();
         cancelled_app.running_request = Some(retry.clone());
         cancelled_app.worker = Some(Worker::start(retry).unwrap());
-        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        wait.recv_timeout(HANG_GUARD).unwrap();
         cancelled_app.cancel();
         release.send(()).unwrap();
         wait_until(|| cancelled_app.worker.as_ref().unwrap().handle.is_finished());
@@ -3590,6 +3799,7 @@ mod tests {
                 }],
             )
         };
+        let _ = click(&mut app, "Results & archives");
         let _ = click(&mut app, "Open numerical archive");
         let output = render(&mut app, vec![]);
         assert!(output.shapes.iter().any(
@@ -3743,7 +3953,7 @@ mod tests {
         app.running_request = Some(request);
         app.history = Some(Arc::clone(&worker.history));
         app.worker = Some(worker);
-        first_step.recv_timeout(Duration::from_secs(10)).unwrap();
+        first_step.recv_timeout(HANG_GUARD).unwrap();
         let (_, frame) = app.selected_frame();
         let frame = frame.unwrap();
         assert!(frame.particle_report.is_some());
@@ -3802,7 +4012,7 @@ mod tests {
         app.history = Some(Arc::clone(&worker.history));
         app.worker = Some(worker);
         app.running_request = Some(request);
-        first_step.recv_timeout(Duration::from_secs(10)).unwrap();
+        first_step.recv_timeout(HANG_GUARD).unwrap();
         assert!(!app.worker.as_ref().unwrap().handle.is_finished());
         let (count, frame) = app.selected_frame();
         assert_eq!(count, 2);
@@ -3842,8 +4052,11 @@ mod tests {
         app.refresh_threads(0);
         assert_eq!((app.threads, app.thread_limit), (1, 1));
     }
+    /// Detects a stuck worker. An unoptimized 32³ run alone can take over 10 s
+    /// on a shared CI host, so this bounds hangs and makes no speed claim.
+    const HANG_GUARD: Duration = Duration::from_secs(120);
     fn wait_until(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + HANG_GUARD;
         while !condition() {
             assert!(Instant::now() < deadline, "worker lifecycle timed out");
             std::thread::yield_now();
@@ -3890,7 +4103,7 @@ mod tests {
         app.worker = Some(Worker::start(request).unwrap());
         let progress = Arc::clone(&app.worker.as_ref().unwrap().progress);
         first_step
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(HANG_GUARD)
             .expect("worker must reach its first accepted step");
         assert_eq!(progress.load(Ordering::Relaxed), 1);
         assert!(!app.worker.as_ref().unwrap().handle.is_finished());

@@ -8,20 +8,9 @@ use rheon::{
     initial_contents::{ContentsEditor, ContentsMaterial, InitialContents},
     recording::{StepRecorder, voxel_material_publication},
 };
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{fs, path::PathBuf};
 fn root() -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let root = PathBuf::from(".generated/voxel-material/m4-set").join(format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&root).unwrap();
-    root
+    super::super::super::voxel_fixture_directory("m4-set")
 }
 fn spec() -> FrozenInput {
     let e = ContentsEditor::new(

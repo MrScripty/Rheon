@@ -7,22 +7,9 @@ use crate::{
 };
 use eframe::egui;
 use rheon::{SceneObjectId, initial_contents::*};
-use std::{
-    fs,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{fs, sync::Arc};
 fn directory() -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let p = PathBuf::from(".generated/voxel-material/m4-draft-ui").join(format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&p).unwrap();
-    p
+    crate::run_sets::voxel_fixture_directory("m4-draft-ui")
 }
 fn editor(id: u64, grid: GridGeometry) -> ContentsEditor {
     ContentsEditor::new(
@@ -467,8 +454,8 @@ fn voxel_request(app: &App, path: &std::path::Path) -> crate::Request {
         saved_set: None,
         configured_set: None,
         prior_run_ids: vec![],
-        voxel: Some(voxel_material_execution::VoxelRequest {
-            revision: Arc::new(VoxelRunSetRevision {
+        voxel: Some(voxel_material_execution::VoxelRequest::new(
+            VoxelRunSetRevision {
                 schema_version: 3,
                 kind: VoxelSetKind::VoxelMaterialSet,
                 set_id: "draft-busy-check".into(),
@@ -479,9 +466,8 @@ fn voxel_request(app: &App, path: &std::path::Path) -> crate::Request {
                     spec,
                     attempt: None,
                 }],
-            }),
-            retained_payload_bytes: 0,
-        }),
+            },
+        )),
         manifest_receipt: None,
         progress_gate: None,
         failure_gate: None,
@@ -619,6 +605,7 @@ fn scene_frame(
                         inspector: None,
                         scene: Some(&mut app.scene),
                         editable_scene: true,
+                        cut: None,
                     },
                 );
             });

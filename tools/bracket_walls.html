@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bracket wall shear · Rheon</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0; background:#f3f5f7; color:#172e43; font:15px/1.45 system-ui,sans-serif}
+main {max-width:1080px; margin:32px auto; padding:0 24px}
+header,.tools, .line {display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap}
+header {border-bottom:1px solid #cbd6dc; padding-bottom:18px; margin-bottom:20px}
+strong {letter-spacing:.13em; font-size:12px; color:#14695e}
+h1 {font-size:clamp(24px,4vw,32px); margin:2px 0; letter-spacing:-.04em}
+h2 {font-size:18px; margin:0; overflow-wrap:anywhere}
+p {margin:4px 0; color:#486174}
+label {display:grid; gap:4px; font-weight:600; font-size:13px}
+button {font:inherit; font-weight:600; background:#e0eeef; color:#135951; border-radius:6px; border:1px solid #b8d6d2; padding:6px 10px; cursor:pointer}
+button:hover {background:#c9e6e3}
+select {padding:8px 12px; font:inherit; border:1px solid #90a5b3; border-radius:6px; color:#172e43; background:#fff; max-width:78vw}
+output,.line {font-variant-numeric:tabular-nums}
+#score {font-weight:600; font-size:17px}
+#leftMean,#rightMean {white-space:pre-line; font-variant-numeric:tabular-nums}
+section {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; margin-top:16px}
+article {padding:18px; background:white; border-radius:10px; border:1px solid #dae1e6}
+#history {margin-bottom:22px}
+#trend {height:180px; image-rendering:auto; margin:6px 0}
+#interval {width:100%; margin:8px 0; accent-color:#14695e}
+#traces {font-size:14px; padding-top:8px}
+.base {color:#345699; font-weight:650}
+.variant {color:#97521e; font-weight:650}
+#history p {font-size:13px; font-variant-numeric:tabular-nums}
+#history details {margin-top:16px; padding-top:14px; border-top:1px solid #dae1e6}
+#history summary {font-weight:650; cursor:pointer}
+#balance {width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:14px}
+#balance th,#balance td {padding:6px 10px; border-bottom:1px solid #dae1e6; text-align:right}
+#balance th:first-child {text-align:left; overflow-wrap:anywhere}
+#balance tr.active {background:#e7f3f4; box-shadow:inset 3px 0 #14695e}
+#balance button {padding:3px 8px; text-align:left; overflow-wrap:anywhere}
+#balance button[aria-pressed=true] {background:#14695e; color:white}
+#transport {margin-top:12px; font-variant-numeric:tabular-nums}
+#transport p,.through-flow #traces {overflow-wrap:anywhere}
+@media (max-width:850px) {
+ .through-flow #balance :is(th,td) {padding:6px 4px; font-size:12px}
+}
+@media (max-width:690px) {
+ #balance thead {position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden}
+ #balance tbody tr {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); margin:8px 0}
+ #balance th:first-child {grid-column:span 2}
+ #balance td {text-align:left; overflow-wrap:anywhere}
+ #balance td::before {content:attr(data-heading); display:block; color:#486174; font-size:12px}
+}
+.event {margin-top:8px; display:grid; grid-template-columns:auto repeat(4,1fr); gap:12px;
+        align-items:center; border-radius:6px; padding:10px; background:#f3f6f9;
+        font-size:14px; font-variant-numeric:tabular-nums}
+.event.active {box-shadow:inset 3px 0 #14695e; background:#e7f3f4}
+.event small {display:block; font-size:12px; color:#486174}
+@media (max-width:820px) {
+ .event {grid-template-columns:repeat(2,1fr); font-size:13px; overflow-wrap:anywhere}
+ .event button {grid-column:span 2}
+}
+canvas {width:100%; cursor:crosshair; display:block; margin:12px 0 6px; image-rendering:pixelated}
+:focus-visible {outline:3px solid #148cbe; outline-offset:3px}
+.scale {height:9px; border-radius:2px; margin-top:10px}
+.line, footer {font-size:13px; color:#486174}
+aside {margin:14px 0; background:#e0eeef; padding:10px 16px; border-radius:6px; color:#163e4a}
+footer {max-width:92ch}
+@media (max-width:690px) {section {grid-template-columns:1fr} main {margin:16px auto; padding:0 14px}}
+</style>
+<main>
+  <header>
+    <div><strong>RHEON &nbsp; / &nbsp; GRID STUDY</strong>
+      <h1 id="title">Bracket wall shear</h1><p id="context"></p>
+    </div>
+    <div class="tools">
+      <label>Refinement<select id="run"></select></label>
+      <label><span id="mapLabel">Right map</span><select id="mode"><option>Shear magnitude</option><option>Vector difference</option></select></label>
+    </div>
+  </header>
+  <article id="history" hidden>
+    <div class="tools">
+      <div><h2>X force on the bracket</h2><p id="impulse"></p><p id="historyScore"></p><p id="impulseScore"></p></div>
+      <label>Compare
+        <select id="quantity">
+          <option>Surface force</option><option>Pressure</option><option>Viscous shear</option>
+          <option>Momentum reaction</option><option>Surface minus reaction</option>
+        </select>
+      </label>
+    </div>
+    <div class="line" id="traces">
+      <output id="baseValue" class="base"></output>
+      <output id="variantValue" class="variant"></output>
+      <output id="delta"></output>
+    </div>
+    <canvas id="trend" role="img" aria-label="Force in millinewtons over time in milliseconds" aria-describedby="traceGuide"></canvas>
+    <div class="tools">
+      <output id="sample" for="interval"></output>
+      <div class="tools">
+        <button type="button" id="first">First step</button>
+        <button type="button" id="last">Last step</button>
+        <button type="button" id="peak"></button>
+      </div>
+    </div>
+    <input type="range" min="0" step="1" id="interval" aria-label="Inspect an accepted step">
+    <p id="traceGuide">Select a step on the chart or use the slider. Vertical ticks mark block growth.
+      Momentum reaction uses fluid motion across the complete domain. The wall maps below show the final state.</p>
+    <details open>
+      <summary id="balanceTitle">Force balance across runs</summary>
+      <p id="balanceGuide">All values in mN. The gap is surface force minus momentum reaction.
+        Choose a run to update the plot and wall map.</p>
+      <table id="balance" aria-labelledby="balanceTitle" aria-describedby="balanceGuide">
+        <thead><tr></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div id="transport" hidden>
+        <p id="baseTotals" class="base"></p>
+        <p id="variantTotals" class="variant"></p>
+      </div>
+    </details>
+    <details id="growth" open hidden>
+      <summary>Force balance during expansion</summary>
+      <p id="growthGuide">Select a step to inspect the gap between surface force and momentum reaction.
+        The momentum jump measures the grid change alone. Dividing by the step length gives its contribution to the total gap.</p>
+      <div id="events"></div>
+    </details>
+  </article>
+  <div class="line"><output id="score"></output><span id="count"></span></div>
+  <p id="unitGuide" hidden>Y+ measures the normal distance to the velocity sample used for wall shear in viscous units.
+    Means use patch area weights. Peaks are individual patch values. Both maps share one scale for the inner face.</p>
+  <section>
+    <article>
+      <h2 id="uniform"></h2><p id="leftMean"></p>
+      <canvas id="left" tabindex="0" aria-labelledby="uniform leftMetric" aria-describedby="guide"></canvas>
+      <div class="line"><span>0</span><span id="leftMetric">Shear magnitude</span><span id="leftMax"></span></div>
+      <div class="scale" id="leftScale"></div>
+    </article>
+    <article>
+      <h2 id="selected"></h2><p id="rightMean"></p>
+      <canvas id="right" tabindex="0" aria-labelledby="selected metric" aria-describedby="guide"></canvas>
+      <div class="line"><span>0</span><span id="metric"></span><span id="rightMax"></span></div>
+      <div class="scale" id="rightScale"></div>
+    </article>
+  </section>
+  <aside><output id="probe"></output></aside>
+  <footer>
+    <p id="guide">Point at either map or focus it and use the arrow keys to compare cells.
+    On the inner face at x = 0.42 m, z increases to the right and y increases upward.
+    Each square averages the clipped patches in one cell by area.</p>
+    <p id="shearGuide">The relative L₂ difference compares shear vectors over the entire bracket, weighted by area.
+    The difference map shows the magnitude of the vector difference. This comparison measures grid sensitivity.
+    The uniform run is a numerical reference.</p>
+  </footer>
+</main>
+<script>
+"use strict";
+const data = /*FIELD_DATA*/;
+const el = id => document.getElementById(id);
+const n = data.edge;
+const z0 = Math.floor(n * .28), y1 = Math.ceil(n * .79);
+const width = Math.ceil(n * .72) - z0, height = y1 - Math.floor(n * .42);
+const reference = data.reference;
+const throughFlow = Boolean(reference.history?.transport);
+const volumes = {inlet:"Inlet", outlet:"Net outlet", backflow:"Backflow", balance:"Imbalance"};
+const maps = [el("left"), el("right")];
+const cell = 10;
+const colors = ["#19234b","#275482","#227e96","#1ea38f","#71c67a","#e0db65","#fff2ba"];
+const diffColors = ["#210e3d","#5a206f","#983574","#dc5256","#f89042","#ffdb81","#fff9d8"];
+const ramps = {stress:colors, error:diffColors};
+const maxima = {stress:0,error:0};
+if ([reference,...data.runs].every(field => field.yPlus)) {
+  el("mapLabel").textContent = "Wall maps";
+  el("mode").add(new Option("Y+","yPlus"));
+  maxima.yPlus = 0;
+  ramps.yPlus = ["#35104c","#48327b","#385790","#227f8a","#31a780","#84cc67","#f7ec70"];
+}
+for (const field of [reference,...data.runs]) {
+  for (const key of Object.keys(maxima)) {
+    for (const value of field[key]) maxima[key] = Math.max(maxima[key], value);
+  }
+}
+function palette(stops) {
+  const ramp = document.createElement("canvas");
+  ramp.width = 256;
+  const ctx = ramp.getContext("2d");
+  const gradient = ctx.createLinearGradient(0,0,255,0);
+  stops.forEach((color,i) => gradient.addColorStop(i / (stops.length - 1),color));
+  ctx.fillStyle = gradient;
+  ctx.fillRect(0,0,256,1);
+  const bytes = ctx.getImageData(0,0,256,1).data;
+  return Array.from({length:256}, (_,i) => "rgb(" + bytes.slice(i*4,i*4+3).join(",") + ")");
+}
+const lut = Object.fromEntries(Object.entries(ramps).map(([key, stops]) => [key,palette(stops)]));
+const format = value => value.toFixed(3) + " mPa";
+const wallValue = value => value === 0 ? "0" : value.toPrecision(5);
+let x = Math.floor(width/2), y = Math.floor(height/2);
+function draw(side, field, key) {
+  const ctx = el(side).getContext("2d");
+  field[key].forEach((value,i) => {
+    ctx.fillStyle = lut[key][Math.round(255 * value / (maxima[key] || 1))];
+    ctx.fillRect(i%width*cell,Math.floor(i/width)*cell,cell,cell);
+  });
+  for (const [style,line] of [["#08101d",5],["#fff",2]]) {
+    ctx.strokeStyle = style;
+    ctx.lineWidth = line;
+    ctx.strokeRect(x*cell+1,y*cell+1,cell-2,cell-2);
+  }
+  el(side+"Max").textContent = (key === "yPlus" ? wallValue : format)(maxima[key]);
+  el(side+"Scale").style.background = "linear-gradient(to right," + ramps[key].join(",") + ")";
+}
+function configureThroughFlow() {
+  el("history").classList.add("through-flow");
+  el("history").querySelector("h2").textContent = "X force and transported volume";
+  const select = el("quantity");
+  select.length = 3;
+  for (const [label,key] of [["Inlet volume","inlet"],["Net outlet volume","outlet"],
+                             ["Outlet backflow","backflow"],["Volume imbalance","balance"]]) {
+    select.add(new Option(label,key));
+  }
+  el("traceGuide").textContent = "Select a step on the chart or use the slider. Vertical ticks mark block growth. " +
+    "Volumes are measured over each accepted step. The wall maps below show the final state.";
+  el("balanceGuide").textContent = "Forces in mN and volumes in m³ per step. Net outlet equals outward flow minus backflow. " +
+    "Imbalance equals inlet minus net outlet. Choose a run to update the plot and wall map.";
+  el("transport").hidden = false;
+}
+const volume = v => v === 0 ? "0" : v.toExponential(3);
+function totals(label, h) {
+  const t = h.totals;
+  return label + " · full run · inlet " + volume(t.inlet) + " m³ · net outlet " + volume(t.outlet) +
+    " m³ · backflow " + volume(t.backflow) + " m³ · largest absolute step imbalance " + volume(t.maxError) + " m³";
+}
+function traceValues(history) {
+  const index = el("quantity").selectedIndex;
+  if (throughFlow && index >= 3) return history.transport[el("quantity").value];
+  return history.pressure.map((p,i) => {
+    const v = history.viscous[i];
+    if (index < 3) return 1000 * [p+v,p,v][index];
+    return 1000 * (index === 3 ? history.reaction[i] : p+v-history.reaction[i]);
+  });
+}
+function buildBalance() {
+  const table = el("balance");
+  const fields = throughFlow ? Object.values(volumes) : ["Reaction","Gap"];
+  const headings = ["Run","Surface","Δ vs uniform",...fields];
+  for (const name of headings) {
+    const cell = document.createElement("th");
+    cell.scope = "col";
+    cell.textContent = name;
+    table.tHead.rows[0].append(cell);
+  }
+  [reference,...data.runs].forEach((run, index) => {
+    const row = table.tBodies[0].insertRow();
+    const label = document.createElement("th");
+    label.scope = "row";
+    row.append(label);
+    if (index === 0) {
+      label.textContent = "Uniform " + n + "³";
+    } else {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = run.label;
+      button.onclick = () => {
+        el("run").selectedIndex = index-1;
+        el("run").onchange();
+      };
+      label.append(button);
+    }
+    for (const heading of headings.slice(1)) row.insertCell().dataset.heading = heading;
+  });
+}
+function updateBalance(i) {
+  const title = throughFlow ? "Surface force and volume by run" : "Force balance across runs";
+  el("balanceTitle").textContent = title + " · step " + (i+1);
+  const surface = h => 1000*(h.pressure[i]+h.viscous[i]);
+  const uniform = surface(reference.history);
+  const rows = el("balance").tBodies[0].rows;
+  [reference,...data.runs].forEach((run, index) => {
+    const row = rows[index], selected = index === el("run").selectedIndex+1;
+    row.classList.toggle("active", selected);
+    if (index) row.querySelector("button").setAttribute("aria-pressed", String(selected));
+    const force = surface(run.history);
+    row.cells[1].textContent = force.toFixed(5);
+    row.cells[2].textContent = (force-uniform).toFixed(5);
+    if (throughFlow) {
+      Object.keys(volumes).forEach((key,j) => {
+        row.cells[j+3].textContent = volume(run.history.transport[key][i]);
+      });
+    } else {
+      const reaction = 1000*run.history.reaction[i];
+      row.cells[3].textContent = reaction.toFixed(5);
+      row.cells[4].textContent = (force-reaction).toFixed(5);
+    }
+  });
+}
+function updateRunDetails() {
+  const run = data.runs[el("run").selectedIndex], h = run.history;
+  if (throughFlow) {
+    el("baseTotals").textContent = totals("Uniform",reference.history);
+    el("variantTotals").textContent = totals(run.label,h);
+    return;
+  }
+  el("growth").hidden = !h.expanded.some(Boolean);
+  el("events").replaceChildren();
+  if (el("growth").hidden) return;
+  if (!h.transfers.length) {
+    el("events").textContent = "This history identifies expansion steps but has no momentum transfer measurements.";
+    return;
+  }
+  const value = v => v && Math.abs(v) < .0001 ? v.toExponential(2) : v.toFixed(5);
+  for (const {index, momentum, rate} of h.transfers) {
+    const row = document.createElement("div");
+    row.className = "event";
+    row.dataset.step = index;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Step " + (index+1);
+    button.onclick = () => {
+      el("interval").value = index;
+      el("quantity").selectedIndex = 4;
+      plotHistory();
+    };
+    row.append(button);
+    const gap = h.pressure[index] + h.viscous[index] - h.reaction[index];
+    for (const [label, number] of [["Momentum jump (N·s)",momentum],["Transfer / Δt (mN)",1000*rate],
+                                   ["Advance gap (mN)",1000*(gap-rate)],["Total gap (mN)",1000*gap]]) {
+      const cell = document.createElement("span");
+      const heading = document.createElement("small");
+      heading.textContent = label;
+      cell.append(heading,value(number));
+      row.append(cell);
+    }
+    el("events").append(row);
+  }
+}
+function plotHistory() {
+  const run = data.runs[el("run").selectedIndex];
+  const h = run.history, times = h.time, i = +el("interval").value;
+  updateBalance(i);
+  for (const row of el("events").children) {
+    row.classList.toggle("active", +row.dataset.step === i);
+  }
+  const a = traceValues(reference.history), b = traceValues(h);
+  const ms = t => +(t*1000).toFixed(4) + " ms";
+  const isVolume = throughFlow && el("quantity").selectedIndex >= 3;
+  const measure = v => isVolume ? volume(v) + " m³" : v.toFixed(4) + " mN";
+  const impulse = v => (1000*v).toFixed(5) + " mN·s";
+  el("impulse").textContent = "Surface impulse · uniform " + impulse(reference.history.impulse) +
+    " · selected " + impulse(h.impulse);
+  function scores(total, pressure, viscous, signed) {
+    const percent = value => {
+      if (value == null) return "unavailable";
+      const digits = value !== 0 && Math.abs(value) < .001 ? value.toPrecision(2) : value.toFixed(3);
+      return (signed && value > 0 ? "+" : "") + digits + "%";
+    };
+    return " · total " + percent(total) + " · pressure " + percent(pressure) +
+      " · viscous " + percent(viscous);
+  }
+  el("historyScore").textContent = "Force history L₂ vs uniform" +
+    scores(h.forceL2, h.pressureL2, h.viscousL2, false);
+  el("impulseScore").textContent = "Impulse change vs uniform" +
+    scores(h.impulseChange, h.pressureChange, h.viscousChange, true);
+  el("sample").textContent = "Step " + (i+1) + " of " + times.length + " · " + ms(times[i]) +
+    (h.expanded[i] ? " · Block expanded" : "");
+  el("interval").setAttribute("aria-valuetext", el("sample").textContent);
+  el("baseValue").textContent = "Uniform (dashed)  " + measure(a[i]);
+  el("variantValue").textContent = run.label + "  " + measure(b[i]);
+  el("delta").textContent = "Difference  " + measure(b[i]-a[i]);
+  const chart = el("trend"), ctx = chart.getContext("2d");
+  chart.setAttribute("aria-label", (isVolume ? "Volume in cubic metres" : "Force in millinewtons") +
+    " over time in milliseconds");
+  const w = chart.clientWidth, height = chart.clientHeight;
+  const scale = Math.min(3,devicePixelRatio || 1);
+  chart.width = Math.round(w*scale);
+  chart.height = Math.round(height*scale);
+  ctx.scale(scale,scale);
+  const left = isVolume ? 80 : 66, right = w-12, top = 12, bottom = height-26;
+  let lo = Infinity, hi = -Infinity, peak = 0;
+  for (let k=0; k<times.length; k++) {
+    lo = Math.min(lo,a[k],b[k]);
+    hi = Math.max(hi,a[k],b[k]);
+    if (Math.abs(b[k]-a[k]) > Math.abs(b[peak]-a[peak])) peak = k;
+  }
+  el("peak").textContent = "Jump to largest difference · step " + (peak+1);
+  el("peak").onclick = () => {
+    el("interval").value = peak;
+    plotHistory();
+  };
+  // Keep nearly identical through-flow volumes on a readable scale.
+  const span = isVolume ? Math.max(hi-lo, Math.abs(hi), Math.abs(lo)) : hi-lo;
+  const pad = .1*(span || Math.abs(lo) || 1);
+  const xAt = t => left + (right-left)*t/data.time;
+  const yAt = v => top + (bottom-top)*(hi+pad-v)/(hi-lo+2*pad);
+  ctx.font = "12px system-ui";
+  ctx.fillStyle = "#486174";
+  ctx.textAlign = "right";
+  for (let j=0; j<=4; j++) {
+    const v = lo-pad + (hi-lo+2*pad)*j/4;
+    ctx.fillText(isVolume && v ? v.toExponential(2) : v.toFixed(3),left-8,yAt(v)+4);
+    ctx.fillStyle = "#dae1e6";
+    ctx.fillRect(left,yAt(v),right-left,1);
+    ctx.fillStyle = "#486174";
+  }
+  ctx.textAlign = "left";
+  ctx.fillText("0 ms",left,height-4);
+  ctx.textAlign = "right";
+  ctx.fillText(ms(data.time),right,height-4);
+  ctx.fillStyle = "#bf7830";
+  h.expanded.forEach((flag,k) => {
+    if (flag) ctx.fillRect(xAt((times[k]+(times[k-1] || 0))/2)-1,bottom,2,8);
+  });
+  const t = (times[i] + (times[i-1] || 0))/2;
+  ctx.fillStyle = "#47647e";
+  ctx.fillRect(xAt(t),top,1,bottom-top);
+  for (const [values,color,dash] of [[b,"#ac5813",[]],[a,"#345699",[5,4]]]) {
+    ctx.strokeStyle = ctx.fillStyle = color;
+    ctx.lineWidth = 2;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    values.forEach((value,k) => {
+      ctx.lineTo(xAt(times[k-1] || 0),yAt(value));
+      ctx.lineTo(xAt(times[k]),yAt(value));
+    });
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(xAt(t),yAt(values[i]),4,0,Math.PI*2);
+    ctx.fill();
+  }
+  chart.onpointermove = chart.onpointerdown = e => {
+    const time = (e.clientX-chart.getBoundingClientRect().left-left)/(right-left)*data.time;
+    const k = times.findIndex(v => v>=time);
+    const next = k<0 ? times.length-1 : k;
+    if (next !== i) {
+      el("interval").value = next;
+      plotHistory();
+    }
+  };
+}
+function render() {
+  const run = data.runs[el("run").selectedIndex], index = y*width+x;
+  const units = el("mode").value === "yPlus";
+  const cellLabel = "Cell  y " + (y1-1-y) + "  ·  z " + (z0+x);
+  el("selected").textContent = run.label;
+  el("unitGuide").hidden = !units;
+  el("shearGuide").hidden = units;
+  el("leftMetric").textContent = units ? "Y+" : "Shear magnitude";
+  el("metric").textContent = el("mode").selectedOptions[0].textContent;
+  if (units) {
+    el("score").textContent = "Endpoint Y+ · dimensionless wall distance at the operator sample";
+    for (const [side,field] of [["left",reference],["right",run]]) {
+      el(side+"Mean").textContent =
+        "Whole bracket mean " + wallValue(field.wholeYMean) + " · peak " + wallValue(field.wholeYPeak) +
+        "\nInner face mean " + wallValue(field.innerYMean) + " · peak " + wallValue(field.innerYPeak);
+      draw(side,field,"yPlus");
+    }
+    el("probe").textContent = cellLabel + "     |     Uniform Y+ " + wallValue(reference.yPlus[index]) +
+      "   ·   Refined Y+ " + wallValue(run.yPlus[index]) +
+      "   ·   Difference " + wallValue(run.yPlus[index]-reference.yPlus[index]);
+    return;
+  }
+  el("score").textContent = "Whole bracket · " + run.l2.toFixed(3) + "% relative L₂ difference";
+  el("leftMean").textContent = "Inner face mean  " + format(reference.mean);
+  el("rightMean").textContent = "Inner face mean  " + format(run.mean);
+  draw("left",reference,"stress");
+  draw("right",run,el("mode").selectedIndex ? "error" : "stress");
+  el("probe").textContent = cellLabel + "     |     Uniform " + format(reference.stress[index]) + "   ·   Refined " +
+    format(run.stress[index]) + "   ·   Vector difference " + format(run.error[index]);
+}
+for (const canvas of maps) {
+  canvas.width = width*cell;
+  canvas.height = height*cell;
+  function move(i,j) {
+    x = Math.max(0,Math.min(width-1,i));
+    y = Math.max(0,Math.min(height-1,j));
+    render();
+  }
+  function point(e) {
+    const rect = canvas.getBoundingClientRect();
+    move(Math.floor((e.clientX-rect.left)*width/rect.width),Math.floor((e.clientY-rect.top)*height/rect.height));
+  }
+  canvas.onpointermove = canvas.onpointerdown = point;
+  canvas.onkeydown = e => {
+    const offset = {ArrowRight:[1,0],ArrowLeft:[-1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+    if (!Array.isArray(offset)) return;
+    e.preventDefault();
+    move(x+offset[0],y+offset[1]);
+  };
+}
+for (const run of data.runs) el("run").add(new Option(run.label));
+el("mode").onchange = render;
+el("run").onchange = () => {
+  render();
+  if (reference.history) {
+    updateRunDetails();
+    plotHistory();
+  }
+};
+if (reference.history) {
+  document.title = "Bracket force and wall shear · Rheon";
+  el("title").textContent = "Bracket force and wall shear";
+  el("history").hidden = false;
+  el("interval").max = reference.history.time.length-1;
+  if (throughFlow) configureThroughFlow();
+  buildBalance();
+  el("interval").value = 0;
+  el("first").onclick = () => { el("interval").value = 0; plotHistory(); };
+  el("last").onclick = () => { el("interval").value = el("interval").max; plotHistory(); };
+  el("interval").oninput = el("quantity").onchange = plotHistory;
+  updateRunDetails();
+  new ResizeObserver(plotHistory).observe(el("trend"));
+  plotHistory();
+}
+const context = !reference.history ? "unit cube" : throughFlow ? "velocity inlet and pressure outlet" : "periodic box";
+el("context").textContent = "Single fluid · " + context + " · " + +(data.time*1000).toFixed(6) + " ms";
+el("uniform").textContent = "Uniform " + n + "³";
+el("count").textContent = data.patches.toLocaleString("en-US") + " matched patches";
+render();
+</script>
+</html>

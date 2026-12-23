@@ -2536,12 +2536,17 @@ dependencies = [
  "num-traits",
  "png",
  "rayon",
+ "rheon-cuda",
  "rusqlite",
  "rustix 1.1.5",
  "serde",
  "serde_json",
  "sha2",
 ]
+
+[[package]]
+name = "rheon-cuda"
+version = "0.1.0"
 
 [[package]]
 name = "rusqlite"

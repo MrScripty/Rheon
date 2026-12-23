@@ -1,4 +1,6 @@
+mod multigrid;
 use crate::{GridGeometry, OperatorError, PressureOperator};
+use multigrid::Multigrid;
 use std::fmt;
 
 /// Preserved pressure approaches. Both use the same operator, gauge, residual
@@ -160,6 +162,97 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     }))
 }
 
+pub(crate) fn validate_pressure_settings(
+    dt: f64,
+    settings: PressureSettings,
+) -> Result<(), PressureError> {
+    if !dt.is_finite()
+        || dt <= 0.0
+        || [
+            settings.relative_residual,
+            settings.absolute_residual,
+            settings.divergence_limit,
+        ]
+        .iter()
+        .any(|v| !v.is_finite() || *v < 0.0)
+    {
+        return Err(PressureError::InvalidSettings);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_rhs_compatibility(
+    operator: &PressureOperator<'_>,
+    rhs: &[f64],
+) -> Result<(), PressureError> {
+    let sum = compensated_sum(rhs.iter().copied());
+    let sum_abs = compensated_sum(rhs.iter().map(|v| v.abs()));
+    let rounding_budget = (64.0 * f64::EPSILON) * sum_abs;
+    if !sum.is_finite() || !sum_abs.is_finite() {
+        return Err(PressureError::Breakdown { iteration: 0 });
+    }
+    if operator.has_gauge() && sum.abs() > rounding_budget {
+        return Err(PressureError::IncompatibleRhs {
+            sum,
+            rounding_budget,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn residual_l2(residual: &[f64]) -> f64 {
+    dot(residual, residual).sqrt()
+}
+
+pub(crate) fn pressure_threshold(
+    rhs: &[f64],
+    settings: PressureSettings,
+) -> Result<f64, PressureError> {
+    let rhs_l2 = residual_l2(rhs);
+    let threshold = settings
+        .absolute_residual
+        .max(settings.relative_residual * rhs_l2);
+    if !rhs_l2.is_finite() || !threshold.is_finite() {
+        return Err(PressureError::Breakdown { iteration: 0 });
+    }
+    Ok(threshold)
+}
+
+pub(crate) fn full_pressure_report(
+    operator: &PressureOperator<'_>,
+    rhs: &[f64],
+    pressure: &[f64],
+    product: &mut [f64],
+    dt: f64,
+    iterations: usize,
+) -> Result<PressureReport, PressureError> {
+    operator.apply_full(pressure, product)?;
+    crate::parallel::for_each_mut(product, 0, |i, value| *value = rhs[i] - *value);
+    residual_report(operator, product, dt, iterations)
+}
+
+pub(crate) fn residual_report(
+    operator: &PressureOperator<'_>,
+    residual: &[f64],
+    dt: f64,
+    iterations: usize,
+) -> Result<PressureReport, PressureError> {
+    let l2 = residual_l2(residual);
+    let maximum = residual.iter().fold(0.0_f64, |a, b| a.max(b.abs()));
+    let divergence = operator.scaled_residual_divergence(residual, dt);
+    if !l2.is_finite() || !divergence.is_finite() {
+        return Err(PressureError::Breakdown {
+            iteration: iterations,
+        });
+    }
+    Ok(PressureReport {
+        iterations,
+        true_residual_l2: l2,
+        true_residual_max: maximum,
+        predicted_divergence_max: divergence,
+    })
+}
+
 // SGS shares previously completed tiles through atomic f64 bit storage. It
 // replaces the existing preconditioned array, retaining the same 8-byte payload
 // per cell; Jacobi and core-only builds retain ordinary f64 storage.
@@ -252,6 +345,7 @@ pub struct PressureWorkspace {
     direction: Vec<f64>,
     product: Vec<f64>,
     preconditioned: Preconditioned,
+    multigrid: Option<Multigrid>,
     #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
     sgs_plan: crate::sgs::SweepPlan,
     allocated_bytes: usize,
@@ -307,10 +401,37 @@ impl PressureWorkspace {
             direction,
             product,
             preconditioned,
+            multigrid: None,
             #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
             sgs_plan: crate::sgs::SweepPlan::default(),
             allocated_bytes,
         })
+    }
+
+    pub(crate) fn set_multigrid_reference(&mut self, reference: impl FnOnce() -> usize) {
+        if let Some(hierarchy) = &mut self.multigrid {
+            hierarchy.reference = reference();
+        }
+    }
+
+    pub(crate) fn hierarchy_bytes(grid: &GridGeometry) -> Option<usize> {
+        Multigrid::minimum_bytes(grid.counts())
+    }
+
+    pub(crate) fn with_multigrid(grid: &GridGeometry, limit: usize) -> Result<Self, PressureError> {
+        let extra = Self::hierarchy_bytes(grid).ok_or(PressureError::AllocationFailed)?;
+        let mut workspace = Self::new(grid, limit.saturating_sub(extra))?;
+        let hierarchy = Multigrid::new(grid.counts())?;
+        let required = workspace
+            .allocated_bytes
+            .checked_add(hierarchy.allocated_bytes()?)
+            .ok_or(PressureError::AllocationFailed)?;
+        if required > limit {
+            return Err(PressureError::BufferLimit { required, limit });
+        }
+        workspace.multigrid = Some(hierarchy);
+        workspace.allocated_bytes = required;
+        Ok(workspace)
     }
 
     pub fn allocated_bytes(&self) -> usize {
@@ -435,27 +556,26 @@ impl PressureWorkspace {
         dt: f64,
         iterations: usize,
     ) -> Result<PressureReport, PressureError> {
-        operator.apply_full(&self.pressure, &mut self.product)?;
-        crate::parallel::for_each_mut(&mut self.product, 0, |i, product| {
-            *product = self.rhs[i] - *product;
-        });
-        let squared = dot(&self.product, &self.product);
-        let maximum = self.product.iter().fold(0.0_f64, |a, b| a.max(b.abs()));
-        let divergence = operator.scaled_residual_divergence(&self.product, dt);
-        if !squared.is_finite() || !divergence.is_finite() {
-            return Err(PressureError::Breakdown {
-                iteration: iterations,
-            });
-        }
-        Ok(PressureReport {
+        full_pressure_report(
+            operator,
+            &self.rhs,
+            &self.pressure,
+            &mut self.product,
+            dt,
             iterations,
-            true_residual_l2: squared.sqrt(),
-            true_residual_max: maximum,
-            predicted_divergence_max: divergence,
-        })
+        )
     }
 
     fn precondition(&mut self, operator: &PressureOperator<'_>) -> Result<f64, PressureError> {
+        if let Some(hierarchy) = &mut self.multigrid {
+            hierarchy.apply(
+                operator,
+                &mut self.residual,
+                self.preconditioned.serial_mut(),
+                &mut self.product,
+            )?;
+            return Ok(self.preconditioned.dot(&self.residual));
+        }
         match self.implementation {
             PressureImplementation::JacobiPcgV1 => self.precondition_jacobi(operator),
             PressureImplementation::SymmetricGaussSeidelPcgV1 => self.precondition_sgs(operator),
@@ -591,33 +711,11 @@ impl PressureWorkspace {
         if self.rhs.len() != operator.geometry().cell_len() {
             return Err(OperatorError::LengthMismatch.into());
         }
-        if !dt.is_finite()
-            || dt <= 0.0
-            || [
-                settings.relative_residual,
-                settings.absolute_residual,
-                settings.divergence_limit,
-            ]
-            .iter()
-            .any(|v| !v.is_finite() || *v < 0.0)
-        {
-            return Err(PressureError::InvalidSettings);
-        }
+        validate_pressure_settings(dt, settings)?;
         if cancelled() {
             return Err(PressureError::Cancelled { iterations: 0 });
         }
-        let sum = compensated_sum(self.rhs.iter().copied());
-        let sum_abs = compensated_sum(self.rhs.iter().map(|v| v.abs()));
-        let rounding_budget = (64.0 * f64::EPSILON) * sum_abs;
-        if !sum.is_finite() || !sum_abs.is_finite() {
-            return Err(PressureError::Breakdown { iteration: 0 });
-        }
-        if operator.has_gauge() && sum.abs() > rounding_budget {
-            return Err(PressureError::IncompatibleRhs {
-                sum,
-                rounding_budget,
-            });
-        }
+        check_rhs_compatibility(operator, &self.rhs)?;
         #[cfg(feature = "accepted-pressure-warm-start")]
         if let Some(initial) = initial_pressure {
             operator.validate_cells(initial)?;
@@ -630,13 +728,7 @@ impl PressureWorkspace {
         }
         #[cfg(not(feature = "accepted-pressure-warm-start"))]
         self.pressure.fill(0.0);
-        let rhs_l2 = dot(&self.rhs, &self.rhs).sqrt();
-        let threshold = settings
-            .absolute_residual
-            .max(settings.relative_residual * rhs_l2);
-        if !rhs_l2.is_finite() || !threshold.is_finite() {
-            return Err(PressureError::Breakdown { iteration: 0 });
-        }
+        let threshold = pressure_threshold(&self.rhs, settings)?;
         let accepted = |report: PressureReport| {
             report.true_residual_l2 <= threshold
                 && report.predicted_divergence_max <= settings.divergence_limit
@@ -651,7 +743,16 @@ impl PressureWorkspace {
                 residual_max: report.true_residual_max,
             });
         }
+        if let Some(hierarchy) = &mut self.multigrid {
+            hierarchy.prepare(operator)?;
+        }
         self.residual.copy_from_slice(&self.product);
+        let gauge = operator
+            .has_gauge()
+            .then(|| self.multigrid.as_ref().map_or(0, |mg| mg.reference));
+        // A non-leading reference stays zero through every vector update
+        // because both the direction and operator product are zero there.
+        let first = usize::from(gauge == Some(0));
         let mut rz = self.precondition(operator)?;
         self.preconditioned.copy_to(&mut self.direction);
         for iteration in 1..=settings.max_iterations {
@@ -661,8 +762,8 @@ impl PressureWorkspace {
                 });
             }
             operator.apply_full(&self.direction, &mut self.product)?;
-            if operator.has_gauge() {
-                self.product[0] = 0.0;
+            if let Some(cell) = gauge {
+                self.product[cell] = 0.0;
             }
             let curvature = dot(&self.direction, &self.product);
             if !curvature.is_finite() || curvature <= 0.0 || !rz.is_finite() || rz <= 0.0 {
@@ -672,7 +773,6 @@ impl PressureWorkspace {
             if !alpha.is_finite() {
                 return Err(PressureError::Breakdown { iteration });
             }
-            let first = usize::from(operator.has_gauge());
             crate::parallel::for_each_pair_mut(
                 &mut self.pressure[first..],
                 &mut self.residual[first..],
@@ -694,20 +794,23 @@ impl PressureWorkspace {
                 if accepted(report) {
                     return Ok(report);
                 }
-                // Seeded PCG solves the gauge-eliminated SPD system. A full
+                // Seeded and multigrid PCG both use a reduced system. A full
                 // residual rejection caused only by the excluded gauge row is
                 // not recurrence drift: restarting here can discard every
                 // useful conjugate direction before the gauge row converges.
                 // Full residual/divergence acceptance above remains unchanged;
                 // preserve the reference cold recurrence exactly.
                 #[cfg(feature = "accepted-pressure-warm-start")]
-                let replacement_l2 = if initial_pressure.is_some() && operator.has_gauge() {
-                    dot(&self.product[1..], &self.product[1..]).sqrt()
-                } else {
-                    report.true_residual_l2
-                };
+                let seeded = initial_pressure.is_some();
                 #[cfg(not(feature = "accepted-pressure-warm-start"))]
-                let replacement_l2 = report.true_residual_l2;
+                let seeded = false;
+                let replacement_l2 =
+                    if let Some(cell) = gauge.filter(|_| seeded || self.multigrid.is_some()) {
+                        self.product[cell] = 0.0;
+                        residual_l2(&self.product[first..])
+                    } else {
+                        report.true_residual_l2
+                    };
                 if replacement_l2 > threshold {
                     self.residual.copy_from_slice(&self.product);
                     replaced = true;
@@ -727,7 +830,6 @@ impl PressureWorkspace {
                 self.preconditioned.copy_to(&mut self.direction);
             } else {
                 let beta = next_rz / rz;
-                let first = usize::from(operator.has_gauge());
                 crate::parallel::for_each_mut(
                     &mut self.direction[first..],
                     first,

@@ -462,7 +462,7 @@ impl SceneUi {
                     if let Some(id)=self.contents.id() {
                         if ui.selectable_label(self.selected()==Some(id),"Initial contents").clicked(){self.select(Some(id));}
                     } else {
-                        if ui.add_enabled(editable,egui::Button::new("New initial contents")).clicked(){self.contents.create_requested=true;}
+                        self.contents.create_controls(ui,editable);
                         self.contents.file_controls(ui,editable);
                     }
                 }

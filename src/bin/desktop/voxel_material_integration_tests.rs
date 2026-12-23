@@ -7,14 +7,7 @@ use std::{
     sync::{Mutex, mpsc},
 };
 pub(super) fn root() -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let p = PathBuf::from(".generated/voxel-material/m4-worker").join(format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&p).unwrap();
-    p
+    run_sets::voxel_fixture_directory("m4-worker")
 }
 pub(super) fn recipe(
     dt: f64,
@@ -84,8 +77,8 @@ pub(super) fn request(spec: FrozenInput, output: &Path) -> Request {
         saved_set: None,
         configured_set: None,
         prior_run_ids: vec![1],
-        voxel: Some(voxel_material_execution::VoxelRequest {
-            revision: Arc::new(VoxelRunSetRevision {
+        voxel: Some(voxel_material_execution::VoxelRequest::new(
+            VoxelRunSetRevision {
                 schema_version: 3,
                 kind: VoxelSetKind::VoxelMaterialSet,
                 set_id: "worker-water-air".into(),
@@ -96,9 +89,8 @@ pub(super) fn request(spec: FrozenInput, output: &Path) -> Request {
                     spec,
                     attempt: None,
                 }],
-            }),
-            retained_payload_bytes: 0,
-        }),
+            },
+        )),
         manifest_receipt: Some(Arc::new(Mutex::new(PathBuf::new()))),
         progress_gate: None,
         failure_gate: None,
@@ -127,7 +119,10 @@ fn existing_worker_records_real_voxel_fields_and_captures_only_immutable_intent(
     let history = Arc::clone(&worker.history);
     let rows = worker.handle.join().unwrap().unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].label, voxel_material_execution::METHOD);
+    assert_eq!(
+        rows[0].label,
+        run_sets::voxel_material::WATER_AIR_METHOD_LABEL
+    );
     assert_eq!(rows[0].pixels.len(), 16);
     assert_eq!(rows[0].time.to_bits(), 0.003_f64.to_bits());
     let (_, set, reader) = finished(&receipt);
@@ -196,6 +191,54 @@ fn worker_cancellation_retains_acknowledged_prefix_and_pins_cancelled_attempt() 
     assert_eq!(reader.status().unwrap().accepted_generation, Some(1));
     assert_eq!(history.view(0, 0, true).unwrap().0, 2);
 }
+
+#[test]
+fn voxel_material_worker_can_resume_or_cancel_from_an_accepted_pause() {
+    use crate::voxel_material_execution::PauseState;
+    for resume in [true, false] {
+        let (_, spec) = recipe(0.001, 3, [0.0; 3], 1024 * 1024);
+        let mut r = request(spec, &root());
+        let receipt = Arc::clone(r.manifest_receipt.as_ref().unwrap());
+        let (reached, rx) = mpsc::sync_channel(0);
+        let (tx, release) = mpsc::sync_channel(0);
+        r.progress_gate = Some(Arc::new(ProgressGate {
+            reached,
+            release: Mutex::new(release),
+        }));
+        let worker = Worker::start(r).unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let pause = worker.history.voxel_pause.as_ref().unwrap();
+        pause.set_requested(true);
+        assert!(pause.state() == PauseState::Requested);
+        tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pause.state() != PauseState::Paused {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not acknowledge pause"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(worker.progress.load(Ordering::Relaxed), 1);
+        assert_eq!(worker.history.view(0, 0, true).unwrap().0, 2);
+        assert!(!worker.handle.is_finished());
+        if resume {
+            pause.set_requested(false);
+        } else {
+            worker.cancel();
+        }
+        assert_eq!(worker.handle.join().unwrap().is_ok(), resume);
+        let (_, _, reader) = finished(&receipt);
+        let (outcome, accepted) = if resume {
+            ("completed", 3)
+        } else {
+            ("cancelled", 1)
+        };
+        assert_eq!(reader.status().unwrap().outcome, outcome);
+        assert_eq!(reader.status().unwrap().accepted_generation, Some(accepted));
+        assert_eq!(reader.count().unwrap(), accepted as usize + 1);
+    }
+}
 #[test]
 fn all_new_mode_refusals_precede_any_output_and_do_not_mutate_recipe() {
     let root = root().join("must-remain-absent");
@@ -243,7 +286,7 @@ fn all_new_mode_refusals_precede_any_output_and_do_not_mutate_recipe() {
 fn actual_capacity_and_shape_refusal_precedes_history_or_decoded_installation() {
     let (_, spec) = recipe(0.001, 1, [0.0; 3], 1024 * 1024);
     let sim = spec.construct().unwrap();
-    let history = LiveHistory::with_voxel_resolution(4, 1, 16 * 1024 * 1024, true).unwrap();
+    let history = LiveHistory::with_voxel_resolution(4, 1, 16 * 1024 * 1024, true, None).unwrap();
     let mut bad = PreviewFrame::capture_voxel(&sim, 4, 0.0).unwrap();
     Arc::get_mut(&mut bad).unwrap().density.pop();
     assert!(history.publish(0, bad).unwrap_err().contains("shape"));
@@ -344,7 +387,9 @@ fn cold_worker_child() {
 #[test]
 fn real_record_limit_failure_keeps_prefix_and_reports_accepted_unrecorded_tail() {
     let root = root();
-    let (_, spec) = recipe(0.001, 100, [0.0; 3], 65536);
+    // Mandatory fields fit the captured limit. SQLite pages and metadata
+    // still exhaust it during append, after an acknowledged prefix.
+    let (_, spec) = recipe(0.001, 16, [0.0; 3], 65536);
     let r = request(spec, &root);
     let receipt = Arc::clone(r.manifest_receipt.as_ref().unwrap());
     let worker = Worker::start(r).unwrap();
@@ -359,7 +404,7 @@ fn real_record_limit_failure_keeps_prefix_and_reports_accepted_unrecorded_tail()
     let limits = set.members[0].spec.execution().recording.limits();
     let reader = RecordingReader::open(&archive, limits).unwrap();
     let count = reader.count().unwrap();
-    assert!((1..101).contains(&count));
+    assert!((1..17).contains(&count));
     reader.verify().unwrap();
     assert_eq!(history.view(0, 0, true).unwrap().0, count);
     assert_eq!(reader.status().unwrap().outcome, "failed");
@@ -401,15 +446,19 @@ fn running_setup_identifies_actual_voxel_backend() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        labels.contains(voxel_material_execution::METHOD),
+        labels.contains(run_sets::voxel_material::WATER_AIR_METHOD_LABEL),
         "{labels}"
     );
     assert!(labels.contains("Filled incompressible Water/Air"));
+    assert!(labels.contains("CPU pressure"));
     assert!(
         !labels.contains("Filled carrier-fluid")
             && !labels.contains("Liquid / gas material preview")
     );
-    assert_eq!(request.track_label(0), voxel_material_execution::METHOD);
+    assert_eq!(
+        request.track_label(0),
+        run_sets::voxel_material::WATER_AIR_METHOD_LABEL
+    );
 }
 #[test]
 fn captured_geometry_bits_survive_legacy_scalar_presentation_and_executor_mismatch_refuses() {

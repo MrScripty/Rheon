@@ -1,24 +1,57 @@
-//! Components for the filled, incompressible two-material MAC model.
-//!
-//! These numerical components are not a complete native simulation mode. The
-//! coupled transport/stress step and authoring/recording gates are tracked in
-//! `docs/plans/voxel-multimaterial-initial-authoring/plan.md`. No vacuum, EOS,
-//! thermal evolution, phase change or surface tension is represented.
+//! Filled, incompressible two-material MAC evolution with solid, open, and
+//! matched periodic domain faces.
+mod boundary;
+mod capillarity;
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+mod cuda_pressure;
+mod flux_tree;
 mod pressure;
+mod solid_load;
+mod solid_motion;
 mod state;
 mod step;
+mod thermal;
 mod transport;
 mod viscosity;
+mod wall_units;
 
-pub use pressure::{MaterialProjectionWorkspace, ProjectedVelocity, ProjectionReport};
+pub use boundary::{Inflow, NoSlipWalls, OpenBoundaries, OpenFace};
+pub use capillarity::WallContactAngles;
+pub(crate) use pressure::multigrid_reference;
+pub use pressure::{
+    MaterialProjectionWorkspace, PressureBackend, ProjectedVelocity, ProjectionReport,
+};
+pub use solid_load::{ForceTorque, SolidLoad};
+pub use solid_motion::{SolidFrame, SolidMotion, TranslationReport};
 pub use state::{MaterialPair, MaterialProperties, VoxelMaterialError, VoxelMaterialState};
 pub use step::{
-    VoxelMaterialConfig, VoxelMaterialSimulation, VoxelMaterialStage, VoxelMaterialStepReport,
+    AdaptiveCutCells, AdaptiveStepReport, RefinedCutCells, RefinedStepReport, SubfacePressure,
+    TemporalDifference, TemporalTolerance, VoxelConstituents, VoxelMaterialConfig,
+    VoxelMaterialPhysics, VoxelMaterialSimulation, VoxelMaterialStage, VoxelMaterialStepReport,
+    WallBlock,
 };
-pub use transport::TransportReport;
-pub use viscosity::ViscosityReport;
+pub use thermal::{OpenHeat, ThermalConfig, ThermalInput, ThermalReport};
+pub(crate) use transport::BinaryDiffusion;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use transport::cut_phase_volumes;
+pub use transport::{MomentumTransport, OpenExchange, TransportReport};
+pub use viscosity::{
+    CubicWallShear, CutWallCubicEstimate, CutWallEstimate, CutWallShear, CutWallYPlus,
+    InterfaceViscosity, ViscosityReport,
+};
+pub use wall_units::{CutWallStencil, CutWallUnits, WallDistances};
 
 use crate::{Axis, GridGeometry};
+
+/// Largest axis supported by the numerical state, solid masks and voxel
+/// recordings. Interior solid box planes still fit the archive's byte fields.
+pub const MAX_VOXEL_AXIS_CELLS: usize = 256;
+
+pub(crate) fn supports_counts(grid: &GridGeometry) -> bool {
+    grid.counts()
+        .iter()
+        .all(|n| (4..=MAX_VOXEL_AXIS_CELLS).contains(n))
+}
 
 pub(crate) fn allocate(n: usize) -> Result<Vec<f64>, VoxelMaterialError> {
     let mut v = Vec::new();
@@ -121,9 +154,23 @@ pub(crate) fn roundoff(operations: usize, scale: f64) -> Result<f64, VoxelMateri
     upper(multiply(gamma(operations)?, scale)?)
 }
 pub(crate) fn sum(values: impl Iterator<Item = f64>) -> Result<f64, VoxelMaterialError> {
+    sum_checked(values.map(Ok))
+}
+
+pub(crate) fn sum_checked(
+    values: impl Iterator<Item = Result<f64, VoxelMaterialError>>,
+) -> Result<f64, VoxelMaterialError> {
+    compensated(values, checked)
+}
+
+fn compensated(
+    values: impl Iterator<Item = Result<f64, VoxelMaterialError>>,
+    checked: impl Fn(f64) -> Result<f64, VoxelMaterialError>,
+) -> Result<f64, VoxelMaterialError> {
     let mut total = 0.0_f64;
     let mut correction = 0.0_f64;
     for value in values {
+        let value = value?;
         checked(value)?;
         let next = checked(total + value)?;
         let error = if total.abs() >= value.abs() {
@@ -141,18 +188,32 @@ pub(crate) fn coordinate(grid: &GridGeometry, cell: usize) -> [usize; 3] {
     [cell % nx, (cell / nx) % ny, cell / (nx * ny)]
 }
 pub(crate) fn face_mass(
-    grid: &GridGeometry,
-    materials: MaterialPair,
+    state: &VoxelMaterialState,
     f: &[f64],
     axis: Axis,
     p: [usize; 3],
 ) -> Result<f64, VoxelMaterialError> {
+    let grid = &state.grid;
+    let materials = state.materials;
     let d = axis.index();
-    if p[d] == 0 || p[d] == grid.counts()[d] {
+    if !state.face_active(axis, p) {
         return Ok(0.0);
     }
+    if state.open_face(axis, p).is_some() {
+        let cell = grid.cell_unchecked(boundary::adjacent_cell(grid, axis, p));
+        return multiply(0.5 * grid.cell_volume(), materials.density(f[cell]));
+    }
     let mut lo = p;
-    lo[d] -= 1;
+    lo[d] = state.periodic.previous(d, p[d], grid.counts()[d]);
+    // The dual flux is the arithmetic mean of two integrated primal
+    // fluxes. The same half-cell partition must be used for both masses.
+    if let Some(cut) = state.cut_cell_geometry() {
+        let mass = |q| {
+            let cell = grid.cell_unchecked(q);
+            multiply(cut.fluid_volumes()[cell], materials.density(f[cell]))
+        };
+        return checked(0.5 * mass(lo)? + 0.5 * mass(p)?);
+    }
     let rho = checked(
         0.5 * materials.density(f[grid.cell_unchecked(lo)])
             + 0.5 * materials.density(f[grid.cell_unchecked(p)]),
@@ -162,4 +223,30 @@ pub(crate) fn face_mass(
         return Err(VoxelMaterialError::ArithmeticFailure);
     }
     Ok(m)
+}
+
+/// Largest geometric row sum for an explicit finite-volume diffusion
+/// stencil. Including exterior faces bounds every allowed wall condition.
+/// Heat and constituent transport apply their own material factors.
+fn cut_diffusion_rate(cut: &crate::CutCellGeometry) -> Result<f64, VoxelMaterialError> {
+    let grid = cut.geometry();
+    let mut maximum = 0.0_f64;
+    for (i, &volume) in cut.fluid_volumes().iter().enumerate() {
+        if volume == 0.0 {
+            continue;
+        }
+        let cell = coordinate(grid, i);
+        let mut conductance = 0.0;
+        for axis in Axis::ALL {
+            let d = axis.index();
+            let mut high = cell;
+            high[d] += 1;
+            let areas = cut.open_areas(axis);
+            let pair =
+                areas[grid.face_unchecked(axis, cell)] + areas[grid.face_unchecked(axis, high)];
+            conductance = checked(conductance + divide(pair, grid.spacing()[d])?)?;
+        }
+        maximum = maximum.max(divide(conductance, volume)?);
+    }
+    Ok(maximum)
 }

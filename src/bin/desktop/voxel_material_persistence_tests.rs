@@ -1,20 +1,9 @@
 //! Saved-input component checks; actual subprocess, no native worker/UI claim.
 use super::*;
 use rheon::initial_contents::{BrushDepth, BrushOperation, ContentsBrush, ContentsMaterial};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{fs, path::PathBuf};
 fn directory(label: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let path = PathBuf::from(".generated/voxel-material/m4").join(format!(
-        "{label}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&path).unwrap();
-    path
+    super::super::voxel_fixture_directory(Path::new("m4").join(label))
 }
 fn editor(fill: ContentsMaterial) -> ContentsEditor {
     ContentsEditor::new(
@@ -64,6 +53,90 @@ fn policy() -> ExecutionPolicy {
         },
     }
 }
+#[test]
+fn multigrid_frozen_recipe_has_its_own_version_and_method() {
+    let path = directory("multigrid-input").join("multigrid.json");
+    let policy = policy();
+    let cpu = FrozenInput::capture(&editor(ContentsMaterial::Air), policy.clone()).unwrap();
+    let multigrid = cpu
+        .with_pressure_backend(PressureBackend::Multigrid, policy.executor.clone())
+        .unwrap();
+    assert_ne!(cpu.digest(), multigrid.digest());
+    assert_eq!(multigrid.envelope().schema_version, 17);
+    assert_eq!(
+        multigrid.input.method,
+        Method::MatchedDonorStrainMultigridV1
+    );
+    multigrid.publish(&path).unwrap();
+    let reopened = FrozenInput::open(&path).unwrap();
+    assert_eq!(reopened, multigrid);
+    let cuda = reopened
+        .with_pressure_backend(PressureBackend::CudaMultigrid, policy.executor.clone())
+        .unwrap();
+    assert_ne!(reopened.digest(), cuda.digest());
+    assert_eq!(cuda.envelope().schema_version, 18);
+    assert_eq!(cuda.input.method, Method::MatchedDonorStrainMultigridV1);
+    let cuda_path = path.with_file_name("cuda-multigrid.json");
+    cuda.publish(&cuda_path).unwrap();
+    assert_eq!(FrozenInput::open(&cuda_path).unwrap(), cuda);
+    assert_eq!(
+        cuda.with_pressure_backend(PressureBackend::Multigrid, policy.executor.clone())
+            .unwrap(),
+        reopened
+    );
+    let mut wrong_version = cuda.envelope();
+    wrong_version.schema_version = 17;
+    assert!(matches!(
+        FrozenInput::from_envelope(wrong_version),
+        Err(RunSetError::Unsupported("voxel input version and physics"))
+    ));
+    assert_eq!(
+        reopened
+            .with_pressure_backend(PressureBackend::Cpu, policy.executor)
+            .unwrap(),
+        cpu
+    );
+    let mut inconsistent = reopened;
+    inconsistent.input.method = Method::MatchedDonorStrainJacobiV1;
+    inconsistent.sha256 = digest(&inconsistent.input).unwrap();
+    assert!(matches!(
+        inconsistent.validate(),
+        Err(RunSetError::Invalid("voxel pressure backend encoding"))
+    ));
+}
+
+#[test]
+fn cuda_frozen_recipe_roundtrips_and_switches_without_touching_scene_bits() {
+    let root = directory("cuda-frozen-input");
+    let path = root.join("constructor-zero.json");
+    let mut scene = editor(ContentsMaterial::Air);
+    paint(&mut scene, BrushOperation::Replace, ContentsMaterial::Water);
+    let policy = policy();
+    let cpu = FrozenInput::capture(&scene, policy.clone()).unwrap();
+    let cuda = cpu
+        .with_pressure_backend(PressureBackend::Cuda, policy.executor.clone())
+        .unwrap();
+    assert_ne!(cuda.digest(), cpu.digest());
+    assert_eq!(cuda.envelope().schema_version, CUDA_PRESSURE_INPUT_VERSION);
+    cuda.publish(&path).unwrap();
+    let reopened = FrozenInput::open(&path).unwrap();
+    assert_eq!(reopened, cuda);
+    assert_eq!(reopened.pressure_backend(), PressureBackend::Cuda);
+    assert_eq!(
+        reopened
+            .with_pressure_backend(PressureBackend::Cpu, policy.executor)
+            .unwrap(),
+        cpu
+    );
+    let mut noncanonical = cuda.envelope();
+    noncanonical.input.pressure_backend = Some(PressureBackend::Cpu);
+    noncanonical.sha256 = digest(&noncanonical.input).unwrap();
+    assert!(matches!(
+        FrozenInput::from_envelope(noncanonical),
+        Err(RunSetError::Invalid("voxel pressure backend encoding"))
+    ));
+}
+
 #[test]
 fn exact_draft_roundtrip_preserves_incomplete_revision_and_resets_only_session_history() {
     let root = directory("draft");
@@ -151,6 +224,7 @@ fn write_draft(
         schema_version: DRAFT_VERSION,
         kind: DraftKind::VoxelInitialContents,
         document,
+        settings: None,
         sha256,
     })
     .unwrap();
@@ -189,7 +263,7 @@ fn malformed_and_self_consistently_hashed_unsupported_drafts_refuse_at_their_own
         DraftRevision::open(&path),
         Err(RunSetError::Unsupported("initial voxel palette"))
     ));
-    write_draft(&path, d.document.clone(), |d| d.counts_xyz = [65, 4, 4]);
+    write_draft(&path, d.document.clone(), |d| d.counts_xyz = [129, 4, 4]);
     assert!(matches!(
         DraftRevision::open(&path),
         Err(RunSetError::Unsupported("initial voxel counts"))
@@ -198,6 +272,7 @@ fn malformed_and_self_consistently_hashed_unsupported_drafts_refuse_at_their_own
         schema_version: 1,
         kind: DraftKind::VoxelInitialContents,
         document: d.document.clone(),
+        settings: None,
         sha256: d.sha256,
     };
     let bytes = serde_json::to_vec(&valid).unwrap();
@@ -230,7 +305,7 @@ fn malformed_and_self_consistently_hashed_unsupported_drafts_refuse_at_their_own
     ));
     fs::write(
         &path,
-        text.replacen("\"schema_version\":1", "\"schema_version\":9", 1),
+        text.replacen("\"schema_version\":1", "\"schema_version\":9999", 1),
     )
     .unwrap();
     assert!(matches!(
@@ -522,4 +597,55 @@ fn frozen_geometry_refuses_unrepresentable_scales_before_constructor_admission()
         (-0.0_f64).to_bits()
     );
     assert_eq!(loaded.construct().unwrap().state().generation(), 0);
+}
+
+#[test]
+fn centered_cuda_cut_inputs_keep_the_archived_transport_backend() {
+    let draft = DraftRevision::open(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/scenes/cut-bracket.json"),
+    )
+    .unwrap();
+    let mut cut = draft.cut().unwrap().clone();
+    cut.local_transport = false;
+    let backend = PressureBackend::CudaMultigrid;
+    let current = FrozenInput::capture_with_physics(
+        &draft.restore().unwrap(),
+        policy(),
+        CapturePhysics {
+            momentum_transport: MomentumTransport::Centered,
+            cut: Some(cut),
+            pressure_backend: backend,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(current.cuda_bulk());
+    assert_eq!(current.envelope().schema_version, 22);
+    let mut wrong = current.envelope();
+    wrong.schema_version = 20;
+    assert!(FrozenInput::from_envelope(wrong).is_err());
+
+    // Prior centered cut recipes selected CUDA pressure only.
+    let mut old = current.envelope();
+    old.input.method = Method::CenteredSsprk3V1;
+    old.sha256 = digest(&old.input).unwrap();
+    old.schema_version = 20;
+    let restored = FrozenInput::from_envelope(old).unwrap();
+    assert!(!restored.cuda_bulk());
+    assert_eq!(
+        restored
+            .with_pressure_backend(backend, policy().executor)
+            .unwrap(),
+        restored
+    );
+    let cpu = current
+        .with_pressure_backend(PressureBackend::Multigrid, policy().executor)
+        .unwrap();
+    assert!(!cpu.cuda_bulk());
+    assert_eq!(cpu.envelope().schema_version, 20);
+    assert_eq!(
+        cpu.with_pressure_backend(backend, policy().executor)
+            .unwrap(),
+        current
+    );
 }

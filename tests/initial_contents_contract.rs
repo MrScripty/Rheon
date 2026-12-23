@@ -2,6 +2,25 @@ use rheon::{GridGeometry, SceneObjectId, initial_contents::*};
 fn grid() -> GridGeometry {
     GridGeometry::new([4; 3], [0.2, 0.3, 0.4], [-0.4, -0.6, -0.8]).unwrap()
 }
+
+#[test]
+fn dense_128_fill_undo_redo_and_document_limit() {
+    let grid = GridGeometry::new([128; 3], [1.0 / 128.0; 3], [0.0; 3]).unwrap();
+    let mut editor = ContentsEditor::new(
+        InitialContents::new(SceneObjectId(7), grid, ContentsMaterial::Vacuum).unwrap(),
+    );
+    assert!(editor.fill_air().unwrap());
+    assert_eq!(editor.document().counts(), [0, 0, 2_097_152]);
+    assert!(editor.undo().unwrap());
+    assert_eq!(editor.document().counts(), [2_097_152, 0, 0]);
+    assert!(editor.redo().unwrap());
+    assert_eq!(editor.document().counts(), [0, 0, 2_097_152]);
+    let oversized = GridGeometry::new([4, 129, 4], [0.01; 3], [0.0; 3]).unwrap();
+    assert!(matches!(
+        InitialContents::new(SceneObjectId(8), oversized, ContentsMaterial::Air),
+        Err(ContentsError::UnsupportedGeometry)
+    ));
+}
 fn editor(fill: ContentsMaterial) -> ContentsEditor {
     ContentsEditor::new(InitialContents::new(SceneObjectId(7), grid(), fill).unwrap())
 }

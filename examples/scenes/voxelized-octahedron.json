@@ -1,0 +1,173 @@
+{
+  "schema_version": 4,
+  "kind": "voxel_initial_contents",
+  "document": {
+    "document_id": 1,
+    "revision": 2,
+    "counts_xyz": [
+      8,
+      8,
+      8
+    ],
+    "spacing_m": [
+      0.125,
+      0.125,
+      0.125
+    ],
+    "origin_m": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "palette_version": 1,
+    "palette": [
+      {
+        "id": 1,
+        "role": "water",
+        "color_srgb": [
+          45,
+          125,
+          215
+        ],
+        "density_kg_m3": 998.2,
+        "dynamic_viscosity_pa_s": 0.001002
+      },
+      {
+        "id": 2,
+        "role": "air",
+        "color_srgb": [
+          135,
+          103,
+          49
+        ],
+        "density_kg_m3": 1.2041288413018594,
+        "dynamic_viscosity_pa_s": 1.82e-05
+      }
+    ],
+    "cell_ids_base64": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIBAgICAgICAQEBAgICAgICAQICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+  },
+  "settings": {
+    "periodic_axes": [
+      true,
+      false,
+      false
+    ],
+    "surface_tension_n_m": 0.0,
+    "wall_contact_angles_deg": [
+      [
+        null,
+        null
+      ],
+      [
+        null,
+        null
+      ],
+      [
+        null,
+        null
+      ]
+    ],
+    "thermal": {
+      "initial_kelvin": [
+        293.15,
+        293.15
+      ],
+      "specific_heat_j_kg_k": [
+        4180.0,
+        1005.0
+      ],
+      "conductivity_w_m_k": [
+        0.6,
+        0.026
+      ],
+      "wall_temperature_kelvin": [
+        [
+          null,
+          null
+        ],
+        [
+          null,
+          null
+        ],
+        [
+          null,
+          null
+        ]
+      ]
+    },
+    "solid_box_planes": null,
+    "solid_motion": "fixed",
+    "open_boundaries": [
+      [
+        null,
+        null
+      ],
+      [
+        {
+          "pressure": {
+            "pressure_pa": 0.0,
+            "inflow": {
+              "liquid_fraction": 0.4,
+              "temperature_kelvin": 300.0
+            }
+          }
+        },
+        {
+          "velocity_inlet": {
+            "speed_m_s": 0.1,
+            "inflow": {
+              "liquid_fraction": 0.4,
+              "temperature_kelvin": 300.0
+            }
+          }
+        }
+      ],
+      [
+        null,
+        null
+      ]
+    ],
+    "gravity_m_s2": [
+      0.0,
+      -1.0,
+      0.0
+    ],
+    "requested_dt_s": 0.001,
+    "requested_steps": 2,
+    "solid_mask_base64": "AAAAAAAAAAAAAAAAAAAAAAAAABgYAAAAAAAYPDwYAAAAABg8PBgAAAAAABgYAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+  },
+  "sha256": [
+    239,
+    122,
+    38,
+    88,
+    127,
+    226,
+    113,
+    214,
+    50,
+    181,
+    9,
+    154,
+    225,
+    217,
+    230,
+    193,
+    87,
+    206,
+    0,
+    68,
+    153,
+    13,
+    112,
+    166,
+    232,
+    92,
+    69,
+    105,
+    243,
+    97,
+    143,
+    205
+  ]
+}

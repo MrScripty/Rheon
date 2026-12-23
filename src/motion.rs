@@ -105,7 +105,7 @@ impl<'a> TranslationInterval<'a> {
         self.wall_velocity
     }
 
-    /// The point moves linearly from start at times[0] to end at times[1]. A
+    /// The point moves linearly from `start` at `times[0]` to `end` at `times[1]`. A
     /// stationary world point is supported if the relative segment is nonzero.
     /// A zero relative segment is explicitly unsupported: this operation does
     /// not classify persistent contact or the distance of a stationary point.

@@ -16,7 +16,7 @@ pub const MAX_FORCE_OBJECTS: usize = 256;
 #[cfg_attr(any(feature = "force-serde", feature = "desktop"), serde(transparent))]
 pub struct SceneObjectId(pub u64);
 
-/// Translation in metres; unit quaternion [x,y,z,w], local to world. No scale.
+/// Translation in metres and a local-to-world unit quaternion `[x, y, z, w]`. No scale.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(
     any(feature = "force-serde", feature = "desktop"),
@@ -69,7 +69,7 @@ pub enum ForceKind {
 )]
 pub enum ForceSupport {
     Global,
-    /// Local sphere, open outer boundary. Edge fraction is in [0,1].
+    /// Local sphere, open outer boundary. Edge fraction is in `[0, 1]`.
     Sphere {
         radius: f64,
         edge_fraction: f64,

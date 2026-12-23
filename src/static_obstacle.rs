@@ -15,6 +15,7 @@ pub enum ObstacleStage {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ObstacleError {
     UnsupportedBoxMesh,
+    CellAlignedSolidBounds,
     UnresolvedCellTopology { cell: usize },
     ArithmeticFailure,
     CapacityOverflow,
@@ -411,7 +412,7 @@ fn measure(total: f64, blocked: f64, dry: bool) -> Result<f64, ObstacleError> {
     }
     Ok(result)
 }
-fn admit_box(surface: &TriangleSurface) -> Result<([f64; 3], [f64; 3]), ObstacleError> {
+pub(crate) fn admit_box(surface: &TriangleSurface) -> Result<([f64; 3], [f64; 3]), ObstacleError> {
     let vertices = surface.vertices();
     let triangles = surface.triangles();
     if vertices.len() != 8 || triangles.len() != 12 {

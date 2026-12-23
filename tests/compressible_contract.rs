@@ -1,7 +1,343 @@
+use CompressibleFace::{Extrapolated, Periodic, Reservoir, SlipWall};
 use rheon::{
-    Axis, CompressibleCause, CompressibleError, CompressibleSimulation, CompressibleStage,
-    ConservativeState, GridGeometry, IdealGas,
+    Axis, CompressibleCause, CompressibleError, CompressibleFace, CompressibleSimulation,
+    CompressibleStage, ConservativeState, GridGeometry, IdealGas,
 };
+
+#[test]
+fn invalid_face_declarations_reject_before_initializing_cells() {
+    let construct = |faces| {
+        let grid = GridGeometry::new([2, 2, 2], [1.0; 3], [0.0; 3]).unwrap();
+        CompressibleSimulation::from_fn_with_boundaries(grid, gas(), 0.5, 1 << 20, faces, |_, _| {
+            panic!("invalid faces must reject before initializing cells")
+        })
+        .err()
+        .unwrap()
+    };
+    let faces = [[SlipWall; 2], [Periodic, Extrapolated], [SlipWall; 2]];
+    assert_eq!(
+        construct(faces),
+        CompressibleError::UnmatchedPeriodicFaces { axis: Axis::Y }
+    );
+    let faces = [
+        [Periodic; 2],
+        [SlipWall; 2],
+        [Extrapolated, Reservoir([0.0; 5])],
+    ];
+    assert!(matches!(
+        construct(faces),
+        CompressibleError::InvalidReservoir { axis: Axis::Z, upper: true, failure }
+            if failure.cause == CompressibleCause::NonpositiveDensity
+    ));
+}
+
+#[test]
+fn uniform_flow_through_six_open_faces_balances_physical_flux_on_asymmetric_grid() {
+    let counts = [2, 1, 4];
+    let spacing = [0.1, 0.13, 0.17];
+    let grid = GridGeometry::new(counts, spacing, [0.0; 3]).unwrap();
+    let rho = 1.2;
+    let velocity = [0.2, -0.3, 0.4];
+    let pressure = 1.1;
+    let uniform = gas().conservative(rho, velocity, pressure).unwrap();
+    let faces = [[Extrapolated; 2]; 3];
+    let mut s = CompressibleSimulation::from_fn_with_boundaries(
+        grid,
+        gas(),
+        0.5,
+        1 << 20,
+        faces,
+        |_, _| uniform,
+    )
+    .unwrap();
+    assert_eq!(s.boundaries(), faces);
+    let report = s.step(0.01, |_| false).unwrap();
+    let sound_speed = (1.4 * pressure / rho).sqrt();
+    close(
+        report.incident_acoustic_rate,
+        2.0 * (0..3)
+            .map(|axis| (velocity[axis].abs() + sound_speed) / spacing[axis])
+            .sum::<f64>(),
+    );
+    for axis in 0..3 {
+        let area = (0..3)
+            .filter(|&d| d != axis)
+            .map(|d| counts[d] as f64 * spacing[d])
+            .product::<f64>();
+        let mut flux = uniform.map(|u| u * velocity[axis]);
+        flux[axis + 1] += pressure;
+        flux[4] += pressure * velocity[axis];
+        for (d, value) in flux.into_iter().enumerate() {
+            let amount = value * area * report.accepted_dt;
+            close(report.boundary_transfer[axis][0][d], -amount);
+            close(report.boundary_transfer[axis][1][d], amount);
+            close(report.ledger_residual[d], 0.0);
+        }
+    }
+    for u in s.view().conservative {
+        for (actual, expected) in u.iter().zip(uniform) {
+            close(*actual, expected);
+        }
+    }
+}
+
+#[test]
+fn stationary_slip_walls_transfer_normal_impulse_only() {
+    let grid = GridGeometry::new([1, 1, 1], [0.2, 0.3, 0.4], [0.0; 3]).unwrap();
+    let rho = 1.3;
+    let pressure = 2.1;
+    let speed = [0.7, -0.4, 0.2];
+    let initial = gas().conservative(rho, speed, pressure).unwrap();
+    let mut s = CompressibleSimulation::from_fn_with_boundaries(
+        grid,
+        gas(),
+        0.5,
+        1 << 20,
+        [[SlipWall; 2]; 3],
+        |_, _| initial,
+    )
+    .unwrap();
+    let r = s.step(0.002, |_| false).unwrap();
+    let c = (1.4 * pressure / rho).sqrt();
+    let [width, height, depth] = r.spacing;
+    let areas = [height * depth, width * depth, width * height];
+    for axis in 0..3 {
+        let alpha = speed[axis].abs() + c;
+        for (side, sign) in [-1.0, 1.0].into_iter().enumerate() {
+            let wall_flux =
+                sign * (pressure + rho * speed[axis].powi(2)) + alpha * rho * speed[axis];
+            for component in 0..5 {
+                let expected = if component == axis + 1 {
+                    wall_flux * areas[axis] * r.accepted_dt
+                } else {
+                    0.0
+                };
+                close(r.boundary_transfer[axis][side][component], expected);
+            }
+        }
+    }
+    assert_eq!(s.view().conservative[0][0], initial[0]);
+    assert_eq!(s.view().conservative[0][4], initial[4]);
+    for value in r.ledger_residual {
+        close(value, 0.0);
+    }
+}
+
+#[test]
+fn standing_acoustic_compression_refines_in_a_sealed_box() {
+    use std::f64::consts::PI;
+
+    let gamma = 1.4_f64;
+    let sound_speed = gamma.sqrt();
+    let target = 1.0 / sound_speed;
+    let amplitude = 1.0e-6;
+    let mut errors = Vec::new();
+    for nx in [32, 64, 128] {
+        let dx = 1.0 / nx as f64;
+        let grid = GridGeometry::new([nx, 1, 1], [dx, 1.0, 1.0], [0.0; 3]).unwrap();
+        let eos = gas();
+        let mean_cosine = |x: usize| {
+            let left = PI * x as f64 * dx;
+            ((left + PI * dx).sin() - left.sin()) / (PI * dx)
+        };
+        let mut s = CompressibleSimulation::from_fn_with_boundaries(
+            grid,
+            eos,
+            0.5,
+            1 << 20,
+            [[SlipWall; 2]; 3],
+            |[x, _, _], _| {
+                let drho = amplitude * mean_cosine(x);
+                eos.conservative(1.0 + drho, [0.0; 3], 1.0 + gamma * drho)
+                    .unwrap()
+            },
+        )
+        .unwrap();
+        let start = s.view().diagnostics.totals;
+        // Follow the actual CFL-limited clock until the half period.
+        for _ in 0..1024 {
+            let remaining = target - s.view().time;
+            if remaining <= 0.0 {
+                break;
+            }
+            s.step(remaining, |_| false).unwrap();
+        }
+        let view = s.view();
+        close(view.time, target);
+        close(view.diagnostics.totals[0], start[0]);
+        close(view.diagnostics.totals[4], start[4]);
+        let mut error2 = 0.0;
+        for (x, &u) in view.conservative.iter().enumerate() {
+            // At the half period the linear pressure mode reverses and
+            // normal momentum again vanishes. Compare cell averages.
+            let expected_p = 1.0 - gamma * amplitude * mean_cosine(x);
+            let pressure = eos.primitive(u).unwrap().pressure;
+            error2 += ((pressure - expected_p) / (gamma * amplitude)).powi(2)
+                + (u[1] / (sound_speed * amplitude)).powi(2);
+        }
+        errors.push((error2 / nx as f64).sqrt());
+    }
+    eprintln!("sealed acoustic normalized RMS errors: {errors:?}");
+    assert!(errors[2] < 0.035, "{errors:?}");
+    for pair in errors.windows(2) {
+        assert!(pair[0] / pair[1] > 1.8, "{errors:?}");
+    }
+}
+
+#[test]
+fn normal_acoustic_pulse_exits_through_an_extrapolated_face() {
+    use std::f64::consts::TAU;
+
+    let nx = 128;
+    let dx = 1.0 / nx as f64;
+    let grid = GridGeometry::new([nx, 1, 1], [dx, 1.0, 1.0], [0.0; 3]).unwrap();
+    let eos = gas();
+    let gamma = eos.gamma();
+    let c = gamma.sqrt();
+    let amplitude = 1.0e-6;
+    let start = 0.25;
+    let width = 0.375;
+    let average_pulse = |x: usize| {
+        let lower = ((x as f64 * dx - start) / width).clamp(0.0, 1.0);
+        let upper = (((x + 1) as f64 * dx - start) / width).clamp(0.0, 1.0);
+        let primitive = |s: f64| 0.5 * (s - (TAU * s).sin() / TAU);
+        amplitude * width / dx * (primitive(upper) - primitive(lower))
+    };
+    let mut s = CompressibleSimulation::from_fn_with_boundaries(
+        grid,
+        eos,
+        0.5,
+        1 << 20,
+        [[Extrapolated; 2], [SlipWall; 2], [SlipWall; 2]],
+        |[x, _, _], _| {
+            let drho = average_pulse(x);
+            let rho = 1.0 + drho;
+            eos.conservative(rho, [c * drho / rho, 0.0, 0.0], 1.0 + gamma * drho)
+                .unwrap()
+        },
+    )
+    .unwrap();
+    let target = 1.0 / c;
+    let mut outlet_mass = 0.0;
+    let mut reflected = 0.0_f64;
+    for _ in 0..1024 {
+        let remaining = target - s.view().time;
+        if remaining <= 0.0 {
+            break;
+        }
+        let report = s.step(remaining, |_| false).unwrap();
+        outlet_mass += report.boundary_transfer[0][1][0];
+        for &u in s.view().conservative {
+            let dp = eos.primitive(u).unwrap().pressure - 1.0;
+            // The left-going linear characteristic vanishes for the
+            // prescribed right-going wave. Scale it by the pulse amplitude.
+            let leftgoing = (dp / gamma - u[1] / c) * 0.5 / amplitude;
+            reflected = reflected.max(leftgoing.abs());
+        }
+    }
+    close(s.view().time, target);
+    let exact_outlet_mass = 0.5 * amplitude * width;
+    let relative_mass_error = (outlet_mass / exact_outlet_mass - 1.0).abs();
+    eprintln!("outlet pulse mass error: {relative_mass_error:e}; reflected ratio: {reflected:e}");
+    assert!(relative_mass_error < 0.005);
+    assert!(reflected < 0.001);
+}
+
+#[test]
+fn mixed_domain_wraps_nonuniform_flow_and_publishes_only_accepted_exchange() {
+    let grid = GridGeometry::new([5, 3, 2], [0.2, 0.13, 0.3], [0.0; 3]).unwrap();
+    // Faster exterior gas also exercises the reservoir contribution to CFL.
+    let inlet = gas().conservative(1.7, [0.0, 0.0, 6.0], 1.4).unwrap();
+    let faces = [
+        [Periodic; 2],
+        [SlipWall; 2],
+        [Reservoir(inlet), Extrapolated],
+    ];
+    let construct = |offset| {
+        CompressibleSimulation::from_fn_with_boundaries(
+            grid.clone(),
+            gas(),
+            0.5,
+            1 << 20,
+            faces,
+            |[x, y, z], _| {
+                let x = (x + offset) % 5;
+                gas()
+                    .conservative(
+                        1.0 + (2 * x + y + z) as f64 * 0.03,
+                        [0.35, 0.0, 0.25],
+                        1.0 + x as f64 * 0.04,
+                    )
+                    .unwrap()
+            },
+        )
+        .unwrap()
+    };
+    let mut s = construct(0usize);
+    let mut shifted = construct(2usize);
+    let before = stamp(&s);
+    let error = s
+        .step(1.0, |point| point.stage == CompressibleStage::Publication)
+        .unwrap_err();
+    assert!(matches!(error, CompressibleError::Cancelled(point)
+        if point.stage == CompressibleStage::Publication));
+    assert_eq!(stamp(&s), before);
+    let mut previous_mass = s.view().diagnostics.totals[0];
+    for iteration in 0..6 {
+        let r = s.step(1.0, |_| false).unwrap();
+        let shifted_report = shifted.step(1.0, |_| false).unwrap();
+        close(r.accepted_dt, shifted_report.accepted_dt);
+        if iteration == 0 {
+            // The controlling cell lies at the lower Z face. The reservoir
+            // dominates only one of its two Z faces.
+            let mut maximum: f64 = 0.0;
+            let a = gas().primitive(inlet).unwrap().sound_speed + 6.0;
+            let wave_speed = |x: usize, y: usize, z: usize| {
+                (1.4_f64 * (1.0 + x as f64 * 0.04) / (1.0 + (2 * x + y + z) as f64 * 0.03)).sqrt()
+            };
+            for x in 0..5 {
+                for y in 0..3 {
+                    let c = wave_speed(x, y, 0);
+                    let xm = c.max(wave_speed((x + 4) % 5, y, 0));
+                    let xp = c.max(wave_speed((x + 1) % 5, y, 0));
+                    let ym = c.max(wave_speed(x, y.saturating_sub(1), 0));
+                    let yp = c.max(wave_speed(x, (y + 1).min(2), 0));
+                    let zp = c.max(wave_speed(x, y, 1));
+                    maximum = maximum
+                        .max((0.7 + xm + xp) / 0.2 + (ym + yp) / 0.13 + (a + 0.25 + zp) / 0.3);
+                }
+            }
+            close(r.incident_acoustic_rate, maximum);
+        }
+        assert_eq!(r.boundary_transfer[0], [[0.0; 5]; 2]);
+        for transfer in r.boundary_transfer[1] {
+            assert_eq!(transfer[0], 0.0);
+            assert_eq!(transfer[4], 0.0);
+        }
+        assert!(r.boundary_transfer[2][0][0] < 0.0);
+        assert!(r.boundary_transfer[2][1][0] > 0.0);
+        close(
+            r.diagnostics.totals[0],
+            previous_mass - r.boundary_transfer[2][0][0] - r.boundary_transfer[2][1][0],
+        );
+        previous_mass = r.diagnostics.totals[0];
+        for residual in r.ledger_residual {
+            close(residual, 0.0);
+        }
+        for (row, other) in s
+            .view()
+            .conservative
+            .chunks_exact(5)
+            .zip(shifted.view().conservative.chunks_exact(5))
+        {
+            for (x, state) in other.iter().enumerate() {
+                for (a, b) in state.iter().zip(row[(x + 2) % 5]) {
+                    close(*a, b);
+                }
+            }
+        }
+    }
+}
 
 fn gas() -> IdealGas {
     IdealGas::new(1.4, 287.0).unwrap()

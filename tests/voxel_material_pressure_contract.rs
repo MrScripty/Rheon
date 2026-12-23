@@ -1,8 +1,8 @@
 //! Independent small weighted-graph, hydrostatic and component boundary oracles.
 //! These qualify M1 components only, not a coupled flow or native feature.
 use rheon::voxel_material::{
-    MaterialPair, MaterialProjectionWorkspace, MaterialProperties, VoxelMaterialError,
-    VoxelMaterialState,
+    MaterialPair, MaterialProjectionWorkspace, MaterialProperties, PressureBackend,
+    VoxelMaterialError, VoxelMaterialState,
 };
 use rheon::{
     Axis, GridGeometry, OperatorError, PressureError, PressureOperator, PressureSettings,
@@ -97,6 +97,92 @@ fn matvec(m: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
     m.iter()
         .map(|r| r.iter().zip(x).map(|(a, b)| a * b).sum())
         .collect()
+}
+
+#[test]
+fn weighted_projection_removes_a_manufactured_gradient_across_periodic_seams() {
+    manufactured_periodic_projection(PressureBackend::Cpu);
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device and the cuda Cargo feature"]
+fn cuda_projection_removes_a_manufactured_gradient_across_periodic_seams() {
+    manufactured_periodic_projection(PressureBackend::Cuda);
+}
+
+#[test]
+fn multigrid_removes_a_manufactured_gradient_across_periodic_seams() {
+    manufactured_periodic_projection(PressureBackend::Multigrid);
+}
+
+fn manufactured_periodic_projection(backend: PressureBackend) {
+    let g = grid();
+    let n = g.counts();
+    let f = fraction(&g);
+    let pair = pair(50.0);
+    let dt = 0.125;
+    let mut max_pressure_error = 0.0_f64;
+    let mut max_speed_error = 0.0_f64;
+    for periodic in [[true, false, false], [false, true, true], [true; 3]] {
+        let state =
+            VoxelMaterialState::new_with_periodic_axes(g.clone(), pair, &f, periodic, LIMIT)
+                .unwrap();
+        let mut workspace =
+            MaterialProjectionWorkspace::new_with_backend(&state, LIMIT, backend).unwrap();
+        let target_pressure = |p: [usize; 3]| {
+            let [i, j, k] = p;
+            ((i * i + j + 2 * j * k + i * k) as f64) * 2.0
+        };
+        let rho = |p| 1.0 + 49.0 * f[g.cell_index(p).unwrap()];
+        let mut predictor = fields(&g);
+        for (d, axis) in AXES.into_iter().enumerate() {
+            let [nx, ny, nz] = g.face_counts(axis);
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        let p = [x, y, z];
+                        if !periodic[d] && (p[d] == 0 || p[d] == n[d]) {
+                            continue;
+                        }
+                        let mut lower = p;
+                        let mut upper = p;
+                        lower[d] = (p[d] + n[d] - 1) % n[d];
+                        upper[d] = p[d] % n[d];
+                        let rho_face = (rho(lower) + rho(upper)) / 2.0;
+                        predictor[d][g.face_index(axis, p).unwrap()] =
+                            if periodic[d] { 0.25 } else { 0.0 }
+                                + dt * (target_pressure(upper) - target_pressure(lower))
+                                    / (rho_face * g.spacing()[d]);
+                    }
+                }
+            }
+        }
+        let solved = workspace
+            .project(&state, refs(&predictor), dt, settings(), || false)
+            .unwrap();
+        for z in 0..n[2] {
+            for y in 0..n[1] {
+                for x in 0..n[0] {
+                    let p = [x, y, z];
+                    let actual = solved.pressure()[g.cell_index(p).unwrap()];
+                    max_pressure_error =
+                        max_pressure_error.max((actual - target_pressure(p)).abs());
+                }
+            }
+        }
+        assert!(solved.report().actual_divergence_max < 1e-9);
+        for (d, axis) in AXES.into_iter().enumerate() {
+            for &u in solved.velocity(axis) {
+                let expected = if periodic[d] { 0.25 } else { 0.0 };
+                max_speed_error = max_speed_error.max((u - expected).abs());
+            }
+        }
+    }
+    eprintln!(
+        "{backend:?} periodic projection max pressure error={max_pressure_error:e} Pa, max speed error={max_speed_error:e} m/s"
+    );
+    assert!(max_pressure_error < 1e-8);
+    assert!(max_speed_error < 1e-9);
 }
 
 #[test]

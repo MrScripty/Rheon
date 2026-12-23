@@ -25,6 +25,7 @@ eframe = { version = "=0.33.3", optional = true, default-features = false, featu
 
 [features]
 default = ["png-export"]
+cuda = ["dep:rheon-cuda"]
 # Only qualified sealed liquid CPU consumers should enable this optimization.
 accepted-pressure-warm-start = []
 png-export = ["dep:png"]
@@ -77,6 +78,9 @@ required-features = ["png-export"]
 
 [target."cfg(unix)".dependencies]
 rustix = { version = "=1.1.5", features = ["fs"] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+rheon-cuda = { path = "native/cuda", optional = true }
 
 # Filesystem import is a native host capability; the browser adapter has no file loader.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

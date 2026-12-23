@@ -13,7 +13,9 @@ struct Gesture {
 }
 pub struct InitialContentsUi {
     pub(super) editor: Option<ContentsEditor>,
+    pub(super) liquid_pair: Option<super::run_sets::voxel_material::LiquidPairSetup>,
     pub(super) create_requested: bool,
+    pub(super) new_grid_edge: Option<u64>,
     pub(super) run_requested: bool,
     pub(super) draft_action: Option<super::voxel_material_authoring::DraftFileAction>,
     pub(super) file_path: String,
@@ -22,6 +24,7 @@ pub struct InitialContentsUi {
     brush: ContentsBrush,
     keyboard: [f64; 2],
     show_air: bool,
+    pub(super) inspect_cut: bool,
     gesture: Option<Gesture>,
     latch: bool,
     drain_frame: Option<u64>,
@@ -31,7 +34,9 @@ impl Default for InitialContentsUi {
     fn default() -> Self {
         Self {
             editor: None,
+            liquid_pair: None,
             create_requested: false,
+            new_grid_edge: None,
             run_requested: false,
             draft_action: None,
             file_path: "initial-contents.json".into(),
@@ -47,6 +52,7 @@ impl Default for InitialContentsUi {
             },
             keyboard: [0.5; 2],
             show_air: true,
+            inspect_cut: false,
             gesture: None,
             latch: false,
             drain_frame: None,
@@ -55,6 +61,33 @@ impl Default for InitialContentsUi {
     }
 }
 impl InitialContentsUi {
+    pub(super) fn create_controls(&mut self, ui: &mut egui::Ui, editable: bool) {
+        ui.add_enabled_ui(editable, |ui| {
+            let mut custom = self.new_grid_edge.is_some();
+            if ui.checkbox(&mut custom, "Set voxel resolution").changed() {
+                self.new_grid_edge = custom.then_some(MAX_CONTENTS_EDGE as u64);
+            }
+            if let Some(edge) = &mut self.new_grid_edge {
+                let label = ui.label("Cells per axis");
+                ui.add(egui::DragValue::new(edge).range(4..=MAX_CONTENTS_EDGE as u64))
+                    .labelled_by(label.id);
+            } else {
+                ui.small("Uses the setup grid count, up to 128 cells per axis.");
+            }
+            if ui.button("New initial contents").clicked() {
+                self.create_requested = true;
+            }
+        });
+    }
+
+    pub(super) fn component_names(&self) -> [&'static str; 2] {
+        if self.liquid_pair.is_some() {
+            ["Liquid A", "Liquid B"]
+        } else {
+            ["Water", "Air"]
+        }
+    }
+
     pub fn id(&self) -> Option<SceneObjectId> {
         self.editor.as_ref().map(|e| e.document().id())
     }
@@ -128,9 +161,7 @@ impl InitialContentsUi {
                     }
                 });
             });
-            ui.small(
-                "Save uses a new file. Load replaces contents/domain and clears contents undo.",
-            );
+            ui.small("Save writes the scene setup to a new file. Load clears contents undo.");
             if !self.io_feedback.is_empty() {
                 ui.label(&self.io_feedback);
             }
@@ -230,7 +261,24 @@ impl InitialContentsUi {
         editable: bool,
         run_readiness: Result<(), String>,
     ) {
-        ui.label("Two incompressible materials · filled closed box · no surface tension");
+        let names = self.component_names();
+        ui.label(if self.liquid_pair.is_some() {
+            "Filled incompressible liquid pair"
+        } else {
+            "Filled incompressible Water/Air"
+        });
+        if self.inspect_cut {
+            ui.heading("Inspect solid");
+            ui.label("Drag in the viewport to rotate the solid. Use Paint slice to view or edit the fluid layers.");
+            if ui
+                .add_enabled(editable && !self.busy(), egui::Button::new("Paint slice"))
+                .clicked()
+            {
+                self.inspect_cut = false;
+            }
+            self.file_controls(ui, editable);
+            return;
+        }
         let before = self.brush;
         ui.add_enabled_ui(editable, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -243,10 +291,17 @@ impl InitialContentsUi {
                 }
             });
             egui::ComboBox::from_label("Material")
-                .selected_text(self.brush.material.label())
+                .selected_text(if self.brush.material == ContentsMaterial::Water {
+                    names[0]
+                } else {
+                    names[1]
+                })
                 .show_ui(ui, |ui| {
-                    for m in [ContentsMaterial::Water, ContentsMaterial::Air] {
-                        ui.selectable_value(&mut self.brush.material, m, m.label());
+                    for (m, label) in [ContentsMaterial::Water, ContentsMaterial::Air]
+                        .into_iter()
+                        .zip(names)
+                    {
+                        ui.selectable_value(&mut self.brush.material, m, label);
                     }
                 });
             ui.horizontal(|ui| {
@@ -287,7 +342,10 @@ impl InitialContentsUi {
         if self.brush.operation == BrushOperation::Add {
             ui.small("Add fills Vacuum. For occupied cells, use Replace.");
         }
-        if ui.checkbox(&mut self.show_air, "Show Air").changed() {
+        if ui
+            .checkbox(&mut self.show_air, format!("Show {}", names[1]))
+            .changed()
+        {
             self.cancel();
         }
         let busy = self.busy();
@@ -320,7 +378,10 @@ impl InitialContentsUi {
             }
         });
         if ui
-            .add_enabled(editable && !busy, egui::Button::new("Fill domain with Air"))
+            .add_enabled(
+                editable && !busy,
+                egui::Button::new(format!("Fill domain with {}", names[1])),
+            )
             .clicked()
             && let Some(e) = &mut self.editor
         {
@@ -345,18 +406,19 @@ impl InitialContentsUi {
                 let counts = e.document().counts();
                 let pair = e.document().materials();
                 let v = e.document().geometry().cell_volume();
-                ui.label(format!(
-                    "Water: {} cells · {:.6} m³ · {:.6} kg",
-                    counts[1],
-                    counts[1] as f64 * v,
-                    counts[1] as f64 * v * pair.liquid().density()
-                ));
-                ui.label(format!(
-                    "Air: {} cells · {:.6} m³ · {:.6} kg",
-                    counts[2],
-                    counts[2] as f64 * v,
-                    counts[2] as f64 * v * pair.gas().density()
-                ));
+                let densities = self
+                    .liquid_pair
+                    .map_or([pair.liquid().density(), pair.gas().density()], |setup| {
+                        setup.density_kg_m3
+                    });
+                for (d, name) in names.into_iter().enumerate() {
+                    let count = counts[d + 1];
+                    let volume = count as f64 * v;
+                    ui.label(format!(
+                        "{name}: {count} cells · {volume:.6} m³ · {:.6} kg",
+                        volume * densities[d]
+                    ));
+                }
                 ui.small(format!(
                     "Vacuum: {} cells · revision {}",
                     counts[0],
@@ -396,7 +458,8 @@ impl InitialContentsUi {
         if let Some(error) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, error);
         }
-        ui.small("Water · blue   Air · amber   Vacuum · dark\nPrimary paints · middle navigates · Esc cancels");
+        let [first, second] = self.component_names();
+        ui.small(format!("{first} · blue   {second} · amber   Vacuum · dark\nPrimary paints · middle navigates · Esc cancels"));
     }
     fn pick(
         &self,

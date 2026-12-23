@@ -44,6 +44,12 @@ impl SavedRunSet {
     /// Only an unsupported envelope version selects the next explicit owner.
     /// Versions one/two/three remain native/configured/voxel respectively. Invalid native bytes, integrity failures and I/O are preserved.
     pub fn open(path: &Path) -> Result<Self, RunSetError> {
+        // Native and configured manifests share a smaller envelope limit.
+        // Larger files may only enter the voxel decoder, which checks its own
+        // size, version, digest and recipe before accepting any member.
+        if std::fs::symlink_metadata(path)?.len() > super::MAX_MANIFEST_BYTES {
+            return VoxelRunSetRevision::open(path).map(Self::Voxel);
+        }
         match RunSetRevision::open(path) {
             Ok(set) => Ok(Self::Native(set)),
             Err(RunSetError::Unsupported("manifest version")) => {
@@ -208,8 +214,13 @@ impl<'a> SavedMember<'a> {
                 member.spec.spec.pressure_method.implementation().id(),
             ),
             Self::Voxel(member) => format!(
-                "{} · occupied Water/Air voxel MAC · matched donor/strain/Jacobi",
-                member.member_id
+                "{} · {} · {}",
+                member.member_id,
+                super::voxel_material::method_label(
+                    member.spec.constituents(),
+                    member.spec.momentum_transport(),
+                ),
+                super::voxel_material::pressure_backend_label(member.spec.pressure_backend()),
             ),
             Self::Configured(member) => match &member.spec.future.pressure {
                 PressureIntent::NativeOnly => format!(

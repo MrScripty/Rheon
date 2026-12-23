@@ -2,7 +2,7 @@
 //! mesh renderer. Camera changes never modify simulation or timeline state.
 use super::history::PreviewFrame;
 use eframe::egui::{self, Color32, Rect, Stroke};
-use rheon::{RotatingCylinderEmitter, WorkerVoxel};
+use rheon::{RotatingCylinderEmitter, SolidMask, WorkerVoxel};
 use std::sync::Arc;
 
 // Appearance payload policy, independent of physical sampling/history budget.
@@ -11,6 +11,7 @@ use std::sync::Arc;
 // egui/GPU/allocator/other views are outside this bound.
 const MAX_SURFACE_FACES: usize = 262_144;
 const MAX_RENDER_VOXELS: usize = 512 * 512 * 512;
+pub(super) const MAX_SOLID_OUTLINE_FACES: usize = 4096;
 pub fn resource_estimate(edge: usize) -> String {
     let voxels = edge as u128 * edge as u128 * edge as u128;
     let bytes_per_face = 2 * std::mem::size_of::<Face>()
@@ -22,6 +23,18 @@ pub fn resource_estimate(edge: usize) -> String {
     )
 }
 type V3 = [f32; 3];
+fn wrapped_span(lo: f32, hi: f32, offset: f32) -> [Option<(f32, f32)>; 2] {
+    if offset == 0.0 {
+        return [Some((lo, hi)), None];
+    }
+    let start = (lo + offset).rem_euclid(1.0);
+    let end = start + (hi - lo);
+    [
+        Some((start, end.min(1.0))),
+        (end > 1.0).then_some((0.0, end - 1.0)),
+    ]
+}
+
 fn add(a: V3, b: V3) -> V3 {
     std::array::from_fn(|d| a[d] + b[d])
 }
@@ -52,6 +65,35 @@ enum ViewMode {
     Obstacle,
     Transport,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WallMarker {
+    Shear,
+    YPlus,
+}
+
+impl WallMarker {
+    fn peak(self, shear: rheon::voxel_material::CutWallShear) -> Option<([f64; 3], String)> {
+        match self {
+            Self::Shear => (shear.peak_magnitude_pa > 0.).then(|| {
+                (
+                    shear.peak_centroid_m,
+                    format!("Peak shear {:.2e} Pa", shear.peak_magnitude_pa),
+                )
+            }),
+            Self::YPlus => {
+                let y = shear.y_plus?;
+                (y.peak > 0.).then(|| {
+                    (
+                        y.peak_centroid_m,
+                        format!("Peak y+ {}", super::voxel_results::format_y_plus(y.peak)),
+                    )
+                })
+            }
+        }
+    }
+}
+
 // Whole labelled tabs wrap between controls, never within a label.
 fn view_mode_tabs(ui: &mut egui::Ui, current: &mut ViewMode, blocked: bool) -> [egui::Response; 4] {
     [(ViewMode::Appearance,"Appearance"),(ViewMode::Particles,"Particles"),(ViewMode::Obstacle,"Obstacle lab"),(ViewMode::Transport,"Transport session")].map(|(mode,label)|{
@@ -68,6 +110,10 @@ pub struct Viewport {
     /// projects the supported carrier or material preview.
     pub authored_forces_pending: bool,
     pub collision_mesh: Option<Arc<rheon::CollisionMesh>>,
+    pub draft_voxel_solid: Option<[[f32; 3]; 2]>,
+    wall_marker: Option<WallMarker>,
+    voxel_mask: Option<SolidMask>,
+    voxel_panels: Vec<(usize, V3, V3)>,
     pub camera: OrbitCamera,
     engineering: Option<super::engineering::EngineeringView>,
     mode: ViewMode,
@@ -103,6 +149,10 @@ impl Default for Viewport {
             threshold: 7,
             domain_side: 1.0,
             collision_mesh: None,
+            draft_voxel_solid: None,
+            wall_marker: Some(WallMarker::Shear),
+            voxel_mask: None,
+            voxel_panels: Vec::new(),
             frame: None,
             faces: Vec::new(),
             surface_error: None,
@@ -119,6 +169,7 @@ pub struct ViewInputs<'a> {
     pub inspector: Option<&'a super::inspector::Inspector>,
     pub scene: Option<&'a mut super::scene_ui::SceneUi>,
     pub editable_scene: bool,
+    pub cut: Option<&'a rheon::CutCellGeometry>,
 }
 impl Viewport {
     /// Query only: alternate labs and active handles must be closed before preparation.
@@ -137,7 +188,50 @@ impl Viewport {
                 .checked_add(mesh.allocated_bytes())
                 .ok_or("Viewport payload overflow")?;
         }
+        bytes = bytes
+            .checked_add(
+                self.voxel_mask
+                    .as_ref()
+                    .map_or(0, SolidMask::allocated_bytes),
+            )
+            .and_then(|n| {
+                n.checked_add(self.voxel_panels.capacity() * std::mem::size_of::<(usize, V3, V3)>())
+            })
+            .ok_or("Viewport solid outline capacity overflow")?;
         Ok(bytes)
+    }
+
+    pub fn set_voxel_mask(&mut self, mask: Option<&SolidMask>) {
+        if self.voxel_mask.as_ref() == mask {
+            return;
+        }
+        self.voxel_mask = mask.cloned();
+        self.voxel_panels.clear();
+        if let Some(mask) = mask {
+            let counts = mask.geometry().counts();
+            let stride = mask
+                .boundary_faces()
+                .count()
+                .div_ceil(MAX_SOLID_OUTLINE_FACES)
+                .max(1);
+            self.voxel_panels
+                .extend(
+                    mask.boundary_faces()
+                        .step_by(stride)
+                        .map(|(axis, face, _)| {
+                            let d = match axis {
+                                rheon::Axis::X => 0,
+                                rheon::Axis::Y => 1,
+                                rheon::Axis::Z => 2,
+                            };
+                            let lower = std::array::from_fn(|i| face[i] as f32 / counts[i] as f32);
+                            let upper = std::array::from_fn(|i| {
+                                (face[i] + usize::from(i != d)) as f32 / counts[i] as f32
+                            });
+                            (d, lower, upper)
+                        }),
+                );
+        }
     }
     #[cfg(test)]
     pub(super) fn presentation_only_appearance(&mut self) {
@@ -169,6 +263,7 @@ impl Viewport {
                 inspector,
                 scene: None,
                 editable_scene: false,
+                cut: None,
             },
         );
     }
@@ -181,6 +276,7 @@ impl Viewport {
             inspector,
             mut scene,
             editable_scene,
+            cut,
         } = inputs;
         let contents_mode = scene
             .as_deref()
@@ -190,7 +286,39 @@ impl Viewport {
         {
             self.mode = ViewMode::Appearance;
         }
-        ui.add_enabled_ui(!contents_mode, |ui| {
+        if contents_mode || voxel_mode {
+            ui.horizontal_wrapped(|ui| {
+                if voxel_mode && !contents_mode {
+                    ui.strong("Playback");
+                    ui.separator();
+                } else if cut.is_some()
+                    && let Some(scene) = scene.as_deref_mut()
+                {
+                    ui.add_enabled_ui(!scene.contents.busy(), |ui| {
+                        ui.selectable_value(&mut scene.contents.inspect_cut, true, "Orbit solid");
+                        ui.selectable_value(&mut scene.contents.inspect_cut, false, "Paint slice");
+                    });
+                }
+                if ui.button("Frame view").clicked() {
+                    self.camera = Default::default();
+                }
+                ui.checkbox(&mut self.camera.orthographic, "Orthographic");
+                if voxel_mode && cut.is_some() && !contents_mode {
+                    for (kind, label, description) in [
+                        (WallMarker::Shear, "Mark peak shear", "largest tangential stress"),
+                        (WallMarker::YPlus, "Mark peak y+", "largest spacing in wall units"),
+                    ] {
+                        let selected = self.wall_marker == Some(kind);
+                        if ui.selectable_label(selected, label)
+                            .on_hover_text(format!("Show the patch with the {description}, even on the far side. Zero and unavailable peaks have no marker."))
+                            .clicked()
+                        {
+                            self.wall_marker = (!selected).then_some(kind);
+                        }
+                    }
+                }
+            });
+        } else {
             ui.horizontal_wrapped(|ui| {
                 view_mode_tabs(
                     ui,
@@ -207,7 +335,7 @@ impl Viewport {
                     }
                 }
             });
-        });
+        }
         #[cfg(test)]
         if self.presentation_only {
             self.mode = ViewMode::Appearance;
@@ -283,7 +411,8 @@ impl Viewport {
             if force_consumed {
                 scene.contents.hidden(ui.ctx());
             }
-            let selected = scene.contents_selected();
+            let inspecting = scene.contents.inspect_cut && cut.is_some();
+            let selected = scene.contents_selected() && !inspecting;
             let consumed = scene.contents.canvas(
                 ui,
                 &response,
@@ -295,6 +424,32 @@ impl Viewport {
             if !consumed && !force_consumed {
                 self.input(ui, &response, rect, 2.35);
             }
+            if let Some([lo, hi]) = self.draft_voxel_solid {
+                self.wire_box(
+                    &painter,
+                    rect,
+                    lo,
+                    hi,
+                    Stroke::new(1.6, Color32::from_rgb(245, 180, 65)),
+                );
+            }
+            if inspecting {
+                self.wire_box(
+                    &painter,
+                    rect,
+                    [0.; 3],
+                    [1.; 3],
+                    Stroke::new(1., Color32::from_rgb(48, 69, 91)),
+                );
+                painter.text(
+                    rect.left_top() + egui::vec2(12., 12.),
+                    egui::Align2::LEFT_TOP,
+                    "Drag to orbit  ·  Shift to pan  ·  Scroll to zoom",
+                    egui::FontId::proportional(13.),
+                    Color32::LIGHT_GRAY,
+                );
+            }
+            self.wire_voxel_solid(&painter, rect, cut, [0.0; 3], inspecting);
             return;
         }
         let consumed = scene.as_deref_mut().is_some_and(|scene| {
@@ -484,6 +639,38 @@ impl Viewport {
             (rect.width() - 28.0).max(1.0),
         );
         let mut scene_warning_top = rect.top() + 12.0 + caption.size().y + 8.0;
+        if let Some(voxel) = frame.as_ref().and_then(|f| f.voxel.as_ref())
+            && let Some([lo, hi]) = voxel.solid_bounds
+        {
+            let [x, y, z] =
+                std::array::from_fn(|d| wrapped_span(lo[d], hi[d], voxel.solid_offset[d]));
+            for (x0, x1) in x.into_iter().flatten() {
+                for (y0, y1) in y.into_iter().flatten() {
+                    for (z0, z1) in z.into_iter().flatten() {
+                        self.wire_box(
+                            &painter,
+                            rect,
+                            [x0, y0, z0],
+                            [x1, y1, z1],
+                            Stroke::new(1.6, Color32::from_rgb(245, 180, 65)),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(voxel) = frame.as_ref().and_then(|f| f.voxel.as_ref()) {
+            self.wire_voxel_solid(&painter, rect, cut, voxel.solid_offset, false);
+            if let Some(marker) = self.wall_marker
+                && let Some(cut) = cut
+                && let Some(shear) = voxel
+                    .report
+                    .as_ref()
+                    .and_then(|r| r.viscosity.cut_wall_shear)
+                && let Some((centroid, label)) = marker.peak(shear)
+            {
+                self.mark_wall_peak(&painter, rect, cut.geometry(), centroid, label);
+            }
+        }
         if let Some(mesh) = &self.collision_mesh {
             const DISPLAY_TRIANGLES: usize = 12_000;
             let stride = mesh.triangles().len().div_ceil(DISPLAY_TRIANGLES).max(1);
@@ -717,6 +904,105 @@ impl Viewport {
             }
         }
     }
+
+    fn mark_wall_peak(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        grid: &rheon::GridGeometry,
+        centroid: [f64; 3],
+        label: String,
+    ) {
+        let unit = std::array::from_fn(|d| {
+            ((centroid[d] - grid.origin()[d]) / (grid.spacing()[d] * grid.counts()[d] as f64))
+                as f32
+        });
+        let Some((center, _)) = self.camera.project(unit, rect) else {
+            return;
+        };
+        if !rect.contains(center) {
+            return;
+        }
+        let accent = Color32::from_rgb(108, 232, 224);
+        let dark = Color32::from_rgb(10, 29, 39);
+        let side = if center.x < rect.center().x { 1. } else { -1. };
+        let rise = if center.y < rect.center().y { 1. } else { -1. };
+        let anchor = center + egui::vec2(46. * side, 36. * rise);
+        let text = painter.layout_no_wrap(label, egui::FontId::proportional(12.), accent);
+        let size = text.size() + egui::vec2(14., 8.);
+        let label = Rect::from_center_size(anchor + egui::vec2(side * size.x * 0.5, 0.), size);
+        if rect.contains_rect(label) {
+            painter.line_segment([center, anchor], Stroke::new(1.5, accent));
+            painter.rect_filled(label, 4., dark);
+            painter.galley(label.min + egui::vec2(7., 4.), text, accent);
+        }
+        painter.circle(center, 6., dark, Stroke::new(1.5, accent));
+        painter.circle_filled(center, 2.5, accent);
+    }
+
+    fn wire_voxel_solid(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        cut: Option<&rheon::CutCellGeometry>,
+        offset: V3,
+        tint: bool,
+    ) {
+        let stroke = Stroke::new(1.0, Color32::from_rgb(245, 180, 65));
+        if let Some(cut) = cut {
+            let mesh = cut.source_mesh();
+            let grid = cut.geometry();
+            let stride = mesh
+                .triangles()
+                .len()
+                .div_ceil(MAX_SOLID_OUTLINE_FACES)
+                .max(1);
+            let unit_point = |index: usize| {
+                let vertex = mesh.vertices()[index];
+                std::array::from_fn(|d| {
+                    ((vertex[d] - grid.origin()[d]) / (grid.spacing()[d] * grid.counts()[d] as f64))
+                        as f32
+                })
+            };
+            for triangle in mesh.triangles().iter().step_by(stride) {
+                let points = triangle.map(unit_point);
+                if tint
+                    && stride == 1
+                    && let [Some((a, _)), Some((b, _)), Some((c, _))] =
+                        points.map(|p| self.camera.project(p, rect))
+                {
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![a, b, c],
+                        Color32::from_rgba_unmultiplied(241, 155, 52, 47),
+                        Stroke::NONE,
+                    ));
+                }
+                for k in 0..3 {
+                    self.line(painter, rect, points[k], points[(k + 1) % 3], stroke);
+                }
+            }
+        }
+        for &(d, lo, hi) in &self.voxel_panels {
+            let a = (d + 1) % 3;
+            let b = (d + 2) % 3;
+            for (a0, a1) in wrapped_span(lo[a], hi[a], offset[a]).into_iter().flatten() {
+                for (b0, b1) in wrapped_span(lo[b], hi[b], offset[b]).into_iter().flatten() {
+                    let mut p = lo;
+                    if offset[d] != 0.0 {
+                        p[d] = (lo[d] + offset[d]).rem_euclid(1.0);
+                    }
+                    let points = [(a0, b0), (a1, b0), (a1, b1), (a0, b1)].map(|(x, y)| {
+                        p[a] = x;
+                        p[b] = y;
+                        p
+                    });
+                    for k in 0..4 {
+                        self.line(painter, rect, points[k], points[(k + 1) % 4], stroke);
+                    }
+                }
+            }
+        }
+    }
 }
 fn surface_faces(frame: &PreviewFrame, threshold: u8) -> Result<Vec<Face>, String> {
     let count = frame
@@ -878,6 +1164,16 @@ fn cylinder_faces(emitter: RotatingCylinderEmitter, time: f64) -> Vec<Face> {
 mod tests {
     use super::*;
     use eframe::egui::Pos2;
+
+    #[test]
+    fn voxel_material_box_keeps_both_fragments_at_a_periodic_seam() {
+        assert_eq!(
+            wrapped_span(0.5, 0.75, 0.375),
+            [Some((0.875, 1.0)), Some((0.0, 0.125))]
+        );
+        assert_eq!(wrapped_span(0.5, 0.75, 0.5), [Some((0.0, 0.25)), None]);
+        assert_eq!(wrapped_span(0.5, 0.75, 0.25), [Some((0.75, 1.0)), None]);
+    }
     #[test]
     fn retained_cached_frame_outside_history_is_charged_and_lab_refuses() {
         let (_, spec) =
@@ -958,6 +1254,7 @@ mod tests {
                                 inspector: None,
                                 scene: Some(scene),
                                 editable_scene: true,
+                                cut: None,
                             },
                         )
                     });
@@ -1284,6 +1581,7 @@ mod tests {
                                 inspector: None,
                                 scene: Some(&mut scene),
                                 editable_scene: true,
+                                cut: None,
                             },
                         );
                     });

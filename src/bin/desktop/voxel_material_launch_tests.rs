@@ -406,6 +406,7 @@ fn queued_authoring_refuses_before_output_and_pending_boundary_discards_stale_co
                                 inspector: Some(&old.inspector),
                                 scene: Some(&mut app.scene),
                                 editable_scene: false,
+                                cut: None,
                             },
                         )
                     });
