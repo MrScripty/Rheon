@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn every_touching_pair_is_visited_once() {
-        // Pseudo-random boxes of very different sizes, some of them equal.
+        // Pseudo-random boxes of very different sizes, some with equal corners.
         let mut seed = 1_u64;
         let mut random = || {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -115,7 +115,7 @@ mod tests {
         for count in [1, 2, LEAF, LEAF + 1, 37, 600] {
             let mut boxes: Vec<_> = (0..count)
                 .map(|id| {
-                    let size = 0.3 * random() * random() * random();
+                    let size = 0.6 * random() * random();
                     let lo = array::from_fn(|_| (16. * random()).floor() / 16.);
                     Bounds {
                         id,
