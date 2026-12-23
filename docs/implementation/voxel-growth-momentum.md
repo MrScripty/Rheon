@@ -5,6 +5,9 @@ The 16³ bracket inlet run grows from a 28 × 28 × 24 block to full
 isolates growth at that instant, before the next physical step. It
 compares the reported jump with both a direct integral of staggered
 momentum and a prediction from normal volume rates.
+The [open bracket comparison](voxel-composite-momentum.md) follows the
+same transfer through the accepted interval and compares the resulting
+drag with a uniform fine simulation.
 
 ## Why matching total flow can leave an X momentum jump
 

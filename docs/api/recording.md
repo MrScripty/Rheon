@@ -384,6 +384,17 @@ provide the projection's pressure reference. Frozen input version 9 binds
 the six face settings and indicates whether the initial velocities are zero
 or projected from velocity inlets.
 
+All current profiles assume constant inlet speeds and the original
+viscous boundary condition at pressure openings. Both `voxel_material_run`
+and `voxel_material_publication` return `RecordingError::Unsupported`
+for [ramped inlets or developed pressure ends](../implementation/voxel-inlet-startup.md),
+including both step-start and [interval-mean transport](../implementation/voxel-integrated-inlet.md)
+even after the ramp reaches its target. The stored `open_momentum`
+field describes advected momentum only. The optional `OpenMomentum`
+step audit also includes forces, reactions and closure measurements.
+That audit and the optional `CutWallLoad` samples are available to the
+caller and have no recording fields.
+
 Translating-solid runs declare
 `rheon-voxel-two-material-mac-v8/matched-donor-strain-jacobi-translation-v1`
 and use `RVM8:`. They append a 58-byte motion record to the 271-byte fixed
@@ -520,7 +531,12 @@ The profiles in this section specify full-cell wall traction. With
 [experimental planar traction](../implementation/voxel-planar-traction.md)
 enabled, both `voxel_material_run` and `voxel_material_publication` return
 `RecordingError::Unsupported("planar wall traction")` because the
-stored method would be ambiguous.
+stored method would be ambiguous. With
+[wall strips](../implementation/voxel-wall-strip-coupling.md) the
+equivalent error is `RecordingError::Unsupported("wall strips")`.
+The older profiles have no entry for the subdivision count or
+per-column velocity history. When a time-dependent inlet is also
+enabled, its recording restriction is checked first.
 
 Donor and limited linear simulations from `new_with_cut_cells` and
 `new_with_subcycled_cut_cells` use `rheon-voxel-two-material-mac-v17/conservative-cut-cells-v1` and

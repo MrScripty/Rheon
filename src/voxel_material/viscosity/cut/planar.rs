@@ -3,8 +3,12 @@
 //! stability bound and transpose scatter to the momentum equation.
 use super::{
     Axis, CutCellGeometry, CutCellWall, CutWallStencil, Dof, Sample, VoxelMaterialError as Error,
-    VoxelMaterialState as State, WallSample, checked, coordinate, divide, multiply,
+    VoxelMaterialState as State, WallSample, coordinate, divide, multiply,
 };
+
+#[cfg(test)]
+mod averages_tests;
+pub(in crate::voxel_material::viscosity) mod strip;
 
 type Cell = [usize; 3];
 const TOL: f64 = 1e-9;
@@ -15,9 +19,11 @@ pub(super) struct Stencil {
     second: Cell,
     sample: WallSample,
     cut_weight: f64,
-    // Distances in normal grid spacings to the cut and first full centres.
-    d0: f64,
+    // Extrapolation ratios and dimensionless curvature weights.
+    inner_ratio: f64,
     d1: f64,
+    inner_correction: f64,
+    outer_correction: f64,
 }
 
 impl Stencil {
@@ -109,14 +115,24 @@ impl Stencil {
             }
         }
 
-        // Scale the inner sample by wet volume and its separation from
-        // the anchor. A disappearing sliver gets vanishing weight.
-        let d0 = (d1 - 1.).max(0.);
-        let cut_weight = if aligned {
-            0.
-        } else {
-            2. * f * (d1 - d0) / (1. + f)
-        };
+        let (d0, cut_weight, inner_correction, outer_correction) =
+            if state.uses_averaged_wall_traction() {
+                // The cut sample integrates over [0,f] and the first full
+                // one over [f,f+1]. Their linear moments are f/2 and f+1/2.
+                // Scale the cut contribution by f so it vanishes in a sliver.
+                let t = if aligned { 0. } else { f };
+                let inner = t * t / (1. + t);
+                let outer = (d1 * d1 + 1. / 12.) / (d1 * (d1 + 1.) - 1. / 12.);
+                (0.5 * t, t, inner, outer)
+            } else {
+                let d0 = (d1 - 1.).max(0.);
+                let t = if aligned {
+                    0.
+                } else {
+                    2. * f * (d1 - d0) / (1. + f)
+                };
+                (d0, t, t * d0 / d1, d1 / (d1 + 1.))
+            };
         let sample = WallSample {
             anchor,
             distance: (1. - cut_weight) * distance + cut_weight * (d0 * h[n]),
@@ -132,8 +148,14 @@ impl Stencil {
             second,
             sample,
             cut_weight,
-            d0,
+            inner_ratio: if state.uses_averaged_wall_traction() {
+                cut_weight / (1. + cut_weight)
+            } else {
+                d0
+            },
             d1,
+            inner_correction,
+            outer_correction,
         })
     }
 
@@ -162,34 +184,37 @@ impl Stencil {
                 let mut speed = 0.;
                 for (i, dof) in dofs.iter_mut().enumerate() {
                     dof.coefficient = multiply(dof.coefficient, if i < 2 { 1. - w } else { w })?;
-                    speed =
-                        checked(speed + multiply(dof.coefficient, state.velocity[d][dof.index])?)?;
+                    speed = state.viscous_sum(
+                        speed
+                            + state
+                                .viscous_product(dof.coefficient, state.velocity[d][dof.index])?,
+                    )?;
                 }
                 // Coefficients sum to one, so this is also the net scatter.
                 visit(
                     &dofs,
                     stiffness,
-                    &[(Axis::ALL[d], multiply(stiffness, speed)?)],
+                    &[(Axis::ALL[d], state.viscous_product(stiffness, speed)?)],
                 )
             };
             row(first, inner, t, base)?;
-            // For r = x/y the extrapolant (u(x)-r*u(y))/(1-r) is zero
-            // on linear no-slip flow and -b*x*y for a quadratic term b*x².
-            // Its positive weight r cancels the corresponding b*x² in
-            // the reaction without introducing negative dissipation.
-            let outer_ratio = self.d1 / (self.d1 + 1.);
+            // E_ij = (d_j u_i - d_i u_j)/(d_j-d_i) vanishes for linear
+            // shear. For u=x² the point sample gives -d_i d_j. Using wet
+            // means gives -f(1+f)/3 at 01 and 1/12-d1(d1+1) at 12.
+            // The positive weight -mean_i(x²)/E_ij cancels that sample's
+            // curvature in the net load and keeps the transpose scatter.
             row(
                 first,
                 second,
                 -self.d1,
-                multiply(base, (1. - t) * outer_ratio)?,
+                multiply(base, (1. - t) * self.outer_correction)?,
             )?;
-            if t > 0. && self.d0 > 0. {
+            if self.inner_ratio > 0. {
                 row(
                     inner,
                     first,
-                    -self.d0,
-                    multiply(base, t * self.d0 / self.d1)?,
+                    -self.inner_ratio,
+                    multiply(base, self.inner_correction)?,
                 )?;
             }
         }

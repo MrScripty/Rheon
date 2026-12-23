@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bracket grid comparison · Rheon</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#153347;--soft:#496578;--line:#d6e0e4;--case:#007768;--reference:#ab471a;--metric:#5946a5}
+body{margin:0;background:#f0f4f5;color:var(--ink);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1160px;margin:auto;padding:26px 22px}
+header,.row,.controls{display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px;justify-content:space-between}
+header{border-bottom:1px solid #bdcfd6;padding-bottom:16px}
+small{color:var(--case);font-weight:750;letter-spacing:.14em}
+h1{font-size:clamp(25px,4vw,34px);line-height:1.2;letter-spacing:-.04em;margin:4px 0}
+h2{font-size:18px;margin:0}
+p{margin:4px 0;color:var(--soft);overflow-wrap:anywhere}
+.controls{justify-content:start;margin:16px 0}
+label{display:grid;gap:4px;font-weight:620;font-size:13px;min-width:0;max-width:100%}
+select,button{font:inherit;color:inherit;padding:9px;border:1px solid #96abb7;border-radius:6px;background:white;cursor:pointer;min-width:0;max-width:100%}
+button{font-size:14px}
+button:hover{background:#e9f5f3}
+:focus-visible{outline:3px solid #295da1;outline-offset:3px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+article,section{background:white;border:1px solid var(--line);border-radius:12px;padding:16px;box-shadow:0 2px 5px #16394b05}
+section{margin:14px 0}
+svg{display:block;width:100%;height:194px;margin-top:6px;cursor:crosshair}
+svg text{font:12px system-ui;fill:var(--soft)}
+.case,.reference,#reading{font-weight:650}
+.case{color:var(--case)}.reference{color:var(--reference)}#reading{color:var(--metric)}
+.case:before,.reference:before{content:"";display:inline-block;width:20px;margin:0 6px 4px 0;border-top:3px solid}
+.reference:before{border-top-style:dashed}
+input{width:100%;margin:6px 0;accent-color:var(--case);cursor:pointer}
+#selection{flex:1;min-width:180px;font-weight:650}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:14px}
+th,td{padding:6px 4px;border-bottom:1px solid #e5eaed}
+article td{white-space:nowrap}
+th:first-child{text-align:left;font-weight:500;overflow-wrap:anywhere}
+thead th:first-child{font-weight:680}
+tbody tr:hover,tr.current{background:#edf8f7}
+aside{padding:10px 14px;background:#e9f5f3;border-left:3px solid var(--case);margin-top:14px}
+aside,article .row,section p,footer{font-size:14px}
+h2 + table{margin-top:5px}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+@media(max-width:600px){
+ main{padding:14px 8px}
+ section,article{padding:12px}
+ .controls label{width:100%}
+ table{font-size:12px}
+ th,td{padding:6px 2px}
+ #cases tr{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;padding:8px 0;border-bottom:1px solid var(--line)}
+ #cases thead{position:absolute;clip-path:inset(50%);width:1px;overflow:hidden}
+ #cases th,#cases td{border:0;text-align:left}
+ #cases td:before{content:attr(data-title);display:block;font-weight:600;color:var(--soft)}
+ #cases tbody th{font-size:15px;grid-column:1/-1}
+}
+</style>
+<main>
+<header>
+ <div><small>RHEON &nbsp; / &nbsp; OPEN FLOW</small>
+ <h1>Bracket grid comparison</h1><p>How much does local refinement change drag at the same fine spacing?</p></div>
+ <p id="context"></p>
+</header>
+<noscript>This offline comparison requires JavaScript.</noscript>
+<div class="controls">
+ <label>Case<select id="case"></select></label>
+ <label>Time window<select id="window"><option>Full run</option><option>Startup</option><option>Hold</option></select></label>
+ <label>Detail chart<select id="metric"></select></label>
+ <p id="match"></p>
+</div>
+<div class="grid">
+ <article>
+  <h2>Bracket drag · N</h2>
+  <svg id="drag" aria-hidden="true"></svg>
+  <div class="row"><span class="case" id="load"></span><span class="reference" id="baseline"></span></div>
+ </article>
+ <article>
+  <h2 id="quantity"></h2>
+  <svg id="detail" aria-hidden="true"></svg>
+  <div class="row"><span id="reading"></span><span id="coverage"></span></div>
+ </article>
+</div>
+<section>
+ <div class="row"><label for="step" id="selection"></label><button id="jump" hidden>Go to growth</button></div>
+ <input type="range" min="1" step="1" id="step" aria-label="Accepted step" aria-describedby="guide">
+ <p id="guide">Select a time on either chart or move the slider. The horizontal axis shows elapsed time in ms. Shading marks steps where the fine grid grows.</p>
+ <aside role="status" id="status"></aside>
+</section>
+<div class="grid">
+ <article>
+  <h2>Load and balance</h2>
+  <table><thead><tr><th scope="col">Selected step</th><th scope="col">Case</th><th scope="col">Uniform</th></tr></thead><tbody id="balance"></tbody></table>
+  <p>Drag adds pressure and viscous loads on the solid along +X. The reaction inferred from physical surfaces equals drag minus the surface residual divided by the step duration.</p>
+ </article>
+ <article>
+  <h2>Grid interface · N·s</h2>
+  <table><thead><tr><th scope="col">Impulse on fluid</th><th scope="col">Selected step</th><th scope="col">Run total</th></tr></thead><tbody id="interface"></tbody></table>
+  <p>Growth transfers momentum once before stepping. The residuals already account for this transfer. Perimeter terms are included in exterior advection and interface viscosity respectively.</p>
+ </article>
+</div>
+<section>
+ <h2>All cases</h2>
+ <table id="cases"><thead><tr><th scope="col">Case</th><th scope="col">Uniform</th><th scope="col">Fine coverage</th><th scope="col">Mean Δ drag (N)</th><th scope="col">Peak hold |Δ drag| (N)</th><th scope="col">Net growth (N·s)</th><th scope="col">Peak |closure| (N·s)</th></tr></thead><tbody></tbody></table>
+ <p>Mean Δ drag is the time-weighted case minus uniform load over the full run. Coverage is the fraction of domain volume at fine spacing. Grid cells count both allocated grids, including dry cells and the parent underneath the fine block. This count excludes temporary storage.</p>
+</section>
+<footer>Closure measures unexplained momentum after discrete corrections. Small closure alone cannot establish drag accuracy or spatial convergence.</footer>
+</main>
+<script type="application/json" id="data">__COMPOSITE_DATA__</script>
+<script>
+"use strict";
+const get = id => document.getElementById(id);
+const runs = JSON.parse(get("data").textContent);
+const reference = run => runs.find(other=>other.label===run.reference);
+const inHold = (r,run) => r.time_s>run.split_s*(1+1e-13);
+const fmt = (v,digits=6) => v==null ? "—" : v && (Math.abs(v)<1e-4 || Math.abs(v)>=1e5)
+  ? v.toExponential(digits-1) : String(Number(v.toPrecision(digits)));
+const ms = t => fmt(1000*t,5);
+const drag = r => r.pressure_x_n+r.viscous_x_n;
+const reaction = r => drag(r)-r.residual_x_ns/r.dt_s;
+const delta = (r,ref) => drag(r)-drag(ref);
+const coverage = r => 100*(r.high_x-r.low_x)*(r.high_y-r.low_y)*(r.high_z-r.low_z)/r.parent_edge**3;
+const transfer = r => r.transfer_x_ns;
+const closure = r => r.closure_x_ns;
+const terms = [
+  ["Pressure mismatch",r=>r.interface_pressure_x_ns],
+  ["Advection mismatch",r=>r.interface_advection_x_ns],
+  ["Viscosity mismatch",r=>r.interface_viscosity_x_ns],
+  ["Normal velocity reset",r=>r.trace_reset_x_ns],
+  ["Perimeter advection",r=>r.perimeter_advection_x_ns],
+  ["Perimeter viscosity",r=>r.perimeter_viscosity_x_ns],
+  ["Growth transfer",transfer],["Growth closure",r=>r.transfer_closure_x_ns]
+];
+const metrics = [
+  ["Drag difference","N",delta],["Physical reaction","N",reaction],
+  ["Remaining closure","N·s",closure],["Fine coverage","%",coverage],
+  ["Grid cells vs uniform","%",r=>12.5+coverage(r)],
+  ...terms.map(([title,value])=>[title,"N·s",value])
+];
+const checks = [
+  ["Drag (N)",drag],["Physical reaction (N)",reaction],
+  ["Surface residual (N·s)",r=>r.residual_x_ns],
+  ["Operator residual (N·s)",r=>r.operator_residual_x_ns],
+  ["Remaining closure (N·s)",closure]
+];
+// Signed impulses may nearly cancel across steps. Keep the low-order remainder.
+function sum(rows,value) {
+  let total=0, correction=0;
+  rows.forEach((r,i)=>{
+    const v=value(r,i), next=total+v;
+    correction+=Math.abs(total)>=Math.abs(v) ? (total-next)+v : (v-next)+total;
+    total=next;
+  });
+  return total+correction;
+}
+function addRow(body,label,values) {
+  const tr = body.insertRow();
+  const heading = document.createElement("th");
+  heading.scope="row";
+  heading.textContent=label;
+  tr.append(heading);
+  values.forEach((v,i)=>{
+    const td=tr.insertCell();
+    td.textContent=v;
+    td.dataset.title=body.closest("table").tHead.rows[0].cells[i+1].textContent;
+  });
+  return tr;
+}
+
+const selector=get("case"), metric=get("metric"), slider=get("step"), period=get("window");
+const cases = runs.filter(run=>!run.uniform);
+get("context").textContent=`${runs.length} runs · ${runs.filter(r=>r.uniform).length} uniform`;
+const summaries=cases.map((run,j)=>{
+  const ref=reference(run), rows=run.rows;
+  selector.add(new Option(run.label,j));
+  const mean=sum(rows,(r,i)=>r.dt_s*delta(r,ref.rows[i]))/sum(rows,r=>r.dt_s);
+  const hold=rows.reduce((v,r,i)=>inHold(r,run)?Math.max(v,Math.abs(delta(r,ref.rows[i]))):v,0);
+  const peak=rows.reduce((v,r)=>Math.max(v,Math.abs(closure(r))),0);
+  const spans=new Set([rows[0],rows.at(-1)].map(r=>fmt(coverage(r),4)+"%"));
+  return addRow(get("cases").tBodies[0],run.label,[
+    ref.label,[...spans].join(" → "),fmt(mean),fmt(hold),fmt(sum(rows,transfer)),fmt(peak)
+  ]);
+});
+metrics.forEach(([title],i)=>metric.add(new Option(title,i)));
+const initial=cases.findIndex(run=>run.rows.some(r=>r.expanded));
+selector.selectedIndex=Math.max(initial,0);
+
+function plot(svg,rows,curves,offset) {
+  const left=72, right=svg.clientWidth-28, start=rows[0].time_s-rows[0].dt_s, end=rows.at(-1).time_s;
+  const x=t=>left+(right-left)*(t-start)/(end-start);
+  const zoom=period.value==="Hold" && svg.id==="drag";
+  let low=zoom?Infinity:0, high=zoom?-Infinity:0;
+  for (const c of curves) for (const v of c.values) {
+    low=Math.min(low,v);
+    high=Math.max(high,v);
+  }
+  if (low===high) {const margin=Math.abs(low)*.02||1;low-=margin;high+=margin;}
+  const pad=(high-low)*.07;
+  const y=v=>160-146*(v-low+pad)/(high-low+2*pad);
+  let shape="";
+  for (const r of rows) if (r.expanded) {
+    const begin=x(r.time_s-r.dt_s);
+    shape+=`<rect x="${begin}" width="${x(r.time_s)-begin}" height="160" fill="#e9e5fa"/>`;
+  }
+  const ticks=right-left<300?2:4;
+  for(let j=0;j<=ticks;j++){
+    const t=start+(end-start)*j/ticks;
+    shape+=`<text x="${x(t)}" y="184" text-anchor="middle">${fmt(1000*t,3)}</text>`;
+  }
+  for(let j=0;j<=4;j++){
+    const v=low+(high-low)*j/4;
+    shape+=`<path d="M${left} ${y(v)}H${right}" stroke="#dce4e7"/><text x="${left-8}" y="${y(v)+4}" text-anchor="end">${fmt(v,zoom?5:3)}</text>`;
+  }
+  if(low<=0 && high>=0)shape+=`<path d="M${left} ${y(0)}H${right}" stroke="#8ea5b2"/>`;
+  for(const c of curves){
+    const path=rows.map((r,j)=>(j?"V":"M"+left+" ")+y(c.values[j])+"H"+x(r.time_s)).join("");
+    shape+=`<path d="${path}" stroke="var(--${c.color})" stroke-width="2.6" fill="none" stroke-dasharray="${c.color==="reference"?"7 5":"none"}"/>`;
+  }
+  svg.innerHTML=shape+"<g></g>";
+  svg.onclick=e=>{
+    const cursor=e.clientX-svg.getBoundingClientRect().left;
+    const index=rows.findIndex(r=>x(r.time_s)>=cursor);
+    show(offset+(index<0?rows.length-1:index));
+  };
+  return index=>{
+    const i=index-offset;
+    const marker=x(rows[i].time_s-rows[i].dt_s/2);
+    svg.querySelector("g").innerHTML=`<path d="M${marker} 4V160" stroke="#153347" stroke-dasharray="3 3"/>`+
+      curves.map(c=>`<circle cx="${marker}" cy="${y(c.values[i])}" r="4" fill="var(--${c.color})" stroke="white"/>`).join("");
+  };
+}
+let markers=[], totals=[];
+function show(i) {
+  const run=cases[selector.selectedIndex], rows=run.rows, r=rows[i], ref=reference(run).rows[i];
+  const [,unit,value]=metrics[metric.selectedIndex];
+  const phase=inHold(r,run)?"Hold":"Startup";
+  const step=`Step ${r.step} of ${rows.length} · ${ms(r.time_s-r.dt_s)}–${ms(r.time_s)} ms · ${phase}${r.expanded?" · Grid grew":""}`;
+  get("selection").textContent=step;
+  slider.value=i+1;
+  slider.setAttribute("aria-valuetext",step);
+  markers.forEach(mark=>mark(i));
+  get("load").textContent=`Case ${fmt(drag(r),8)} N`;
+  get("baseline").textContent=`Uniform ${fmt(drag(ref),8)} N`;
+  get("reading").textContent=fmt(value(r,ref))+" "+unit;
+  get("coverage").textContent=fmt(coverage(r),5)+"% fine · "+fmt(12.5+coverage(r),5)+"% of uniform grid cells";
+  get("status").textContent=`Drag difference ${fmt(delta(r,ref))} N · Remaining closure ${fmt(closure(r))} N·s`+
+    (r.expanded?` · Growth transfer ${fmt(transfer(r))} N·s`:"");
+  get("balance").replaceChildren();
+  for(const [name,read] of checks) {
+    const digits=read===drag || read===reaction ? 8 : 6;
+    addRow(get("balance"),name,[fmt(read(r),digits),fmt(read(ref),digits)]);
+  }
+  get("interface").replaceChildren();
+  terms.forEach(([name,read],j)=>addRow(get("interface"),name,[fmt(read(r)),fmt(totals[j])]));
+}
+function render(reset) {
+  const run=cases[selector.selectedIndex], ref=reference(run);
+  const split=run.rows.findIndex(r=>inHold(r,run));
+  const offset=period.value==="Hold"?split:0;
+  const rows=run.rows.slice(offset,period.value==="Startup"?split:undefined);
+  const [title,unit,value]=metrics[metric.selectedIndex];
+  const growth=rows.findIndex(r=>r.expanded);
+  get("match").textContent=`${run.edge}³ parent · ${ref.label} reference · Hold from ${ms(run.split_s)} ms`;
+  get("quantity").textContent=title+" · "+unit;
+  summaries.forEach((row,j)=>row.classList.toggle("current",j===selector.selectedIndex));
+  slider.min=offset+1;
+  slider.max=offset+rows.length;
+  get("jump").hidden=growth<0;
+  get("jump").onclick=()=>show(offset+growth);
+  totals=terms.map(([,read])=>sum(run.rows,read));
+  markers=[
+    plot(get("drag"),rows,[{color:"case",values:rows.map(drag)},{color:"reference",values:rows.map((_,i)=>drag(ref.rows[offset+i]))}],offset),
+    plot(get("detail"),rows,[{color:"metric",values:rows.map((r,i)=>value(r,ref.rows[offset+i]))}],offset)
+  ];
+  show(reset?offset+Math.max(0,growth):Number(slider.value)-1);
+}
+period.onchange=selector.onchange=()=>render(true);
+metric.onchange=()=>render(false);
+slider.oninput=()=>show(Number(slider.value)-1);
+window.addEventListener("resize",()=>render(false));
+render(true);
+</script>
+</html>

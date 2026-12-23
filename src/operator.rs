@@ -62,9 +62,24 @@ struct PreparedBox<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct OpenPressureBoundary {
+pub(crate) struct OpenPressureBoundary<'a> {
+    pub profile: Option<PrescribedPlane<'a>>,
     pub pressure: [[Option<f64>; 2]; 3],
     pub normal_velocity: [[f64; 2]; 3],
+}
+
+/// A stationary normal velocity on one opening. The remaining two
+/// coordinates are packed in cyclic order, starting after the normal.
+#[derive(Clone, Copy)]
+pub(crate) struct PrescribedPlane<'a> {
+    pub axis: Axis,
+    pub side: usize,
+    pub values: &'a [f64],
+}
+
+pub(crate) fn plane_index(d: usize, p: [usize; 3], dims: [usize; 3]) -> usize {
+    let a = (d + 1) % 3;
+    p[a] + dims[a] * p[(d + 2) % 3]
 }
 
 fn exterior_side(index: usize, count: usize) -> Option<usize> {
@@ -92,7 +107,7 @@ pub struct PressureOperator<'a> {
     prepared_box: Option<PreparedBox<'a>>,
     periodic: PeriodicAxes,
     solid: Option<SolidView<'a>>,
-    open: Option<OpenPressureBoundary>,
+    open: Option<OpenPressureBoundary<'a>>,
     interface_normals: [Option<&'a [f64]>; 3],
 }
 
@@ -193,17 +208,23 @@ impl<'a> PressureOperator<'a> {
         densities: [&'a [f64]; 3],
         periodic: PeriodicAxes,
     ) -> Result<Self, OperatorError> {
+        Self::with_face_densities(grid, densities)?.with_periodic_axes(periodic)
+    }
+
+    pub(crate) fn with_periodic_axes(
+        mut self,
+        periodic: PeriodicAxes,
+    ) -> Result<Self, OperatorError> {
         if periodic
             .0
             .into_iter()
-            .zip(grid.counts())
+            .zip(self.grid.counts())
             .any(|(wrap, n)| wrap && n < 2)
         {
             return Err(OperatorError::InvalidPressureDomain);
         }
-        let mut operator = Self::with_face_densities(grid, densities)?;
-        operator.periodic = periodic;
-        Ok(operator)
+        self.periodic = periodic;
+        Ok(self)
     }
 
     pub(crate) fn with_solid(mut self, solid: Option<SolidView<'a>>) -> Self {
@@ -219,7 +240,7 @@ impl<'a> PressureOperator<'a> {
         self
     }
 
-    pub(crate) fn with_open_faces(mut self, open: Option<OpenPressureBoundary>) -> Self {
+    pub(crate) fn with_open_faces(mut self, open: Option<OpenPressureBoundary<'a>>) -> Self {
         self.open = open;
         self
     }
@@ -540,24 +561,30 @@ impl<'a> PressureOperator<'a> {
         self.uniform_box_weights()
     }
     fn uniform_box_weights(&self) -> Option<[f64; 3]> {
-        (self.surface.is_none() && self.face_densities.is_none()).then_some(self.weight)
+        // The fast diagonal masks count only neighbours inside the box.
+        (self.surface.is_none()
+            && self.face_densities.is_none()
+            && !self.periodic.0.contains(&true))
+        .then_some(self.weight)
     }
     fn face_weight(&self, axis: Axis, p: [usize; 3]) -> f64 {
-        if self.face_densities.is_some() {
+        // Only a free surface needs the wet/dry classification on both sides.
+        let Some(surface) = self.surface else {
             return self.neighbor_weight(axis, p);
-        }
+        };
         if let Some(geometry) = self.flat_columns {
             return geometry.weight(axis, p);
         }
 
+        let d = axis.index();
         let mut low = p;
-        low[axis.index()] -= 1;
+        low[d] = self.periodic.previous(d, p[d], self.grid.counts()[d]);
         let a = self.is_wet(self.grid.cell_unchecked(low));
         let b = self.is_wet(self.grid.cell_unchecked(p));
         if a && b {
-            self.weight[axis.index()]
+            self.weight[d]
         } else if a || b {
-            self.weight[axis.index()] * self.surface.map_or(1.0, |s| s.scale(axis, p))
+            self.weight[d] * surface.scale(axis, p)
         } else {
             0.0
         }
@@ -1283,7 +1310,14 @@ impl<'a> PressureOperator<'a> {
                 for j in 0..ny {
                     for i in 0..nx {
                         let p = [i, j, k];
-                        if p[d] == 0 || p[d] == self.grid.counts()[d] {
+                        // A spanning solid blocks both copies of a periodic
+                        // seam, even when the two supplied speeds agree.
+                        if self.solid.is_some_and(|solid| solid.blocks_face(axis, p)) {
+                            let index = self.grid.face_unchecked(axis, p);
+                            if velocity[d][index] != 0.0 {
+                                return Err(OperatorError::NonZeroWallVelocity { axis, index });
+                            }
+                        } else if p[d] == 0 || p[d] == self.grid.counts()[d] {
                             let index = self.grid.face_unchecked(axis, p);
                             if self.periodic.0[d] {
                                 if p[d] == self.grid.counts()[d] {
@@ -1306,6 +1340,12 @@ impl<'a> PressureOperator<'a> {
                                 }
                                 let expected = if let Some(normals) = self.interface_normals[d] {
                                     *normals.get(index).ok_or(OperatorError::LengthMismatch)?
+                                } else if let Some(plane) = boundary.and_then(|open| open.profile)
+                                    && plane.axis == axis
+                                    && plane.side == side
+                                {
+                                    let i = plane_index(d, p, self.grid.counts());
+                                    *plane.values.get(i).ok_or(OperatorError::LengthMismatch)?
                                 } else {
                                     boundary.map_or(0.0, |open| open.normal_velocity[d][side])
                                 };
@@ -1316,11 +1356,6 @@ impl<'a> PressureOperator<'a> {
                                         OperatorError::InvalidPrescribedFaceVelocity { axis, index }
                                     });
                                 }
-                            }
-                        } else if self.solid.is_some_and(|solid| solid.blocks_face(axis, p)) {
-                            let index = self.grid.face_unchecked(axis, p);
-                            if velocity[d][index] != 0.0 {
-                                return Err(OperatorError::NonZeroWallVelocity { axis, index });
                             }
                         }
                     }
@@ -1433,6 +1468,56 @@ impl<'a> PressureOperator<'a> {
 mod fixed_box_tests {
     use super::*;
 
+    #[test]
+    fn periodic_uniform_impulse_reaches_both_neighbours_on_every_axis() {
+        // A two-cell ring has two distinct faces connecting the same cells.
+        for d in 0..3 {
+            for n in [2, 5] {
+                let mut size = [1; 3];
+                size[d] = n as u64;
+                let mut h = [1.; 3];
+                h[d] = 0.25;
+                let grid = GridGeometry::new(size, h, [0.; 3]).unwrap();
+                let mut periodic = PeriodicAxes::default();
+                periodic.0[d] = true;
+                let op = PressureOperator::new(&grid, 2.)
+                    .unwrap()
+                    .with_periodic_axes(periodic)
+                    .unwrap();
+                let mut p = vec![0.; n];
+                p[0] = 1.;
+                let mut product = vec![0.; n];
+                op.apply_full(&p, &mut product).unwrap();
+                // Each face carries area / (rho * h) = 2.
+                let mut expected = vec![0.; n];
+                expected[0] = 4.;
+                expected[1] -= 2.;
+                expected[n - 1] -= 2.;
+                assert_eq!(product, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn periodic_uniform_diagonal_counts_seam_neighbours_at_channel_walls() {
+        let grid = GridGeometry::new([4, 3, 2], [1.; 3], [0.; 3]).unwrap();
+        let op = PressureOperator::new(&grid, 1.)
+            .unwrap()
+            .with_periodic_axes(PeriodicAxes([true, false, true]))
+            .unwrap();
+        for z in 0..2 {
+            for y in 0..3 {
+                let expected = if y == 1 { 6. } else { 5. };
+                for x in 0..4 {
+                    assert_eq!(op.diagonal([x, y, z]), expected);
+                }
+                if let Some(row) = op.uniform_row_diagonals([0, y, z]) {
+                    assert_eq!(row, [expected; 3]);
+                }
+            }
+        }
+    }
+
     #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn cuda_edges_represent_the_reduced_cpu_operator_for_walls_periodicity_and_open_faces() {
@@ -1445,6 +1530,7 @@ mod fixed_box_tests {
                 .collect::<Vec<_>>()
         });
         let pressure_faces = OpenPressureBoundary {
+            profile: None,
             pressure: [[Some(-1.0), Some(3.0)], [None; 2], [None, Some(0.0)]],
             normal_velocity: [[0.0; 2]; 3],
         };

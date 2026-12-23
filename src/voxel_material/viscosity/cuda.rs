@@ -24,24 +24,23 @@ impl MaterialViscosityWorkspace {
         region: Region,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), VoxelMaterialError> {
-        let cut = state
-            .cut_cell_geometry()
-            .ok_or(VoxelMaterialError::IncompatibleSolidGeometry)?;
         // The first force buffer is longer than the cell field. Both scratch
         // sets are disposable until the native call has copied inputs out.
-        for (i, &v) in cut.fluid_volumes().iter().enumerate() {
+        // An empty channel uses the same native operator with full volumes.
+        for i in 0..self.grid.cell_len() {
             if i % 4096 == 0 && cancelled() {
                 return Err(VoxelMaterialError::Cancelled);
             }
-            if matches!(region, Region::Exterior(..))
-                && region.covered(crate::voxel_material::coordinate(&self.grid, i))
+            if state.solid_index(i)
+                || matches!(region, Region::Exterior(..))
+                    && region.covered(crate::voxel_material::coordinate(&self.grid, i))
             {
                 // Zero also suppresses every mixed edge touching this cell.
                 self.ku[0][i] = 0.;
                 continue;
             }
-            let mu = checked(state.materials.viscosity(state.liquid_fraction[i]))?;
-            self.ku[0][i] = multiply(mu, v)?;
+            let mu = checked(self.bulk_viscosity(state, i))?;
+            self.ku[0][i] = multiply(mu, state.wet_volume(i))?;
         }
         for axis in Axis::ALL {
             let d = axis.index();

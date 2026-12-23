@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bracket startup · Rheon</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#153347;--soft:#496578;--line:#d6e0e4;--ramp:#007768;--abrupt:#ab471a;--start:#5946a5}
+body{margin:0;background:#f0f4f5;color:var(--ink);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1160px;margin:auto;padding:26px 22px}
+header,.row,.controls,.readings{display:flex;align-items:center;flex-wrap:wrap;gap:10px 20px;justify-content:space-between}
+header{border-bottom:1px solid #bdcfd6;padding-bottom:16px}
+small{color:var(--ramp);font-weight:750;letter-spacing:.14em}
+h1{font-size:clamp(25px,4vw,34px);line-height:1.2;letter-spacing:-.04em;margin:4px 0}
+h2{font-size:18px;margin:0}
+p{margin:4px 0;color:var(--soft)}
+#context{text-align:right;font-size:14px}
+.controls{justify-content:start;margin:18px 0;gap:14px}
+label{display:grid;gap:4px;font-weight:620;font-size:13px}
+select{font:inherit;color:inherit;padding:9px 28px 9px 11px;border:1px solid #96abb7;border-radius:6px;background:white;cursor:pointer}
+:focus-visible{outline:3px solid #295da1;outline-offset:3px}
+#legend{display:flex;gap:14px;flex-wrap:wrap;margin-left:auto}
+.ramp,.start,.abrupt,.difference{font-weight:650}
+.ramp{color:var(--ramp)}.abrupt{color:var(--abrupt)}.start{color:var(--start)}
+#legend span:before{content:"";display:inline-block;width:24px;margin:0 7px 4px 0;border-top:3px solid}
+#legend .abrupt:before{border-top-style:dashed}
+#legend .start:before{border-top-style:dotted}
+#protocol{margin:0 0 12px;font-size:14px}
+#charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+article,section{background:white;border:1px solid var(--line);border-radius:12px;padding:18px;box-shadow:0 2px 5px #16394b05}
+svg{display:block;width:100%;height:200px;cursor:crosshair;touch-action:pan-y;margin-top:6px}
+svg text{font:12px system-ui;fill:var(--soft)}
+input{width:100%;margin:6px 0 10px;accent-color:var(--ramp);cursor:pointer}
+.readings{min-height:24px;gap:5px 9px;font-size:14px}
+.readings span{white-space:nowrap}
+.readings b{width:100%}
+#guide,section p,aside{font-size:13px}
+#guide{margin:10px 2px 16px}
+section{margin:0 0 14px}
+.summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:28px;margin:14px 0}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:14px}
+th,td{padding:7px 4px;border-bottom:1px solid #e5eaed}
+th:first-child{text-align:left;font-weight:500}
+thead th:first-child{font-size:16px;font-weight:680}
+tbody tr:last-child>*{border:0}
+tbody tr:hover{background:#f3f9fa}
+aside{padding:12px 14px;background:#e9f5f3;border-left:3px solid var(--ramp)}
+@media(max-width:930px){
+ #charts,.summary{grid-template-columns:1fr}
+ #context{text-align:left}
+ #legend{margin-left:0;font-size:14px}
+}
+@media(max-width:540px){
+ main{padding:18px 10px}
+ article,section{padding:12px}
+ .controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+ #legend{grid-column:1/-1;gap:10px}
+ #legend span:before{width:15px}
+ .readings{font-size:13px}
+ select{padding:8px 4px;width:100%}
+ table{font-size:12px}
+ th,td{padding:8px 3px}
+}
+@media(max-width:420px){
+ main{padding:14px 6px}
+ .readings span{flex-basis:100%}
+ th:first-child{max-width:90px}
+ th,td{padding:7px 2px}
+}
+</style>
+<main>
+<header>
+ <div><small>RHEON &nbsp; / &nbsp; OPEN FLOW</small>
+ <h1>Bracket startup</h1><p>How does the inlet treatment change the load on the bracket?</p></div>
+ <p id="context"></p>
+</header>
+<noscript>This offline report requires JavaScript to display the selected runs.</noscript>
+<div class="controls">
+ <label>Grid<select id="grid"></select></label>
+ <label>Wall method<select id="method"></select></label>
+ <label>Run steps<select id="steps"></select></label>
+ <label>Chart quantity<select id="metric">
+  <option value="net">Net force</option><option value="pressure">Pressure force</option>
+  <option value="viscous">Viscous force</option><option value="drop">Pressure drop</option>
+  <option value="inlet">Inlet volume</option><option value="sampling_deficit">Sampling deficit</option>
+ </select></label>
+ <label>Chart view<select id="view"></select></label>
+ <div id="legend" role="status"></div>
+</div>
+<p id="protocol"></p>
+<div id="charts"></div>
+<p id="guide">The panels use independent vertical scales. Each segment spans one accepted interval. Point or use a slider to read values.<span id="hint"></span></p>
+<section>
+ <div class="row"><h2>Window totals and means</h2><span id="selected"></span></div>
+ <div id="summary" class="summary"></div>
+ <aside id="comparison"></aside>
+ <p>Loads are signed along +X on the entire solid. Means are weighted by elapsed time. Endpoint shear magnitude, effective normal sample spacing and y+ are area means on the inner face at the final sample.</p>
+</section>
+<section>
+ <h2>Conservation checks</h2>
+ <div id="audit" class="summary"></div>
+ <p>Sampling deficit subtracts the volume implied by the sampling rule from the continuous inlet integral. The measured deficit uses the actual transported volume, including numerical roundoff. Both are distinct from the flow balance.</p>
+ <p>Signed totals use inflow minus net outflow for volume and fluid momentum change minus net impulse for the surface residual. The operator residual accounts for discrete pressure and viscous reactions. Closure also accounts for fluxes on the staggered velocity grid. A dash means the run did not record that quantity.</p>
+</section>
+<p>Abrupt runs begin at target speed after an initial projection outside the recorded intervals. Ramped runs start from rest. Inlet minus outlet pressure includes acceleration. These short transients do not establish steady drag or grid convergence.</p>
+</main>
+<script id="study" type="application/json">/*STUDY*/</script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const runs = JSON.parse(byId("study").textContent);
+const nameOf = r => r.integrated ? "Mean" : r.ramp ? "Start" : "Abrupt";
+const styleOf = r => r.integrated ? "ramp" : r.ramp ? "start" : "abrupt";
+const dash = {ramp:"none",start:"3 4",abrupt:"9 5",ink:"none"};
+const views = {all:"All runs",ramps:"Both ramps",delta:"Mean − start"};
+const fmt = (x, digits=5) => Number(x.toPrecision(digits)).toString();
+const ms = t => fmt(t*1000);
+const methods = {"full-cell":"Full cell",planar:"Planar",average:"Averaged"};
+const first = runs[0];
+byId("context").innerHTML = `${runs.length} uniform runs · 1 m cube<br>Target ${fmt(first.target)} m/s · ${ms(first.hold.end_s)} ms duration`;
+
+// Prefer matched sampling rules, then any matched starts, then a single run.
+const defaults = runs.slice().sort((a,b) => b.edge-a.edge || b.times.length-a.times.length
+                                     || a.method.localeCompare(b.method));
+const matched = (a,b) => a.edge===b.edge && a.method===b.method && a.times.length===b.times.length;
+const preferred = defaults.find(a => a.integrated && runs.some(b => matched(a,b) && b.ramp && !b.integrated))
+               || defaults.find(a => runs.some(b => a!==b && matched(a,b))) || defaults[0];
+function choose(id, values, label, fallback) {
+  const select = byId(id);
+  const current = select.value || String(fallback);
+  select.replaceChildren(...Array.from(new Set(values), v => new Option(label(v), v)));
+  if ([...select.options].some(o => o.value===current)) select.value = current;
+  return select.value;
+}
+
+const redrawCharts = [];
+const cursors = {};
+window.addEventListener("resize", () => redrawCharts.forEach(draw=>draw()));
+
+function chart(windowName, title, series, delta) {
+  const box = document.createElement("article");
+  const w = series[0][windowName];
+  const offset = windowName==="startup" ? 0 : series[0].startup.steps;
+  const metric = byId("metric").value;
+  const units = ({drop:"Pa",inlet:"mL",sampling_deficit:"mL"})[metric] || "mN";
+  const scale = {Pa:1,mL:1e6,mN:1000}[units];
+  const value = (r,i) => metric==="net" ? r.pressure[i]+r.viscous[i] : r[metric][i];
+  const curves = (delta ? [series[0]] : series).map(r=>({
+    name:delta ? "Mean − start" : nameOf(r),
+    color:delta ? "ink" : styleOf(r),
+    values:r.times.slice(offset, offset+w.steps).map((t,j) =>
+      scale * (value(r,offset+j) - (delta ? value(series[1],offset+j) : 0)))
+  }));
+  const times = [w.start_s,...series[0].times.slice(offset, offset+w.steps)];
+  box.innerHTML = `<div class="row"><h2>${title} · ${units}</h2><span>${ms(w.start_s)}–${ms(w.end_s)} ms</span></div>
+    <svg aria-hidden="true"></svg>
+    <input type="range" aria-label="${title} interval" min="0" max="${w.steps-1}" step="1">
+    <div class="readings" aria-live="polite"></div>`;
+  byId("charts").append(box);
+  const svg = box.querySelector("svg"), slider = box.querySelector("input");
+  const left=63, top=13, bottom=166;
+  let right;
+  const flat = curves.flatMap(c=>c.values);
+  const low = flat.reduce((a,b)=>Math.min(a,b)), high = flat.reduce((a,b)=>Math.max(a,b));
+  const pad = (high-low || Math.abs(high) || 1)*.08;
+  const min = low>=0 ? Math.max(0,low-pad) : low-pad, max = high+pad;
+  const x = t => left + (right-left)*(t-w.start_s)/(w.end_s-w.start_s);
+  const y = v => bottom - (bottom-top)*(v-min)/(max-min);
+  function draw() {
+    right = svg.clientWidth-20;
+    let markup = "";
+    for (let k=0;k<=4;k++) {
+      const v=min+(max-min)*k/4, t=w.start_s+(w.end_s-w.start_s)*k/4;
+      const tick = v && Math.abs(v)<.001 ? v.toExponential(1) : fmt(v,4);
+      markup += `<path d="M${left} ${y(v)}H${right}" stroke="#dce4e7"/>
+          <text x="${left-8}" y="${y(v)+4}" text-anchor="end">${tick}</text>
+          <text x="${x(t)}" y="189" text-anchor="middle">${fmt(t*1000,4)}</text>`;
+    }
+    if (min<0 && max>0) markup += `<path d="M${left} ${y(0)}H${right}" stroke="#8ea5b2"/>`;
+    curves.forEach(({color,values}) => {
+      const path = values.map((v,j) => (j ? "V" : "M"+left+" ")+y(v)+"H"+x(times[j+1])).join("");
+      markup += `<path d="${path}" stroke="var(--${color})" fill="none" stroke-width="2.8"
+                   stroke-dasharray="${dash[color]}"/>`;
+    });
+    svg.innerHTML = markup + '<g></g>';
+    show(Number(slider.value));
+  }
+  function show(j) {
+    cursors[windowName] = {steps:w.steps,index:j};
+    slider.value = j;
+    const marker = x((times[j]+times[j+1])/2);
+    const period = `${ms(times[j])}–${ms(times[j+1])} ms`;
+    slider.setAttribute("aria-valuetext",period);
+    svg.querySelector("g").innerHTML = `<path d="M${marker} ${top}V${bottom}" stroke="#587282" stroke-dasharray="2 3"/>`
+      +curves.map(c => `<circle cx="${marker}" cy="${y(c.values[j])}" r="4.8" fill="var(--${c.color})" stroke="white" stroke-width="2"/>`).join("");
+    box.querySelector(".readings").innerHTML = `<b>${period}</b>` + curves.map(c =>
+      `<span class="${c.color}">${c.name} ${fmt(c.values[j])} ${units}</span>`).join("");
+  }
+  slider.oninput=()=>show(Number(slider.value));
+  svg.onpointermove=svg.onpointerdown=e=>{
+    const px=e.clientX-svg.getBoundingClientRect().left;
+    const next=times.findIndex(t=>x(t)>=px);
+    show(next<0 ? w.steps-1 : Math.max(0,next-1));
+  };
+  const saved = cursors[windowName];
+  const initial = windowName==="startup" ? Math.floor((w.steps-1)/2) : w.steps-1;
+  slider.value = saved && saved.steps===w.steps ? saved.index : initial;
+  redrawCharts.push(draw);
+  draw();
+}
+
+const loads = [
+  ["Mean Δp (Pa)","mean_pressure_drop_pa",1],["Peak |force| (mN)","peak_abs_force_x_n",1000],
+  ["Mean drag (mN)","mean_force_x_n",1000],["Pressure (mN·s)","pressure_impulse_x_ns",1000],
+  ["Viscous (mN·s)","viscous_impulse_x_ns",1000],["Net (mN·s)","impulse_x_ns",1000]
+];
+const balance = [
+  ["Prescribed inlet (mL)","prescribed_inlet_m3",1e6],["Transported inlet (mL)","inlet_m3",1e6],
+  ["Sampling deficit (mL)","sampling_deficit_m3",1e6],["Measured deficit (mL)","inlet_deficit_m3",1e6],
+  ["Inflow − outflow (m³)","volume_error_m3"],["Surface residual (N·s)","residual_x_ns"],
+  ["Operator residual (N·s)","operator_residual_x_ns"],["Closure (N·s)","closure_x_ns"]
+];
+const endpoint = [
+  ["Endpoint shear (mPa)","inner_shear_pa",1000],
+  ["Effective spacing (mm)","inner_distance_m",1000],
+  ["Endpoint y+","inner_y_plus",1]
+];
+function table(key, title, series, fields) {
+  const header = series.map(r=>`<th scope="col" class="${styleOf(r)}">${nameOf(r)}</th>`).join("");
+  const rows = fields.map(([label,id,factor])=>{
+    const cells=series.map(r=>{
+      const v = id in r ? r[id] : r[key][id];
+      return `<td>${v==null?"—":factor?fmt(v*factor):v===0?"0":v.toExponential(2)}</td>`;
+    }).join("");
+    return `<tr><th scope="row">${label}</th>${cells}</tr>`;
+  }).join("");
+  return `<table><thead><tr><th scope="col">${title}</th>${header}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function comparison(series) {
+  const [a,b] = series;
+  if (!b) return `Only the ${nameOf(a)} run is available for this grid, method and step count.`;
+  const signed = x => (x>0?"+":"") + fmt(x);
+  const drag = (r,s) => signed(1000*(r.hold.mean_force_x_n-s.hold.mean_force_x_n));
+  if (!b.ramp) return `Hold drag difference (${nameOf(a)} minus Abrupt) is ${drag(a,b)} mN.`;
+  const volume = signed(1e6*(a.startup.inlet_m3-b.startup.inlet_m3));
+  const impulse = signed(1000*(a.startup.impulse_x_ns-b.startup.impulse_x_ns));
+  return `Using the interval mean instead of the step start changes startup inflow by ${volume} mL, `
+       + `startup impulse by ${impulse} mN·s and hold drag by ${drag(a,b)} mN.`
+       + (series[2] ? ` Hold drag difference (Mean minus Abrupt) is ${drag(a,series[2])} mN.` : "");
+}
+
+function render() {
+  const grid = choose("grid",defaults.map(r=>r.edge),n=>n+"³",preferred.edge);
+  const atGrid = defaults.filter(r=>r.edge===Number(grid));
+  const method = choose("method",atGrid.map(r=>r.method),m=>methods[m],preferred.method);
+  const family = atGrid.filter(r=>r.method===method);
+  const steps = choose("steps",family.map(r=>r.times.length),n=>n,preferred.times.length);
+  const series = family.filter(r=>r.times.length===Number(steps))
+                       .sort((a,b)=>b.integrated-a.integrated || b.ramp-a.ramp);
+  const ramps = series.filter(r=>r.ramp);
+  const options = ["all"];
+  if (ramps.length===2) {
+    if (series.length===3) options.push("ramps");
+    options.push("delta");
+  }
+  const view = choose("view",options,v=>views[v],"all");
+  byId("view").disabled = options.length===1;
+  byId("hint").textContent = ramps.length===2 && view!=="delta" ?
+    " Choose Mean − start to inspect the difference between ramps." : "";
+  const visible = view==="all" ? series : ramps;
+  byId("legend").innerHTML = view==="delta" ? '<span class="difference">Mean − start</span>' :
+    visible.map(r=>`<span class="${styleOf(r)}">${nameOf(r)}</span>`).join("");
+  byId("protocol").textContent = ramps.length ?
+    `The ramp reaches target speed at ${ms(ramps[0].ramp)} ms. ` +
+    (ramps.some(r=>r.integrated) ? "Mean uses the average inlet speed over each interval. " : "") +
+    (ramps.some(r=>!r.integrated) ? "Start uses the speed at the beginning of each interval." : "") :
+    "The abrupt inlet starts at target speed after the initial projection.";
+  byId("selected").textContent = `${grid}³ · ${methods[method]} · ${steps} steps`;
+  redrawCharts.length=0;
+  byId("charts").replaceChildren();
+  byId("summary").replaceChildren();
+  byId("audit").replaceChildren();
+  for (const [key,title] of [["startup","Startup"],["hold","Hold"]]) {
+    chart(key,title,visible,view==="delta");
+    const fields = key==="hold" ? [...loads,...endpoint] : loads;
+    byId("summary").insertAdjacentHTML("beforeend",table(key,title,series,fields));
+    byId("audit").insertAdjacentHTML("beforeend",table(key,title,series,balance));
+  }
+  byId("comparison").textContent = comparison(series);
+}
+document.querySelectorAll("select").forEach(control=>control.onchange=render);
+render();
+</script>
+</html>

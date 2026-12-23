@@ -15,6 +15,8 @@ The [experimental planar calculation](voxel-planar-traction.md#open-bracket-at-1
 repeats this study. Keep the wall method fixed across a grid or
 timestep comparison. The resolution tool checks the exported columns
 and reports the mean effective distance used in y+.
+The [inlet startup comparison](voxel-inlet-startup.md) adds a ramp
+from rest and checks pressure, viscous load and momentum by interval.
 
 ## Grid sensitivity
 

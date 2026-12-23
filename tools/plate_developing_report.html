@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>Developing turbulent boundary layer · Rheon</title>
+<style>
+:root {
+  --ink:#132e3a;--quiet:#506571;--line:#d8e2e5;--a:#006d6e;--b:#aa460b;--ref:#60449c;
+  font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums;
+  background:#f3f6f6;color:var(--ink)
+}
+*{box-sizing:border-box}
+body,h1,h2,h3,p,dd,dl{margin:0}
+header{background:#102d39;color:white}
+main,nav{max-width:1260px;padding:0 28px;margin:auto}
+nav,.line,.brand,.legend{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap}
+nav{min-height:54px;padding-block:11px}
+.brand{font-size:20px;font-weight:720;letter-spacing:-.04em;margin-right:auto;gap:10px}
+.brand span{font:650 12px system-ui;color:#bfdae1;border-left:1px solid #668593;padding-left:12px;text-transform:uppercase;letter-spacing:.1em}
+a{color:var(--a);text-underline-offset:4px}
+nav a{color:#e0f1f5;text-decoration:none;font-size:14px}
+a:hover{text-decoration:underline}
+h1{font-size:clamp(26px,3.5vw,37px);line-height:1.15;letter-spacing:-.04em;margin:22px 0 6px}
+h2{font-size:19px;letter-spacing:-.02em}
+h3{font-size:15px}
+p,footer,dt{color:var(--quiet)}
+p{margin-top:5px}
+.small,footer,dt,.legend,summary{font-size:13px}
+label,button,select,summary{font-weight:630}
+select,button{font:600 14px system-ui;cursor:pointer;padding:8px 10px;min-width:0;max-width:100%;border:1px solid #adbfc6;border-radius:7px;color:var(--ink);background:white}
+select:hover,button:hover{border-color:var(--a)}
+:is(button,select,summary,a,.scroll):focus-visible{outline:3px solid #1786ce;outline-offset:2px}
+.filters{display:grid;grid-template-columns:1.15fr .75fr 1.4fr auto;gap:14px;align-items:end;margin:17px 0}
+.filters label{display:grid;gap:5px;font-size:13px;min-width:0}
+.filters button{background:#1c4352;color:white;border-color:#1c4352}
+.filters button:hover{background:#006d6e}
+#compare{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:14px}
+#compare button{font-size:13px;color:var(--a);background:transparent;padding:5px 10px}
+#compare button:hover{background:#e0f2ef}
+#compare:empty{display:none}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+section,article{min-width:0;overflow-wrap:anywhere;background:white;padding:16px 19px;border:1px solid var(--line);border-radius:11px;margin-bottom:16px}
+.a{--c:var(--a)}
+.b{--c:var(--b)}
+article{border-top:3px solid var(--c);padding-top:12px}
+.line{justify-content:space-between}
+article label{display:flex;align-items:center;gap:10px;color:var(--c)}
+article select{flex:1}
+.setup{font-size:13px;margin:9px 0}
+dl{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;border-top:1px solid var(--line);padding:10px 0 5px}
+dd{font-weight:690;color:var(--c);letter-spacing:-.04em;line-height:1.3;font-size:clamp(20px,2vw,25px)}
+.legend{font-weight:650;margin:12px 0 0;gap:4px 14px;overflow-wrap:anywhere}
+.legend span{min-width:0;color:var(--c)}
+.legend span:before{content:"";display:inline-block;width:20px;border-top:3px solid;vertical-align:middle;margin-right:6px}
+.legend .b:before{border-top-style:dashed}
+.legend .ref{--c:var(--ref)}
+.legend .ref:before{width:7px;height:7px;transform:rotate(45deg);border:2px solid;margin:-2px 8px 0 2px}
+.plot{width:100%;min-height:254px;color:var(--quiet)}
+.plot svg{display:block;width:100%;font:12px system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.plot text{fill:currentColor}
+.plot p{padding:76px 12px;text-align:center}
+summary{cursor:pointer;color:var(--a)}
+details{margin-top:13px}
+.scroll{overflow:auto;max-height:450px;margin-top:10px}
+table{border-collapse:collapse;font-size:13px;white-space:nowrap;width:100%}
+th,td{text-align:right;padding:7px 9px;border-bottom:1px solid var(--line)}
+thead th{position:sticky;top:0;background:#edf3f5;color:#385765;font-size:12px;z-index:1}
+th:first-child,td:first-child{text-align:left}
+tbody th{position:sticky;left:0;background:#fff}
+thead th:first-child{left:0;z-index:2}
+tr.a,tr.a th{background:#e9f6f4}
+tr.b,tr.b th{background:#fff2e9}
+tbody tr:hover,tbody tr:hover th{background:#eef2ff}
+td button{padding:3px 7px;font-size:12px;margin:0 2px;color:var(--c)}
+td button[aria-pressed=true]{background:var(--c);border-color:var(--c);color:white}
+caption{text-align:left;font-weight:650;margin-bottom:6px}
+.note{background:#fff2d7;color:#774507;padding:9px 12px;border-radius:6px;margin-top:12px}
+.method{display:grid;gap:14px 24px;grid-template-columns:repeat(2,minmax(0,1fr));margin-top:12px;font-size:14px}
+footer{padding-bottom:26px}
+[hidden]{display:none}
+@media(max-width:1000px){
+  dl{grid-template-columns:repeat(2,1fr)}
+  .filters{grid-template-columns:1fr 1fr}
+}
+@media(max-width:780px){
+  main,nav{padding-inline:14px}
+  .pair,.method{grid-template-columns:1fr}
+  .pair{gap:0}
+  section,article{padding:14px}
+  .brand{width:100%}
+  .line select{flex:1 0 170px}
+}
+@media(max-width:500px){
+  .filters{grid-template-columns:1fr auto;gap:10px 6px}
+  .filters select,.filters button{font-size:13px;padding-inline:6px}
+  .filters button{padding-inline:14px}
+}
+@media(max-width:360px){.filters{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+<nav aria-label="Study sections">
+  <div class="brand">
+    <svg width="33" height="22" viewBox="0 0 33 22" aria-hidden="true" fill="none" stroke="#79e1d0" stroke-width="2.4" stroke-linecap="round">
+      <path d="M2 5 C14 5 13 2 31 2 M2 12 C14 12 13 7 31 7 M2 17 C14 17 13 12 31 12"/><path stroke="white" d="M2 21H31"/>
+    </svg>Rheon <span>Flow studies</span>
+  </div>
+  <a href="#cases">All cases</a><a href="#balances">Balances</a><a href="#method">Method &amp; sources</a>
+</nav>
+</header>
+<main>
+<h1>Developing turbulent boundary layer</h1>
+<p>Compare two SST runs over a smooth flat plate. The inlet uses KTH direct numerical simulation (DNS) at Reθ 677.452. Downstream distances are estimates.</p>
+<noscript>Enable JavaScript to compare the embedded study data.</noscript>
+<p id="error" role="alert"></p>
+<div id="study" hidden>
+  <div class="filters">
+    <label>Downstream DNS station<select id="station"></select></label>
+    <label>Time<select id="time"></select></label>
+    <label>Spacing estimate<select id="methodChoice">
+      <option value="edge">Continuity · top velocity</option>
+      <option value="momentum">Momentum · skin friction</option>
+    </select></label>
+    <button id="reset">Reset</button>
+  </div>
+  <div id="compare" role="group" aria-label="Suggested comparisons"></div>
+  <div class="pair">
+    <article class="a"><label>Run A<select id="a"></select></label><div id="info-a" role="status"></div></article>
+    <article class="b"><label>Run B<select id="b"></select></label><div id="info-b" role="status"></div></article>
+  </div>
+  <div class="pair">
+    <section>
+      <div class="line"><h2>Along the plate</h2>
+        <select id="trend" aria-label="Streamwise quantity">
+          <option value="cf">Skin friction · Cf × 10³</option>
+          <option value="re_theta">Momentum thickness · Reθ</option>
+          <option value="u_top">Top cell U · m/s</option>
+          <option value="v_top">Top cell V · mm/s</option>
+          <option value="p_top">Top modified pressure · Pa</option>
+        </select>
+      </div>
+      <div class="legend"></div>
+      <div class="plot" id="along"></div>
+      <p class="small" id="alongNote"></p>
+      <details><summary>Streamwise samples</summary><div id="streamTable"></div></details>
+    </section>
+    <section>
+      <div class="line"><h2>Wall profile</h2>
+        <select id="field" aria-label="Profile quantity">
+          <option value="u">Streamwise velocity · m/s</option>
+          <option value="k">Turbulent energy · m²/s²</option>
+          <option value="v">Wall-normal velocity · mm/s</option>
+          <option value="du">U − DNS · m/s</option>
+          <option value="dk">k − DNS · m²/s²</option>
+          <option value="dv">V − DNS · mm/s</option>
+        </select>
+      </div>
+      <div class="legend"></div>
+      <div class="plot" id="profile"></div>
+      <p class="small">Each DNS point uses that run’s cell layer. Curves cover the full domain height. RMS errors use only centres inside the DNS boundary layer.</p>
+      <details><summary>Velocity and energy samples</summary><div id="profileTable"></div></details>
+    </section>
+  </div>
+  <section id="cases">
+    <div class="line"><h2>All cases</h2><strong id="selection" class="small"></strong></div>
+    <p class="small">Choose A or B to send a case to the plots. Bias is signed. Sampling shows how much the grid alone shifts DNS skin friction.</p>
+    <div id="caseTable"></div>
+    <details><summary>Published DNS, grid sampling and matched thickness</summary>
+      <p class="small">The final columns use the position where the simulation reaches the sampled DNS Reθ. A dash means the crossing is absent or ambiguous.</p>
+      <div id="crossings"></div>
+    </details>
+  </section>
+  <section id="balances">
+    <h2>Momentum balance</h2>
+    <p class="small">Over the preceding 0.5 s, residuals are percentages of the absolute wall impulse. The discrete balance uses the solver’s face fluxes and accounts for the prescribed inlet. The physical balance uses transport across the domain boundary.</p>
+    <div id="audit"></div>
+    <details><summary>Outlet reversal and transverse velocity at the snapshot</summary>
+      <p class="small">The RMS jump measures differences between adjacent top face velocities over x = 0.25–0.75 m. Negative U in the lowest outlet panel means reverse flow. The rate sums reverse flow using the spanwise mean in each panel.</p>
+      <div id="outlet"></div>
+    </details>
+  </section>
+</div>
+<section id="method">
+  <h2>Method &amp; limits</h2>
+  <p class="note"><strong>Check for oscillations.</strong> Interpolating between columns can cancel alternating wall-normal velocities. A small V RMS error at a station can hide this pattern. Select “Top cell V” under Along the plate to inspect each column directly.</p>
+  <div class="method">
+    <div><h3>Estimated distance from the inlet</h3>
+      <p>KTH publishes thicknesses without streamwise coordinates. Continuity relates displacement thickness growth to the top velocity, dδ*/dx = V<sub>top</sub>/U∞, at constant U∞ and fixed height. The alternate momentum estimate uses dθ/dx ≈ Cf/2 and shares the target wall shear. Their difference measures sensitivity, with no formal uncertainty bound.</p>
+    </div>
+    <div><h3>Friction and growth</h3>
+      <p>Skin friction Cf = 2τ<sub>w</sub>/(ρU∞²). Friction bias compares with published DNS. The growth comparison uses the change in momentum thickness Reynolds number Reθ = U∞θ/ν from the inlet, with DNS sampled over the same finite grid. Positive bias means the simulation is high.</p>
+    </div>
+    <div><h3>Wall-normal profiles</h3>
+      <p>U∞ = 1 m/s. Distances y⁺ use the DNS friction speed. Each percentage error divides the root mean square (RMS) of the difference by the RMS of that DNS field over cell centres at y ≤ δ₉₉. The k–ω SST model predicts turbulent kinetic energy k. DNS k comes from three velocity fluctuation components.</p>
+    </div>
+    <div><h3>Scope of the comparison</h3>
+      <p>These are snapshots of a prescribed turbulent inlet developing on a smooth plate. The inlet estimate ω = ε/(0.09k) inherits uncertainty in DNS dissipation. Check sensitivity to grid, time, domain and inlet turbulence. The results alone cannot establish steady convergence or predict transition, separation or loads on a CAD part.</p>
+    </div>
+  </div>
+</section>
+<footer>P. Schlatter &amp; R. Örlü, <a href="https://doi.org/10.1017/S0022112010003113">Journal of Fluid Mechanics 659 (2010), 116–126</a> · <a href="https://www.mech.kth.se/~pschlatt/DATA/">KTH boundary layer data, 2012 update</a> · <a href="https://www.mech.kth.se/~pschlatt/DATA/bud_0670_dns_k.prof">Inlet energy budget</a>, Li &amp; Schlatter (2011)</footer>
+</main>
+<script type="application/json" id="data">__DEVELOPING_PLATE__</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("data").textContent);
+const unique = values => [...new Set(values)];
+const names = unique(data.map(s=>s.case));
+const times = unique(data.map(s=>s.time)).sort((a,b)=>a-b);
+const allStations = data.flatMap(s=>s.stations);
+const stations = unique(allStations.map(s=>s.station)).sort((a,b)=>a-b);
+const colors = {a:"#006d6e",b:"#aa460b",ref:"#60449c"};
+const number = (x,n=2) => x==null ? "—" : x.toFixed(n).replace("-","−");
+const pct = x => x==null ? "—" : number(x)+"%";
+const short = x => x===0 ? "0" : String(+x.toPrecision(4)).replace("-","−");
+const modes = {
+  profile:"Centered · profiled inlet",flat:"Centered · uniform inlet k and ω",
+  flush:"Centered · uniform initial k and ω",normal:"Centered · zero inlet V",
+  donor:"Donor-cell advection",limited:"Limited linear momentum advection"
+};
+function element(tag,text="",cls=""){
+  const item=document.createElement(tag);
+  item.textContent=text;
+  item.className=cls;
+  return item;
+}
+function options(id,values,label=String){
+  $(id).replaceChildren(...values.map(v=>new Option(label(v),String(v))));
+}
+function info({id,sample:s,point:p}){
+  const host=$("info-"+id);
+  host.replaceChildren();
+  if(!s){
+    const last=data.filter(row=>row.case===$(id).value).at(-1).time;
+    host.append(element("p","No snapshot at this time. This run ends at "+last+" s.","note"));
+    return;
+  }
+  const factors=s.k_scale===1 && s.omega_scale===1 ? "" : " · k ×"+s.k_scale+" · ω ×"+s.omega_scale;
+  host.append(element("p",s.nx+" × "+s.ny+" × 4 · Δy "+short(s.height*1000/s.ny)+" mm · "+s.length+" m long · Δt ≤ "+short(s.dt_max*1000)+" ms · "+modes[s.mode]+factors,"setup"));
+  if(!p){host.append(element("p","No sample for this station and spacing estimate.","note"));return}
+  const metrics=element("dl");
+  for(const [label,v] of [["Cf bias",p.cf_bias_pct],["Growth bias",p.growth_bias_pct],["U RMS error",p.u_rms_pct],["k RMS error",p.k_rms_pct]]){
+    const item=element("div");
+    item.append(element("dt",label),element("dd",pct(v)));
+    metrics.append(item);
+  }
+  host.append(metrics,
+    element("p","At x = "+number(p.x,4)+" m · Cf "+number(p.cf,6)+" · Reθ "+number(p.re_theta,1)+" · First y⁺ "+number(p.y_plus),"small"),
+    element("p","DNS Cf "+number(p.cf_dns,6)+" · Sampled on this grid "+number(p.cf_ref,6)+" ("+pct(p.cf_sampling_pct)+")","small"));
+}
+
+function svg(tag,attrs,text=""){
+  const node=document.createElementNS("http://www.w3.org/2000/svg",tag);
+  for(const [k,v] of Object.entries(attrs)) node.setAttribute(k,v);
+  node.textContent=text;
+  return node;
+}
+function ticks(lo,hi,count){
+  const rough=(hi-lo)/count;
+  const unit=10**Math.floor(Math.log10(rough));
+  const step=[1,2,2.5,5,10].find(n=>n*unit>=rough)*unit;
+  const first=Math.ceil(lo/step),last=Math.floor(hi/step);
+  return Array.from({length:last-first+1},(_,i)=>(first+i)*step);
+}
+function tickLabel(value){
+  const rounded=+value.toPrecision(9);
+  const label=rounded!==0 && Math.abs(rounded)<1e-4 ? rounded.toExponential() : String(rounded);
+  return label.replaceAll("-","−");
+}
+function graph(id,curves,refs,guides,label){
+  const host=$(id),log=id==="profile";
+  const legend=host.previousElementSibling;
+  legend.replaceChildren(...curves.map(c=>element("span",c.id.toUpperCase()+" · "+c.name,c.id)));
+  if(refs.length) legend.append(element("span",log?"Sampled DNS":"Published DNS","ref"));
+  if(!curves.length){host.replaceChildren(element("p","No samples for this selection."));return}
+  const points=curves.flatMap(c=>c.points).concat(refs);
+  const xs=points.map(([x])=>log?Math.log10(x):x), ys=points.map(([,y])=>y);
+  const dx=Math.max(...xs)-Math.min(...xs)||1,dy=Math.max(...ys)-Math.min(...ys)||1;
+  const xmin=log?Math.min(...xs)-dx*.04:0,xmax=Math.max(...xs)+dx*.05;
+  const ymin=Math.min(...ys)-dy*.06,ymax=Math.max(...ys)+dy*.06;
+  const yticks=ticks(ymin,ymax,5);
+  const left=Math.max(46,...yticks.map(y=>tickLabel(y).length*8+9));
+  const right=host.clientWidth-16,top=14,bottom=201;
+  const X=x=>left+((log?Math.log10(x):x)-xmin)/(xmax-xmin)*(right-left);
+  const Y=y=>bottom-(y-ymin)/(ymax-ymin)*(bottom-top);
+  const plot=svg("svg",{height:254,role:"img","aria-label":label+". Data in the sample table below."});
+  const line=(x1,y1,x2,y2,stroke,dash="")=>plot.append(svg("line",{x1,y1,x2,y2,stroke,"stroke-dasharray":dash}));
+  for(const y of yticks){
+    line(left,Y(y),right,Y(y),y===0?"#92aab1":"#dce5e8");
+    plot.append(svg("text",{x:left-7,y:Y(y)+4,"text-anchor":"end"},tickLabel(y)));
+  }
+  line(left,bottom,right,bottom,"#9aadb5");
+  const xticks=[];
+  if(log){
+    for(let exp=Math.floor(xmin);exp<=Math.ceil(xmax);exp++)
+      for(const n of [1,2,5]) xticks.push(n*10**exp);
+  }else xticks.push(...ticks(xmin,xmax,Math.max(2,Math.floor((right-left)/60))));
+  let previous=-Infinity;
+  for(const x of xticks){
+    const pos=X(x);
+    if(pos<left || pos>right || pos-previous<38) continue;
+    previous=pos;
+    line(pos,bottom,pos,bottom+5,"#9aadb5");
+    plot.append(svg("text",{x:pos,y:bottom+20,"text-anchor":"middle"},short(x)));
+  }
+  plot.append(svg("text",{x:(right+left)/2,y:246,"text-anchor":"middle"},log?"DNS y⁺ · log scale":"Distance from inlet · m"));
+  for(const x of unique(guides)) line(X(x),top,X(x),bottom,colors.ref,"3 4");
+  for(const c of curves){
+    const path=c.points.map(([x,y])=>X(x)+","+Y(y)).join(" ");
+    plot.append(svg("polyline",{points:path,fill:"none",stroke:colors[c.id],"stroke-width":2.3,"stroke-dasharray":c.id==="b"?"7 4":"", "stroke-linejoin":"round"}));
+  }
+  for(const [x,y] of refs){
+    const r=log?2.1:3.8;
+    plot.append(svg("rect",{x:-r,y:-r,width:r*2,height:r*2,fill:"white",stroke:colors.ref,"stroke-width":1.5,transform:"translate("+X(x)+" "+Y(y)+") rotate(45)"}));
+  }
+  host.replaceChildren(plot);
+}
+function plots(runs){
+  const trend=$("trend").value, field=$("field").value, component=field.slice(-1);
+  const isError=field.length===2, factor=component==="v"?1000:1;
+  const scale=trend==="cf" || trend==="v_top" ? 1000 : 1;
+  const along=[],profiles=[],published=[],sampled=[],guides=[];
+  for(const {id,name,sample:s,point:p} of runs){
+    if(!s) continue;
+    along.push({id,name,points:s.stream.map(r=>[r.x,scale*r[trend]])});
+    if(trend==="cf" || trend==="re_theta"){
+      for(const ref of s.stations.filter(r=>r.method===$("methodChoice").value)){
+        published.push([ref.x,scale*ref[trend+"_dns"]]);
+      }
+    }
+    if(!p) continue;
+    guides.push(p.x);
+    const points=[];
+    for(const r of p.profile){
+      const reference=r[component+"_ref"];
+      points.push([r.y_plus,factor*(r[component]-(isError?reference:0))]);
+      if(!isError) sampled.push([r.y_plus,factor*reference]);
+    }
+    profiles.push({id,name,points});
+  }
+  graph("along",along,published,guides,$("trend").selectedOptions[0].text+" along the plate");
+  graph("profile",profiles,sampled,[],$("field").selectedOptions[0].text+" against DNS y plus");
+  const guide=guides.length?"The vertical guide marks the selected distance. ":"No selected station on these curves. ";
+  const top=trend==="v_top"?"V is the wall-normal velocity at each uppermost cell centre. Look for alternating high and low values in neighbouring columns.":"Top cells show the outer flow in the simulation.";
+  $("alongNote").textContent=guide+(published.length?"Diamonds show DNS at the estimated station positions.":top);
+}
+
+function table(host,caption,headers,rows){
+  const box=element("div","","scroll");
+  box.tabIndex=0;
+  box.setAttribute("role","region");
+  box.setAttribute("aria-label",caption);
+  const t=element("table");
+  t.createCaption().textContent=caption;
+  const header=t.createTHead().insertRow(),body=t.createTBody();
+  for(const label of headers) header.append(element("th",label));
+  for(const [cls,values] of rows){
+    const tr=body.insertRow();
+    tr.className=cls;
+    values.forEach((value,i)=>{
+      const cell=element(i===0?"th":"td");
+      if(i===0) cell.scope="row";
+      cell.append(value);
+      tr.append(cell);
+    });
+  }
+  box.append(t);
+  $(host).append(box);
+}
+function choices(name,index){
+  const controls=element("span");
+  for(const id of ["a","b"]){
+    const button=element("button",id.toUpperCase(),id);
+    button.id=id+"-"+index;
+    button.setAttribute("aria-label","Use "+name+" as run "+id.toUpperCase());
+    button.setAttribute("aria-pressed",String($(id).value===name));
+    button.onclick=()=>{
+      $(id).value=name;
+      draw();
+      $(button.id).focus({preventScroll:true});
+      $(button.id).scrollIntoView({block:"nearest",inline:"nearest"});
+    };
+    controls.append(button);
+  }
+  return controls;
+}
+function overview(available){
+  const cases=[],crossings=[],audit=[],outlet=[];
+  for(const [i,{sample:s,point:p}] of available.entries()){
+    const cls=s.case===$("a").value?"a":s.case===$("b").value?"b":"";
+    const grid=s.nx+" × "+s.ny;
+    cases.push([cls,[s.case,choices(s.case,i),grid,number(p?.x,4),number(p?.cf,6),pct(p?.cf_bias_pct),pct(p?.cf_sampling_pct),pct(p?.growth_bias_pct),pct(p?.u_rms_pct),pct(p?.k_rms_pct),pct(p?.v_rms_pct),number(p?.y_plus)]]);
+    crossings.push([cls,[s.case,number(p?.cf_dns,6),number(p?.cf_ref,6),number(p?.re_theta_dns),number(p?.re_theta_ref),number(p?.re_theta_in),number(p?.re_theta),p?.match_count??"—",number(p?.match_x,4),number(p?.match_cf,6),pct(p?.match_cf_bias_pct)]]);
+    outlet.push([cls,[s.case,s.top_face_v_jump_rms==null?"—":short(1000*s.top_face_v_jump_rms),short(1000*s.outlet_u_first),short(s.outlet_backflow_m3_s)]]);
+    audit.push([cls,[s.case,s.interval_steps,s.retries,short(s.courant),short(s.div_max),short(s.residual_fraction*100)+"%",short(s.closure_fraction*100)+"%"]]);
+  }
+  for(const host of ["caseTable","crossings","audit","outlet"]) $(host).replaceChildren();
+  table("caseTable","At the estimated distance",["Case","Plot","Grid x × y","x (m)","Cf","Cf bias","Sampling","Growth bias","U RMS","k RMS","V RMS","First y⁺"],cases);
+  table("crossings","Comparison at matched Reθ",["Case","Cf DNS","Cf sampled","Reθ DNS","Reθ sampled","Reθ inlet","Reθ run","Crossings","Match x (m)","Match Cf","Match bias"],crossings);
+  table("outlet","At "+$("time").value+" s",["Case","RMS jump in V (mm/s)","Lowest outlet U (mm/s)","Reverse rate (m³/s)"],outlet);
+  table("audit","Interval ending at "+$("time").value+" s",["Case","Steps","Retries","Peak Courant","Max |∇·u| (s⁻¹)","Physical residual","Discrete residual"],audit);
+}
+function samples(runs){
+  $("streamTable").replaceChildren();
+  $("profileTable").replaceChildren();
+  for(const {id,name,sample:s,point:p} of runs){
+    const label=id.toUpperCase()+" · "+name;
+    if(s) table("streamTable",label,["x (m)","Reθ","Cf","Top U (m/s)","Top V (mm/s)","Top p (Pa)"],s.stream.map(r=>["",[number(r.x,5),number(r.re_theta),number(r.cf,7),number(r.u_top,6),short(1000*r.v_top),short(r.p_top)]]));
+    if(p) table("profileTable",label+" · m/s and m²/s²",["y (mm)","y⁺","U","U DNS","V","V DNS","k","k DNS"],p.profile.map(r=>["",[number(1000*r.y,4),number(r.y_plus),number(r.u,5),number(r.u_ref,5),short(r.v),short(r.v_ref),short(r.k),short(r.k_ref)]]));
+  }
+}
+function selected(){
+  return data.filter(s=>s.time===+$("time").value).map(sample=>({
+    sample,point:sample.stations.find(p=>p.station===+$("station").value && p.method===$("methodChoice").value)
+  }));
+}
+function pair(available){
+  return ["a","b"].map(id=>{
+    const name=$(id).value;
+    return {id,name,...available.find(d=>d.sample.case===name)};
+  });
+}
+function draw(){
+  const available=selected(),runs=pair(available);
+  $("selection").textContent=["station","time","methodChoice"].map(id=>$(id).selectedOptions[0].text).join(" · ");
+  runs.forEach(info);
+  plots(runs);
+  overview(available);
+  samples(runs);
+}
+function reset(){
+  // Use the latest common comparison up to 2 s, before extended controls.
+  const common=times.filter(t=>t<=2 && data.filter(s=>s.time===t && s.stations.length).length===names.length);
+  const last=common.at(-1)??allStations[0].time;
+  const points=allStations.filter(p=>p.time===last);
+  const first=Math.min(...points.map(p=>p.station));
+  $("time").value=String(last);
+  $("station").value=String(first);
+  $("methodChoice").value=points.some(p=>p.station===first && p.method==="edge")?"edge":"momentum";
+  const choices=selected().filter(d=>d.point).map(d=>d.sample.case);
+  $("a").value=choices.includes("base")?"base":choices[0];
+  const remaining=choices.filter(n=>n!==$("a").value);
+  $("b").value=remaining.includes("fine")?"fine":remaining[0]||choices[0];
+  for(const id of ["trend","field"]) $(id).selectedIndex=0;
+  draw();
+}
+try{
+  for(const id of ["a","b"]) options(id,names);
+  options("time",times,v=>{
+    const count=data.filter(s=>s.time===v).length;
+    return v.toFixed(1)+" s"+(count<names.length?" · "+count+"/"+names.length:"");
+  });
+  options("station",stations,v=>"Reθ "+allStations.find(s=>s.station===v).re_theta_dns);
+  for(const id of ["station","time","methodChoice","a","b"]) $(id).onchange=draw;
+  for(const id of ["trend","field"]) $(id).onchange=()=>plots(pair(selected()));
+  $("time").onchange=()=>{
+    const available=selected();
+    if(available.length && pair(available).every(run=>!run.sample)) $("a").value=available[0].sample.case;
+    draw();
+  };
+  for(const [title,a,b,field,trend] of [
+    ["Refine the grid at a fixed time step","fixed40","fixed96","du","cf"],
+    ["Change the turbulence at the inlet","flat","base","k","re_theta"],
+    ["Inspect outlet oscillations","base","limited","v","v_top"],
+    ["Move the outlet","short","long","v","v_top"]
+  ]){
+    if(![a,b].every(name=>data.some(s=>s.case===name && s.time===2))) continue;
+    const button=element("button",title);
+    button.onclick=()=>{
+      $("time").value="2";
+      $("a").value=a;
+      $("b").value=b;
+      $("trend").value=trend;
+      $("field").value=field;
+      draw();
+    };
+    $("compare").append(button);
+  }
+  $("reset").onclick=reset;
+  $("study").hidden=false;
+  reset();
+  window.addEventListener("resize",()=>plots(pair(selected())));
+}catch(error){
+  $("study").hidden=true;
+  $("error").textContent="Could not display the embedded study. "+error.message;
+}
+</script>
+</body>
+</html>

@@ -1,15 +1,23 @@
 //! Filled, incompressible two-material MAC evolution with solid, open, and
 //! matched periodic domain faces.
+mod acceleration;
 mod boundary;
 mod capillarity;
 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
 mod cuda_pressure;
 mod flux_tree;
+mod inlet;
+pub mod layered;
 mod pressure;
+mod pressure_work;
 mod solid_load;
 mod solid_motion;
+mod span;
+pub mod sst_column;
+pub use sst_column::ChannelForcing;
 mod state;
 mod step;
+mod stokes;
 mod thermal;
 mod transport;
 mod viscosity;
@@ -19,25 +27,35 @@ pub use boundary::{Inflow, NoSlipWalls, OpenBoundaries, OpenFace};
 pub use capillarity::WallContactAngles;
 pub(crate) use pressure::multigrid_reference;
 pub use pressure::{
-    MaterialProjectionWorkspace, PressureBackend, ProjectedVelocity, ProjectionReport,
+    CutPressureWeights, MaterialProjectionWorkspace, PressureBackend, ProjectedVelocity,
+    ProjectionReport,
 };
-pub use solid_load::{ForceTorque, SolidLoad};
+pub use pressure_work::{CutHydrostaticWork, CutPressureWork};
+pub use solid_load::{CutPressureBalance, CutPressureForces, CutWallLoad, ForceTorque, SolidLoad};
 pub use solid_motion::{SolidFrame, SolidMotion, TranslationReport};
 pub use state::{MaterialPair, MaterialProperties, VoxelMaterialError, VoxelMaterialState};
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+pub use step::resident::{ChannelPlane, ResidentChannel, ResidentStep};
 pub use step::{
-    AdaptiveCutCells, AdaptiveStepReport, RefinedCutCells, RefinedStepReport, SubfacePressure,
-    TemporalDifference, TemporalTolerance, VoxelConstituents, VoxelMaterialConfig,
+    AdaptiveCutCells, AdaptiveStepReport, AlignedWallLoad, BackwardStep, CutPressureResponse,
+    CutWallWork, ForcedCutReport, ForcedCutSimulation, GeometricTank, MatchedPressure,
+    MomentTransfer, NormalPressure, OpenMomentum, OpenSstSimulation, OscillatingInlet,
+    RefinedCutCells, RefinedEnergy, RefinedEnergyStage, RefinedOpenMomentum, RefinedStepReport,
+    SubfacePressure, TemporalDifference, TemporalTolerance, VoxelConstituents, VoxelMaterialConfig,
     VoxelMaterialPhysics, VoxelMaterialSimulation, VoxelMaterialStage, VoxelMaterialStepReport,
     WallBlock,
 };
+pub use stokes::{CutStokesReport, CutStokesSimulation};
 pub use thermal::{OpenHeat, ThermalConfig, ThermalInput, ThermalReport};
 pub(crate) use transport::BinaryDiffusion;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use transport::cut_phase_volumes;
 pub use transport::{MomentumTransport, OpenExchange, TransportReport};
 pub use viscosity::{
-    CubicWallShear, CutWallCubicEstimate, CutWallEstimate, CutWallShear, CutWallYPlus,
-    InterfaceViscosity, ViscosityReport,
+    ChannelEddyViscosity, ChannelSstBalance, ChannelSstReport, CubicWallShear,
+    CutWallCubicEstimate, CutWallEstimate, CutWallShear, CutWallYPlus, InterfaceViscosity,
+    SstBoundaries, SstInflow, SstProduction, ViscosityReport, WallSourceResponse,
+    WallStripFootprint, WallStripRegion, sst,
 };
 pub use wall_units::{CutWallStencil, CutWallUnits, WallDistances};
 
@@ -105,6 +123,23 @@ pub(crate) fn check_limit(required: usize, limit: usize) -> Result<(), VoxelMate
         Err(VoxelMaterialError::BufferLimit { required, limit })
     } else {
         Ok(())
+    }
+}
+
+// Use only for linear quantities that can retain gradual underflow.
+// Keep geometry, masses and relative error bounds on the stricter path.
+fn finite(x: f64) -> Result<f64, VoxelMaterialError> {
+    x.is_finite()
+        .then_some(x)
+        .ok_or(VoxelMaterialError::ArithmeticFailure)
+}
+
+fn finite_product(a: f64, b: f64) -> Result<f64, VoxelMaterialError> {
+    let value = finite(a * b)?;
+    if value == 0. && a != 0. && b != 0. {
+        Err(VoxelMaterialError::ArithmeticFailure)
+    } else {
+        Ok(value)
     }
 }
 

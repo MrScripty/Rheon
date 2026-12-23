@@ -1,9 +1,10 @@
 //! Advance one or two momentum fields from their frozen mass fluxes.
 //! Every stage consumes a complete source and writes a separate destination.
 //! Corrections to that destination enter the next RK stage on both devices.
+use super::InterfaceAdvection;
 use super::{
-    MomentumFluxes, MomentumStage, MomentumWork, TransportReport, VoxelMaterialError as Error,
-    VoxelMaterialState as State, reflux,
+    CompositeImpulse, MomentumFluxes, MomentumStage, MomentumWork, TransportReport,
+    VoxelMaterialError as Error, VoxelMaterialState as State, reflux,
 };
 use crate::voxel_material::WallBlock;
 
@@ -89,9 +90,32 @@ impl TransportStep<'_> {
     pub(in crate::voxel_material) fn finish(
         mut self,
         mut cancel: impl FnMut() -> bool,
+        mut impulse: Option<&mut super::DualImpulse>,
     ) -> Result<TransportReport, Error> {
+        let dt = self.dt;
         for index in 0..self.stages() {
-            self.advance(index)?;
+            let update = self.advance(index)?;
+            if let Some(impulse) = impulse.as_deref_mut() {
+                impulse.accumulate(&update, dt, &mut cancel)?;
+            }
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+        }
+        Ok(self.report)
+    }
+
+    pub(in crate::voxel_material) fn finish_region(
+        mut self,
+        block: WallBlock,
+        fine: bool,
+        mut cancel: impl FnMut() -> bool,
+        audit: &mut CompositeImpulse,
+    ) -> Result<TransportReport, Error> {
+        let dt = self.dt;
+        for index in 0..self.stages() {
+            let update = self.advance(index)?;
+            audit.region(&update, (!fine).then_some((block, false)), dt, &mut cancel)?;
             if cancel() {
                 return Err(Error::Cancelled);
             }
@@ -100,10 +124,22 @@ impl TransportStep<'_> {
     }
 
     pub(in crate::voxel_material) fn paired(
+        self,
+        fine: TransportStep<'_>,
+        block: WallBlock,
+        trace: InterfaceAdvection,
+        cancel: impl FnMut() -> bool,
+    ) -> Result<(TransportReport, TransportReport), Error> {
+        self.paired_audited(fine, block, trace, cancel, None)
+    }
+
+    pub(in crate::voxel_material) fn paired_audited(
         mut self,
         mut fine: TransportStep<'_>,
         block: WallBlock,
+        trace: InterfaceAdvection,
         mut cancel: impl FnMut() -> bool,
+        mut audit: Option<&mut CompositeImpulse>,
     ) -> Result<(TransportReport, TransportReport), Error> {
         debug_assert_eq!(self.stages(), fine.stages());
         debug_assert_eq!(self.dt, fine.dt);
@@ -114,7 +150,19 @@ impl TransportStep<'_> {
                 return Err(Error::Cancelled);
             }
             let fine_update = fine.advance(index)?;
-            reflux::couple(coarse_update, fine_update, block, dt, &mut cancel)?;
+            if let Some(ledger) = audit.as_deref_mut() {
+                ledger.region(&coarse_update, Some((block, true)), dt, &mut cancel)?;
+                ledger.region(&fine_update, None, dt, &mut cancel)?;
+            }
+            reflux::couple(
+                coarse_update,
+                fine_update,
+                block,
+                trace,
+                dt,
+                &mut cancel,
+                audit.as_deref_mut(),
+            )?;
             if cancel() {
                 return Err(Error::Cancelled);
             }

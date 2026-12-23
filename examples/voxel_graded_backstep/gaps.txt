@@ -1,0 +1,8 @@
+linear
+ledge --ledge 0.1 0.8
+roof --roof 0.1 0.8
+both --ledge 0.1 0.8 --roof 0.1 0.8
+ledge2 --ledge 0.2 0.9
+roof2 --roof 0.2 0.9
+both2 --ledge 0.2 0.9 --roof 0.2 0.9
+transfer --ledge 0.1 0.8 --roof 0.1 0.7390376458112408

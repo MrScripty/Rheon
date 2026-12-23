@@ -1,6 +1,9 @@
 //! Integrate each of the four pressure impulses using only published fields.
 use super::*;
 
+mod hydrostatic;
+mod moment;
+
 fn coupled(case: Setup, backend: PressureBackend) -> RefinedCutCells {
     let mut flow = scene(case, backend);
     flow.enable_two_way_with_pressure_passes(2, 2, 2);
@@ -213,6 +216,67 @@ fn joint_pressure_converges_on_stretched_cells() {
             let (m, v) = *before.get_or_insert((mean, variation));
             if count == 16 {
                 assert!(mean < 0.25 * m && variation < 0.25 * v, "{lengths:?}");
+            }
+        }
+    }
+}
+
+// A mean-only exterior cell cannot exert a differential normal force on
+// the four children. Under gravity the fine pressures still vary along
+// the interface, even for an exact affine hydrostatic pressure.
+#[test]
+fn adjoint_deviations_expose_hydrostatic_drift_at_a_refinement_boundary() {
+    let mut flow = scene(Setup::Hydrostatic, PressureBackend::Multigrid);
+    flow.enable_two_way_with_pressure_passes(2, 2, 8);
+    flow.enable_mass_adjoint_subface_pressure().unwrap();
+    let result = flow.step(DT, |_| false).unwrap();
+    let sub = result.subface_pressure.unwrap();
+    assert_eq!(sub.trace_work_j, 0.);
+    let mut covariance = 0.;
+    let mut peak = 0_f64;
+    let mut delivered = 0.;
+    for tile in tiles(&flow) {
+        for (p, i) in tile.fine_pressures.into_iter().zip(tile.fine_faces) {
+            let u = flow.fine().velocity(Axis::ALL[tile.normal])[i];
+            peak = peak.max(u.abs());
+            let w = u - tile.fine_speed;
+            // Initially at rest with a uniform body force. All changes
+            // of the velocity differences are pressure impulses.
+            delivered += 0.5 * RHO * flow.fine().geometry().cell_volume() * w * w;
+            covariance += tile.sign * DT * tile.area * (p - tile.fine) * w / 4.;
+        }
+    }
+    assert!(peak > 1e-6 && delivered > 1e-12);
+    close(sub.applied_work_j, delivered, 2e-17);
+    close(sub.residual_work_j, covariance - delivered, 2e-17);
+    assert!(result.interface_flux_error_m3_s < 1e-15);
+    eprintln!("hydrostatic interface peak={peak:.8e} m/s applied={delivered:.8e} J");
+}
+
+#[test]
+#[ignore = "pressure convergence on stretched cells, in release mode"]
+fn adjoint_pressure_converges_on_stretched_cells() {
+    for lengths in [[1.; 3], [1., 1., 0.2], [0.125, 1., 1.]] {
+        let mut first = None;
+        for passes in [1, 2, 4, 8, 16, 32] {
+            let mut flow = scaled_scene(Setup::Periodic, PressureBackend::Multigrid, lengths);
+            flow.enable_two_way_with_pressure_passes(2, 2, passes);
+            flow.enable_mass_adjoint_subface_pressure().unwrap();
+            let r = flow.step(DT, |_| false).unwrap();
+            assert_eq!(r.fine.dt, DT);
+            assert!(r.interface_flux_error_m3_s < 1e-15);
+            let mean = r.pressure_residual_rms_m_s.unwrap();
+            let sub = r.subface_pressure.unwrap();
+            let variation = sub.rms_m_s;
+            let work = r.pressure_work_residual_j.unwrap();
+            assert_eq!(sub.trace_work_j, 0.);
+            eprintln!(
+                "lengths={lengths:?} count={passes} mean={mean:.8e} variation={variation:.8e} work={work:.8e} trace={:.8e}",
+                sub.trace_work_j
+            );
+            let (m, v) = *first.get_or_insert((mean, variation));
+            if passes == 32 {
+                assert!(mean < m && variation < v, "{lengths:?}");
             }
         }
     }

@@ -1,4 +1,5 @@
 //! Match the accepted clock across bracket runs without bypassing stability limits.
+use super::bracket_traction::{STRIP_COLUMN, subdivisions};
 use std::{error::Error, fs::File, io::Read, path::Path};
 
 const LEGACY: &str = "step,time_s,dt_s,pressure_x_n,viscous_x_n,reaction_x_n,expanded";
@@ -90,18 +91,31 @@ fn parse(csv: &str, end: f64) -> Result<Vec<Interval>, Box<dyn Error>> {
         return Err("schedule exceeds 8 MiB".into());
     }
     let mut lines = csv.lines();
-    let header = match lines.next() {
-        Some(name @ (HEADER | LEGACY | OPEN)) => name,
+    let header_line = lines.next().ok_or("missing bracket history CSV header")?;
+    let (header, strips) = match (header_line, header_line.strip_suffix(STRIP_COLUMN)) {
+        (name @ (HEADER | LEGACY | OPEN), None) => (name, false),
+        (_, Some(name @ (HEADER | OPEN))) => (name, true),
         _ => return Err("expected a Rheon bracket history CSV header".into()),
     };
     let mut rows = Vec::new();
     let mut previous = 0.;
+    let mut split = None;
     for line in lines {
         if rows.len() == MAX_ROWS {
             return Err("schedule exceeds 32768 intervals".into());
         }
         let step = rows.len() + 1;
-        let interval = parse_row(line, step, previous, header)
+        let row = if strips {
+            let (row, value) = line.rsplit_once(',').ok_or("missing wall strip count")?;
+            let n = subdivisions(value).ok_or("invalid wall strip count")?;
+            if *split.get_or_insert(n) != n {
+                return Err("changing wall strip count in schedule".into());
+            }
+            row
+        } else {
+            line
+        };
+        let interval = parse_row(row, step, previous, header, strips)
             .ok_or_else(|| format!("invalid bracket schedule at step {step}"))?;
         previous = interval.time;
         rows.push(interval);
@@ -112,7 +126,13 @@ fn parse(csv: &str, end: f64) -> Result<Vec<Interval>, Box<dyn Error>> {
     Ok(rows)
 }
 
-fn parse_row(line: &str, step: usize, previous: f64, header: &str) -> Option<Interval> {
+fn parse_row(
+    line: &str,
+    step: usize,
+    previous: f64,
+    header: &str,
+    strips: bool,
+) -> Option<Interval> {
     let mut fields = line.split(',');
     if fields.next()?.parse::<usize>().ok()? != step {
         return None;
@@ -126,16 +146,21 @@ fn parse_row(line: &str, step: usize, previous: f64, header: &str) -> Option<Int
         return None;
     }
     let force = number(fields.next()?)? + number(fields.next()?)?;
+    let expanded = |flag: &str| match flag {
+        "0" => Some(false),
+        "1" if !strips => Some(true),
+        _ => None,
+    };
     if header == OPEN {
         let inlet = number(fields.next()?)?;
         let out = number(fields.next()?)?;
         let backflow = number(fields.next()?)?;
+        expanded(fields.next()?)?;
         if !force.is_finite()
             || inlet < 0.
             || out < 0.
             || backflow < 0.
             || !(inlet - (out - backflow)).is_finite()
-            || !matches!(fields.next()?, "0" | "1")
             || fields.next().is_some()
         {
             return None;
@@ -143,11 +168,7 @@ fn parse_row(line: &str, step: usize, previous: f64, header: &str) -> Option<Int
         return Some(Interval { time, dt });
     }
     let gap = force - number(fields.next()?)?;
-    let expanded = match fields.next()? {
-        "0" => false,
-        "1" => true,
-        _ => return None,
-    };
+    let expanded = expanded(fields.next()?)?;
     let jump = if header == HEADER {
         number(fields.next()?)?
     } else {
@@ -182,6 +203,28 @@ mod tests {
             run.check(1, end, 0.2).unwrap();
             assert!(run.check(1, end, 0.2_f64.next_down()).is_err());
             assert!(run.check(1, end.next_up(), 0.2).is_err());
+        }
+    }
+
+    #[test]
+    fn strip_clocks_require_a_constant_subdivision_count_and_no_growth() {
+        for (base, fields) in [(HEADER, "0,0,0"), (OPEN, "1,1,0,0")] {
+            let csv = format!(
+                "{base},wall_strips\n1,0.1,0.1,1,0,{fields},8\n2,0.30000000000000004,0.2,1,0,{fields},"
+            );
+            let end = 0.1 + 0.2;
+            let rows = parse(&format!("{csv}8"), end).unwrap();
+            assert_eq!(rows[1].dt, 0.2);
+            for last in ["", "1", "4", "33", "8,8", "invalid"] {
+                assert!(parse(&format!("{csv}{last}"), end).is_err());
+            }
+        }
+        for line in [
+            format!("{HEADER},wall_strips\n1,1,1,0,0,0,1,0,8"),
+            format!("{OPEN},wall_strips\n1,1,1,0,0,1,1,0,1,8"),
+            format!("{LEGACY},wall_strips\n1,1,1,0,0,0,0,8"),
+        ] {
+            assert!(parse(&line, 1.).is_err());
         }
     }
 

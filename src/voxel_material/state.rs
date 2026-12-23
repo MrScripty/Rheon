@@ -90,6 +90,18 @@ pub enum VoxelMaterialError {
     IncompatibleSolidGeometry,
     UnsupportedCutCellPhysics,
     UnsupportedPlanarTraction,
+    UnsupportedPrismTraction,
+    UnsupportedWallStrips,
+    InvalidWallStripDepth {
+        max_m: f64,
+    },
+    UnsupportedPressureResponse,
+    UnsupportedPressureBalance,
+    UnsupportedWallStripAudit,
+    InvalidInletRamp,
+    UnsupportedOpenMomentum,
+    UnsupportedPeriodicFlow,
+    UnsupportedDevelopedEnds,
     UnsupportedLocalTransport,
     UnsupportedIncrementalPressure,
     DisconnectedFluid,
@@ -163,6 +175,10 @@ pub enum VoxelMaterialError {
         number: f64,
     },
     InvalidSettings,
+    UnconvergedSstColumn {
+        iterations: usize,
+        relative_residual: f64,
+    },
     ClockOverflow,
 }
 impl fmt::Display for VoxelMaterialError {
@@ -207,9 +223,39 @@ impl fmt::Display for VoxelMaterialError {
                 f,
                 "the embedded geometry must match the simulation grid and is exclusive with a solid box"
             ),
+            Self::InvalidInletRamp => f.write_str(
+                "a positive finite inlet ramp duration can be set once on a fresh fixed simulation with a velocity inlet",
+            ),
+            Self::UnsupportedDevelopedEnds => f.write_str(
+                "developed ends require a fresh uncut single-fluid channel with either paired pressure planes or an SST X inlet and pressure outlet with no-slip Y walls and periodic Z",
+            ),
+            Self::UnsupportedOpenMomentum => f.write_str(
+                "open momentum audit is unavailable for this simulation",
+            ),
+            Self::UnsupportedPeriodicFlow => f.write_str(
+                "periodic flow requires an unforced, fully periodic single fluid with centered transport and no solid, heat or diffusion",
+            ),
+            Self::UnsupportedWallStripAudit => f.write_str(
+                "wall strip audit requires axis-aligned cut walls, wall strips and a pressure response, and can only be enabled once",
+            ),
+            Self::UnsupportedPressureBalance => f.write_str(
+                "pressure balance requires a stationary cut mesh with one pure fluid",
+            ),
+            Self::UnsupportedPressureResponse => f.write_str(
+                "pressure response requires a single open cut grid with a fixed pure fluid and a nonzero pressure force selection",
+            ),
+            Self::InvalidWallStripDepth { max_m } => write!(
+                f, "wall strip depth must be positive and at most {max_m} m to fit every selected column"
+            ),
+            Self::UnsupportedWallStrips => f.write_str(
+                "wall strips require 2 to 32 subdivisions and a fresh stationary single-phase cut grid with positive viscosity, matching reservoirs and eligible planes",
+            ),
             Self::UnsupportedPlanarTraction => {
                 f.write_str("planar wall traction requires a fresh stationary cut-cell simulation")
             }
+            Self::UnsupportedPrismTraction => f.write_str(
+                "prism aperture traction requires a fresh stationary periodic prism without wall strips",
+            ),
             Self::UnsupportedCutCellPhysics => {
                 write!(f, "cut cells require a fixed body and zero surface tension")
             }
@@ -324,6 +370,8 @@ impl fmt::Display for VoxelMaterialError {
                 f,
                 "two-material dt times stress spectral bound {number} exceeds one"
             ),
+            Self::UnconvergedSstColumn { iterations, relative_residual } => write!(f,
+                "SST column did not converge after {iterations} iterations (relative residual {relative_residual:e})"),
             Self::InvalidSettings => write!(
                 f,
                 "two-material settings must be finite with valid bounded pressure controls"
@@ -347,6 +395,13 @@ impl From<PressureError> for VoxelMaterialError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrismTraction {
+    Triangles,
+    TrianglesAndCorners,
+    Wedges,
+}
+
 /// Authoritative numerical lattice at rest. F=0 is occupied gas, not vacuum.
 /// Partial initial fractions are a numerical-fixture interface; the native
 /// authoring boundary will admit only exact Water/Air binary conversion.
@@ -356,10 +411,15 @@ pub struct VoxelMaterialState {
     solid: Option<crate::solid_mask::OccupiedSolid>,
     pub(crate) frame: Option<SolidFrame>,
     pub(crate) open: OpenBoundaries,
+    pub(super) inlet: Option<std::sync::Arc<super::inlet::Profile>>,
     // Artificial coarse/fine interfaces are internal, prescribed-flux
     // boundaries. Each marked axis has two such planes and a pure phase.
     pub(super) interface_phase: [Option<f64>; 3],
     pub(super) planar_wall_traction: bool,
+    pub(super) averaged_wall_traction: bool,
+    pub(super) prism_traction: Option<PrismTraction>,
+    pub(super) strips: Option<super::viscosity::Profiles>,
+    pub(super) developed_axis: Option<usize>,
     pub(crate) no_slip_walls: super::NoSlipWalls,
     pub(crate) materials: MaterialPair,
     pub(crate) liquid_fraction: Vec<f64>,
@@ -371,6 +431,19 @@ pub struct VoxelMaterialState {
     allocated_bytes: usize,
 }
 impl VoxelMaterialState {
+    // Independent predictor storage shares immutable geometry with the
+    // accepted state. It is never published or used as pressure history.
+    pub(super) fn transport_sample(&self, limit: usize) -> Result<Self, VoxelMaterialError> {
+        Self::new_with_solid(
+            self.grid.clone(),
+            self.materials,
+            self.liquid_fraction(),
+            self.periodic_axes(),
+            self.solid.clone(),
+            limit,
+        )
+    }
+
     pub fn new(
         grid: GridGeometry,
         materials: MaterialPair,
@@ -414,6 +487,11 @@ impl VoxelMaterialState {
             Some(crate::solid_mask::OccupiedSolid::Cut(solid)) if solid.geometry() != &grid => {
                 return Err(VoxelMaterialError::IncompatibleSolidGeometry);
             }
+            Some(crate::solid_mask::OccupiedSolid::Step(hi))
+                if !crate::solid_mask::OccupiedSolid::step_fits(*hi, &grid, periodic_axes) =>
+            {
+                return Err(VoxelMaterialError::IncompatibleSolidGeometry);
+            }
             Some(crate::solid_mask::OccupiedSolid::Mask(solid)) if solid.geometry() != &grid => {
                 return Err(VoxelMaterialError::IncompatibleSolidGeometry);
             }
@@ -446,8 +524,13 @@ impl VoxelMaterialState {
             solid,
             frame: None,
             open: OpenBoundaries::default(),
+            inlet: None,
             interface_phase: [None; 3],
             planar_wall_traction: false,
+            averaged_wall_traction: false,
+            prism_traction: None,
+            strips: None,
+            developed_axis: None,
             no_slip_walls: super::NoSlipWalls::default(),
             materials,
             liquid_fraction: fractions,
@@ -471,6 +554,13 @@ impl VoxelMaterialState {
             _ => None,
         }
     }
+    /// Half-open cell bounds of a block attached to the floor of a sealed tank.
+    pub fn floor_block_bounds(&self) -> Option<([usize; 3], [usize; 3])> {
+        match self.solid() {
+            Some(crate::solid_mask::SolidView::FloorBlock(block)) => Some(block.bounds()),
+            _ => None,
+        }
+    }
     /// Occupied geometry from the mask constructor, if any.
     pub fn solid_mask(&self) -> Option<&crate::SolidMask> {
         match self.solid() {
@@ -489,10 +579,68 @@ impl VoxelMaterialState {
     pub fn uses_planar_wall_traction(&self) -> bool {
         self.planar_wall_traction
     }
+    /// Whether planar traction interprets tangential speeds as wet averages.
+    pub fn uses_averaged_wall_traction(&self) -> bool {
+        self.averaged_wall_traction
+    }
+    /// Whether transverse shear may sample partially open faces of
+    /// triangular fluid sections along a periodic prism.
+    pub fn uses_prism_aperture_traction(&self) -> bool {
+        self.prism_traction.is_some()
+    }
+    /// Whether the aperture rule also considers partially wet faces
+    /// beside a turn in the prism wall.
+    pub fn uses_prism_corner_traction(&self) -> bool {
+        matches!(
+            self.prism_traction,
+            Some(PrismTraction::TrianglesAndCorners | PrismTraction::Wedges)
+        )
+    }
+    /// Whether the two-plane transverse wall operator is enabled.
+    pub fn uses_prism_wedge_traction(&self) -> bool {
+        self.prism_traction == Some(PrismTraction::Wedges)
+    }
+    /// Whether the wall update partitions some staggered masses into
+    /// wall-normal layers. Uncovered portions use the planar fallback.
+    pub fn uses_wall_strips(&self) -> bool {
+        self.strips.is_some()
+    }
+    /// Subdivisions of a full refined parent, if enabled. With graded
+    /// strips this is the configured upper count, including when every
+    /// eligible column was assigned the lower count.
+    pub fn wall_strip_subdivisions(&self) -> Option<usize> {
+        self.strips.as_ref().map(|p| p.split)
+    }
+    /// Minimum fine layer count requested in a partially wet first
+    /// parent. The default is one. Disabled strips return `None`.
+    pub fn wall_strip_minimum_first_layers(&self) -> Option<usize> {
+        self.strips.as_ref().map(|p| p.minimum)
+    }
+    /// Whether a geometric transition follows the fine wall layers.
+    pub fn uses_tapered_wall_strips(&self) -> bool {
+        self.strips.as_ref().is_some_and(|p| p.tapered)
+    }
+    /// Prescribed physical depth of the fine band in metres. Returns `None`
+    /// for the original three-parent rule and when strips are disabled.
+    pub fn wall_strip_depth_m(&self) -> Option<f64> {
+        self.strips.as_ref().and_then(|p| p.depth_m)
+    }
+    /// Axis of the two artificial developed sections, if enabled.
+    pub fn developed_pressure_axis(&self) -> Option<Axis> {
+        self.developed_axis.map(|d| Axis::ALL[d])
+    }
     /// Caller has already excluded dry cells.
     pub(crate) fn wet_volume(&self, cell: usize) -> f64 {
         self.cut_cell_geometry()
             .map_or(self.grid.cell_volume(), |g| g.fluid_volumes()[cell])
+    }
+    /// X lip and Y height in cells for an attached backward-facing step.
+    /// The step starts at the low X and Y boundaries and spans periodic Z.
+    pub fn backward_step_cells(&self) -> Option<[usize; 2]> {
+        match self.solid() {
+            Some(crate::solid_mask::SolidView::Step([x, y, _])) => Some([x, y]),
+            _ => None,
+        }
     }
     pub(crate) fn solid(&self) -> Option<crate::solid_mask::SolidView<'_>> {
         self.solid
@@ -506,6 +654,9 @@ impl VoxelMaterialState {
     pub fn refinement_axes(&self) -> [bool; 3] {
         self.interface_phase.map(|value| value.is_some())
     }
+    /// Configured face types and nominal reservoir values. On a
+    /// [profiled inlet](Self::profiled_inlet) the actual prescribed
+    /// normal speed is the corresponding boundary entry of `velocity`.
     pub fn open_boundaries(&self) -> OpenBoundaries {
         self.open
     }
@@ -559,6 +710,8 @@ impl VoxelMaterialState {
     }
     pub fn allocated_bytes(&self) -> usize {
         self.allocated_bytes
+            + self.strips.as_ref().map_or(0, |p| p.bytes)
+            + self.inlet.as_ref().map_or(0, |p| p.bytes)
     }
     pub fn density(&self, cell: usize) -> Option<f64> {
         self.liquid_fraction

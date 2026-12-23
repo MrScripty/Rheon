@@ -8,6 +8,8 @@ or automatic outward growth. The desktop still runs single-grid scenes.
 The comparisons below use full-cell wall traction. For the optional
 `--planar-traction` method, see the [matched grid comparisons](voxel-planar-traction.md#coupled-grids).
 Use the same wall method and timestep schedule on both grids.
+[Wall strips](voxel-wall-strip-coupling.md) are available only with
+`uniform` in this example.
 
 **On the periodic bracket, start with four coarse cells of padding and
 [enable feedback](voxel-interface-momentum.md).** The latest two-way
@@ -499,6 +501,22 @@ no gravity and centered momentum. It uses the same 1 kg/m³ fluid and
 0.001 Pa·s dynamic viscosity as the periodic experiment. Pressure and
 velocity reservoirs supply this fluid on any inflow, including outlet
 backflow. The desktop's short Water/Air example uses different physics.
+
+Use `--ramp-s=0.006` with `--inlet=0.1` to start from rest and reach
+the target in 6 ms. Add `--integrated-inlet` to transport the
+[mean prescribed speed](voxel-integrated-inlet.md) over each actual
+timestep. Add `--budget-csv` to measure impulse on each accepted step.
+For a fixed or growing fine block the [composite audit](voxel-composite-momentum.md)
+includes momentum transfer, partial coverage of the inlet and the
+interface impulses. Uniform runs can also export
+[force contributions by face](voxel-bracket-faces.md) with `--patch-loads-csv`.
+Use `--translate-cells=0,0.5,0` to move the solid half a parent cell
+along Y. On uniform grids, `--viscous-csv` records placement and work
+for the [alignment comparison](voxel-bracket-alignment.md).
+A partial two-way block refreshes the pressure
+through the first constant-speed interval. For the single-grid momentum
+audit and a matched comparison with projected startup, see the
+[inlet study](voxel-inlet-startup.md).
 
 ```bash
 cargo build --locked --release --features cuda,parallel --example voxel_wall_refinement

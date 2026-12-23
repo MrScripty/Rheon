@@ -8,12 +8,29 @@ use crate::{CutCellWall, GridGeometry};
 /// Velocity stencil used for the patch's viscous load and wall units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CutWallStencil {
-    /// Original full-cell sample, also used on unsupported patches.
+    /// Full-cell sampling, also used on unsupported patches. For periodic
+    /// prisms the operator shares area among equidistant samples with
+    /// matching normal offsets.
     FullCell,
     /// Weighted cut and full cell velocities on a plane inside a cell.
     PlanarBlend { cut_weight: f64 },
     /// Two full wet layers at a grid-aligned plane.
     PlanarExtrapolation,
+    /// Transverse speed on two wet portions of prism faces with equal
+    /// mean wall distance, on a wet triangle or beside a solid corner.
+    /// Axial speed uses the full-cell anchor. The effective spacing for
+    /// wall units is the larger of the two sampling distances.
+    PrismAperture { transverse_distance_m: f64 },
+    /// Two planes share a transverse sample. The distance is the mean
+    /// of the larger signed plane offset on wet faces after interpolation,
+    /// which can differ from Euclidean distance to the vertex.
+    /// Each transverse component blends
+    /// its low and high face speeds. The span weight is zero and its
+    /// velocity retains the full-cell sample.
+    PrismWedge {
+        transverse_distance_m: f64,
+        high_weights: [f64; 3],
+    },
 }
 
 /// Endpoint properties of a stationary cut-wall patch. Friction velocity
@@ -24,12 +41,18 @@ pub struct CutWallUnits<'a> {
     pub wall: &'a CutCellWall,
     /// Tangential fluid traction on the wall in world coordinates.
     pub shear_pa: [f64; 3],
-    /// Full wet cell anchoring the velocity sample.
+    /// Full wet cell anchoring the velocity sample. For a tie on a
+    /// periodic prism this identifies the first of the equally weighted cells.
     pub sample_cell: [usize; 3],
     /// Anchor centre to patch plane along the outward wall normal.
     pub sample_distance_m: f64,
+    /// Stencil for the part of each component outside any wall strip.
     pub stencil: CutWallStencil,
-    /// Effective normal distance used for wall units, accounting for blending.
+    /// Fraction of each XYZ component supplied by refined columns.
+    /// The component along an axis-aligned wall normal has zero coverage.
+    pub strip_fraction: [f64; 3],
+    /// Effective normal distance. With partial strip coverage, the
+    /// largest participating distance across both tangent components.
     pub normal_distance_m: f64,
     /// Square root of the shear magnitude divided by wall-cell density.
     pub friction_velocity_m_s: f64,
@@ -74,7 +97,7 @@ impl State {
         let fraction = self.liquid_fraction[wall.cell];
         let rho = self.materials.density(fraction);
         let mu = self.materials.viscosity(fraction);
-        let friction_velocity_m_s = divide(magnitude, rho)?.sqrt();
+        let friction_velocity_m_s = self.viscous_ratio(magnitude, rho)?.sqrt();
         let y_plus = if mu == 0. {
             None
         } else {
@@ -105,6 +128,10 @@ impl State {
                 sample_cell,
                 sample_distance_m,
                 stencil: sample.stencil,
+                strip_fraction: self
+                    .strips
+                    .as_ref()
+                    .map_or([0.; 3], |p| p.fraction(wall.cell)),
                 normal_distance_m,
                 friction_velocity_m_s,
                 y_plus,
@@ -153,6 +180,7 @@ fn distances(
         .cut_cell_geometry()
         .ok_or(Error::IncompatibleSolidGeometry)?;
     let mesh = cut.source_mesh();
+    let span = cut.spanning_axis();
     let grid = state.geometry();
     check_limit(payload(1, 0, grid)?, limit)?;
     if cancelled() {
@@ -168,7 +196,9 @@ fn distances(
     let walls = domain.no_slip_walls().0;
     let mut periodic = 0;
     for (d, enabled) in domain.periodic_axes().into_iter().enumerate() {
-        if enabled {
+        // A prism side covers the full span at every transverse point.
+        // Translating along its extrusion cannot bring that side closer.
+        if enabled && span.map(crate::Axis::index) != Some(d) {
             periodic |= 1 << d;
         }
     }
@@ -217,7 +247,7 @@ fn distances(
                     image[d]
                 }
             });
-            best = mesh.nearest_surface_sq(p, best);
+            best = mesh.nearest_wall_sq(p, best, span);
         }
         *value = checked(best.sqrt())?;
     }

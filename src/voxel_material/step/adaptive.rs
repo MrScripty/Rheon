@@ -85,7 +85,8 @@ impl AdaptiveCutCells {
         let cut = state
             .cut_cell_geometry()
             .ok_or(Error::UnsupportedAdaptiveModel)?;
-        if simulation.thermal.is_some() {
+        if simulation.thermal.is_some() || state.uses_wall_strips() || simulation.response.is_some()
+        {
             return Err(Error::UnsupportedAdaptiveModel);
         }
         let limit = simulation.config.memory_limit;
@@ -105,6 +106,8 @@ impl AdaptiveCutCells {
         )?;
         spare.open = state.open;
         spare.planar_wall_traction = state.uses_planar_wall_traction();
+        spare.averaged_wall_traction = state.uses_averaged_wall_traction();
+        spare.prism_traction = state.prism_traction;
         spare.no_slip_walls = state.no_slip_walls;
         Ok(Self {
             simulation,
@@ -177,13 +180,13 @@ impl AdaptiveCutCells {
         let sim = &mut self.simulation;
         // Neither trial ever writes the accepted state. Rotate only scratch.
         *trials += 1;
-        let first = sim.trial(h, 1, None, cancelled)?;
+        let first = sim.trial(h, 1, None, cancelled, None)?;
         swap(&mut self.spare, &mut sim.candidate);
         *trials += 1;
-        let second = sim.trial(h, 1, Some((&self.spare, &first)), cancelled)?;
+        let second = sim.trial(h, 1, Some((&self.spare, &first)), cancelled, None)?;
         swap(&mut self.spare, &mut sim.candidate);
         *trials += 1;
-        let coarse = sim.trial(dt, 1, None, cancelled)?;
+        let coarse = sim.trial(dt, 1, None, cancelled, None)?;
         let fine = second
             .report
             .solid_load

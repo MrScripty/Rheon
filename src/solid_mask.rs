@@ -239,32 +239,54 @@ fn cell_coordinate(grid: &GridGeometry, cell: usize) -> [usize; 3] {
 #[derive(Clone)]
 pub(crate) enum OccupiedSolid {
     Box(SolidBox),
+    FloorBlock(SolidBox),
     Mask(SolidMask),
+    // Attached at X− and Y−, extruded through periodic Z. Unlike an
+    // immersed mask, only the two positive X/Y panels are wetted.
+    Step([usize; 3]),
     Cut(crate::CutCellGeometry),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum SolidView<'a> {
     Box(SolidBox),
+    FloorBlock(SolidBox),
     Mask(&'a SolidMask),
+    Step([usize; 3]),
     Cut(&'a crate::CutCellGeometry),
 }
 
 impl OccupiedSolid {
+    pub(crate) fn step_fits(
+        [x, y, z]: [usize; 3],
+        grid: &GridGeometry,
+        periodic: [bool; 3],
+    ) -> bool {
+        let [nx, ny, nz] = grid.counts();
+        periodic == [false, false, true] && (1..nx).contains(&x) && (1..ny).contains(&y) && z == nz
+    }
+
     pub(crate) fn view(&self) -> SolidView<'_> {
         match self {
             Self::Box(solid) => SolidView::Box(*solid),
+            Self::FloorBlock(solid) => SolidView::FloorBlock(*solid),
             Self::Mask(solid) => SolidView::Mask(solid),
+            Self::Step(hi) => SolidView::Step(*hi),
             Self::Cut(solid) => SolidView::Cut(solid),
         }
     }
 }
 
+fn step_cells([x, y, z]: [usize; 3]) -> impl Iterator<Item = [usize; 3]> {
+    (0..z).flat_map(move |k| (0..y).flat_map(move |j| (0..x).map(move |i| [i, j, k])))
+}
+
 impl SolidView<'_> {
     pub(crate) fn contains_cell(self, cell: [usize; 3]) -> bool {
         match self {
-            Self::Box(solid) => solid.contains_cell(cell),
+            Self::Box(solid) | Self::FloorBlock(solid) => solid.contains_cell(cell),
             Self::Mask(solid) => solid.contains_cell(cell),
+            Self::Step(hi) => (0..3).all(|d| cell[d] < hi[d]),
             Self::Cut(solid) => solid
                 .geometry()
                 .cell_index(cell)
@@ -274,16 +296,20 @@ impl SolidView<'_> {
 
     pub(crate) fn contains_index(self, grid: &GridGeometry, index: usize) -> bool {
         match self {
-            Self::Box(solid) => solid.contains_cell(cell_coordinate(grid, index)),
+            Self::Box(solid) | Self::FloorBlock(solid) => {
+                solid.contains_cell(cell_coordinate(grid, index))
+            }
             Self::Mask(solid) => solid.contains_index(index),
+            Self::Step(_) => self.contains_cell(cell_coordinate(grid, index)),
             Self::Cut(solid) => solid.fluid_volumes()[index] == 0.0,
         }
     }
 
     pub(crate) fn blocks_face(self, axis: Axis, face: [usize; 3]) -> bool {
         match self {
-            Self::Box(solid) => solid.blocks_face(axis, face),
+            Self::Box(solid) | Self::FloorBlock(solid) => solid.blocks_face(axis, face),
             Self::Mask(solid) => solid.blocks_face(axis, face),
+            Self::Step(hi) => (0..3).all(|d| face[d] < hi[d] + usize::from(d == axis.index())),
             Self::Cut(solid) => {
                 solid.open_areas(axis)[solid.geometry().face_unchecked(axis, face)] == 0.0
             }
@@ -292,23 +318,31 @@ impl SolidView<'_> {
 
     pub(crate) fn center(self, grid: &GridGeometry) -> [f64; 3] {
         match self {
-            Self::Box(solid) => solid.center(grid),
+            Self::Box(solid) | Self::FloorBlock(solid) => solid.center(grid),
             Self::Mask(solid) => solid.center(),
+            Self::Step(hi) => {
+                std::array::from_fn(|d| grid.origin()[d] + 0.5 * hi[d] as f64 * grid.spacing()[d])
+            }
             Self::Cut(solid) => solid.solid_centroid_m(),
         }
     }
 
     pub(crate) fn for_each_cell(self, visit: impl FnMut([usize; 3])) {
         match self {
-            Self::Box(solid) => solid.cells().for_each(visit),
+            Self::Box(solid) | Self::FloorBlock(solid) => solid.cells().for_each(visit),
             Self::Mask(solid) => solid.cells().for_each(visit),
+            Self::Step(hi) => step_cells(hi).for_each(visit),
             Self::Cut(solid) => solid.dry_cells().for_each(visit),
         }
     }
 
     pub(crate) fn for_each_blocked_face(self, axis: Axis, mut visit: impl FnMut([usize; 3])) {
         match self {
-            Self::Box(solid) => solid.blocked_faces(axis).for_each(visit),
+            Self::Box(solid) | Self::FloorBlock(solid) => solid.blocked_faces(axis).for_each(visit),
+            Self::Step(mut hi) => {
+                hi[axis.index()] += 1;
+                step_cells(hi).for_each(visit);
+            }
             Self::Cut(solid) => {
                 let [nx, ny, _] = solid.geometry().face_counts(axis);
                 for (i, &area) in solid.open_areas(axis).iter().enumerate() {
@@ -332,7 +366,21 @@ impl SolidView<'_> {
         mut visit: impl FnMut(Axis, bool, [usize; 3], [usize; 3]) -> Result<(), E>,
     ) -> Result<(), E> {
         match self {
-            Self::Box(solid) => solid.panels(visit),
+            Self::Box(solid) => solid.panels(false, visit),
+            Self::FloorBlock(solid) => solid.panels(true, visit),
+            Self::Step([lip, height, span]) => {
+                for z in 0..span {
+                    for j in 0..height {
+                        let p = [lip, j, z];
+                        visit(Axis::X, true, p, p)?;
+                    }
+                    for i in 0..lip {
+                        let p = [i, height, z];
+                        visit(Axis::Y, true, p, p)?;
+                    }
+                }
+                Ok(())
+            }
             Self::Cut(_) => unreachable!("embedded walls require cut-cell quadrature"),
             Self::Mask(solid) => {
                 for (axis, face, high) in solid.boundary_faces() {

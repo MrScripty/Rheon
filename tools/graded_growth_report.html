@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-__SCRIPT_HASH__'; base-uri 'none'; form-action 'none'">
+<title>Shear-layer growth · Rheon</title>
+<style>
+:root {
+  --ink:#152f41; --muted:#4d6674; --line:#d5e0e4; --accent:#00786e;
+  --paper:#fff; --grid:#e5ecef; --model:#8750aa; --cfl:#b14f16;
+  font:15px/1.45 system-ui,sans-serif; font-variant-numeric:tabular-nums;
+  color:var(--ink); background:#f0f5f6
+}
+* {box-sizing:border-box}
+body,h1,h2,h3,p,figure {margin:0}
+.wrap {width:min(100% - 72px,1312px); margin:auto}
+header {color:#fff; background:#112b3c}
+header .wrap,.brand,.key,.pair,.kpi,.legend,.sectionTitle {display:flex; align-items:center}
+header .wrap,.sectionTitle {justify-content:space-between; gap:14px}
+header .wrap {padding-block:21px 25px}
+.brand {font-size:16px; font-weight:740; gap:8px; letter-spacing:-.04em}
+.brand span {border-left:1px solid #5b747e; margin-left:6px; padding-left:15px; color:#bcdae3;
+  text-transform:uppercase; font-size:11px; letter-spacing:.14em}
+h1 {font-size:clamp(27px,3vw,37px); line-height:1.15; margin:13px 0 6px; letter-spacing:-.04em; font-weight:670}
+header p {font-size:14px; color:#c8dde6}
+#sketch {width:min(32vw,360px)}
+section {margin-block:18px}
+figure,.controls,details {border:1px solid var(--line); border-radius:12px; min-width:0;
+  background:var(--paper); box-shadow:0 2px 3px #132b3a03}
+.controls {padding:15px 20px 13px}
+.selectors {display:grid; grid-template-columns:minmax(0,2.15fr) minmax(120px,1fr) minmax(115px,.8fr) auto;
+  align-items:end; gap:14px}
+label {display:grid; gap:4px; font-size:13px; font-weight:650; min-width:0}
+select,button {font:600 14px system-ui; border:1px solid #aabdca; background:white; border-radius:6px; min-height:40px;
+  padding:7px 10px; color:var(--ink); cursor:pointer; min-width:0; width:100%}
+select:hover,button:hover {border-color:var(--accent); background:#f4faf9}
+button {color:var(--accent); padding-inline:17px}
+:focus-visible {outline:3px solid #157bdd; outline-offset:3px}
+#config {font-size:13px; color:var(--muted); margin-top:10px; overflow-wrap:anywhere}
+.two,.three {display:grid; gap:16px}
+.two {grid-template-columns:repeat(2,minmax(0,1fr))}
+.three {grid-template-columns:repeat(3,minmax(0,1fr))}
+figure {padding:17px 20px}
+h2 {font-size:22px; font-weight:680; letter-spacing:-.035em}
+h3 {font-size:17px; font-weight:670; line-height:1.35; letter-spacing:-.015em}
+.sectionTitle {margin:24px 1px 12px; flex-wrap:wrap}
+.sectionTitle p,figcaption,.legend,.note,footer {font-size:13px; color:var(--muted)}
+.sectionTitle p {margin-top:3px}
+.pair {gap:7px}
+.pair button {width:40px; padding:3px; font-size:20px}
+.pair button:disabled {opacity:.5; cursor:default; color:var(--muted)}
+.kpi {margin:6px 0 4px; gap:8px 13px; align-items:baseline; flex-wrap:wrap}
+.kpi strong {font-size:30px; color:var(--accent); font-weight:680; letter-spacing:-.04em}
+.kpi span {font-size:13px; color:var(--muted)}
+.kpi b {font-weight:650; color:var(--ink)}
+.legend {gap:5px 15px; flex-wrap:wrap; margin:6px 0}
+@media(min-width:761px){
+  .three .legend {min-height:43px; align-content:flex-start}
+}
+.key {gap:6px; white-space:nowrap}
+.key svg {width:23px; height:13px}
+.chart {display:block; width:100%; height:212px; overflow:visible}
+.three .chart {height:266px}
+.chart text {font:12px system-ui; fill:var(--muted); font-variant-numeric:tabular-nums}
+.chart .axis {font-weight:650}
+.chart .grid {stroke:var(--grid)}
+.chart .zero {stroke:#a4b9c3}
+.chart .lip {stroke:#91a8b5; stroke-dasharray:4 4}
+.chart .selection {fill:#e2f3f0}
+.chart .active {stroke:#278f85; stroke-dasharray:3 4}
+.chart .activeText {fill:#00685e; font-weight:690}
+figcaption {margin-top:7px}
+.note {margin:11px 1px}
+details {padding:13px 18px; margin-bottom:12px}
+summary {cursor:pointer; font-size:14px; font-weight:650; color:var(--accent)}
+.scroll {overflow-x:auto; margin-top:10px}
+table {width:100%; border-collapse:collapse; font-size:13px; text-align:right}
+th,td {border-bottom:1px solid var(--grid); padding:8px 10px; white-space:nowrap}
+th {font-weight:620}
+th:first-child {position:sticky; left:0; background:#f4f8f9; text-align:left}
+tr.selected,tr.selected th {background:#e2f3f0}
+footer {padding:4px 0 32px; margin-top:14px}
+footer p {margin-top:5px}
+.sr {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap}
+@media(max-width:1040px){
+  .wrap {width:calc(100% - 40px)}
+  .two,.three {gap:12px}
+  figure {padding:15px}
+  .three {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .three figure:last-child {grid-column:1/-1}
+}
+@media(max-width:760px){
+  .wrap {width:calc(100% - 26px)}
+  #sketch {display:none}
+  header .wrap {padding:17px 0}
+  header p {font-size:13px}
+  .two,.three {grid-template-columns:1fr}
+  .controls {padding:13px}
+  .selectors {grid-template-columns:minmax(0,1fr) minmax(0,.85fr) auto; gap:9px}
+  label:first-child {grid-column:1/-1}
+  select,button {padding:8px 6px; font-size:13px}
+  button {padding-inline:10px}
+  .kpi strong {font-size:26px}
+  .sectionTitle {gap:8px; margin-top:18px}
+  h2 {font-size:20px}
+  section {margin-block:13px}
+}
+@media print {
+  body,header {background:white; color:black}
+  .wrap {width:100%}
+  .brand span,header p {color:#234}
+  button,#sketch {display:none}
+  figure,.controls {break-inside:avoid; box-shadow:none}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div>
+      <div class="brand">
+        <svg width="25" height="18" viewBox="0 0 25 18" aria-hidden="true">
+          <path d="M0 4H10C17 4 15 12 25 12M0 9H9C15 9 14 17 25 17M0 1H11C20 1 18 7 25 7" fill="none" stroke="#67e0cb" stroke-width="2"/>
+        </svg>
+        Rheon <span>Flow validation</span>
+      </div>
+      <h1>Shear-layer growth</h1>
+      <p>Backward-facing step · Re<sub>H</sub> = 36,000 · Driver–Seegmiller experiment</p>
+    </div>
+    <svg id="sketch" viewBox="0 0 360 100" aria-hidden="true">
+      <path d="M5 46H68V84H351V93H59V55H5Z" fill="#47616e"/>
+      <path d="M5 46H68V84H351" fill="none" stroke="#b6cdd6" stroke-width="1.5"/>
+      <path d="M6 17H351M6 29H68C175 29 246 42 351 43M6 39H68C151 39 242 71 351 72" fill="none" stroke="#67919f" stroke-width="1.4"/>
+      <path d="M5 26H34V21L45 27L34 33V28H5Z" fill="#8be6d1"/>
+      <path d="M49 47V84M44 47H54M44 84H54" stroke="#b6cdd6"/>
+      <text x="29" y="71" font-size="13" fill="#cce1e7">H</text>
+      <g id="probe"><path d="M0 15V84" stroke="#65e3ca" stroke-dasharray="3,3" stroke-width="2"/>
+        <circle cy="84" r="4" fill="#65e3ca"/><text id="probeLabel" y="11" font-size="12" text-anchor="middle" fill="#a6f2e4"></text>
+      </g>
+    </svg>
+  </div>
+</header>
+<main class="wrap">
+  <noscript>This offline report needs JavaScript to display the comparison charts. The station and profile CSV files contain the same measurements.</noscript>
+  <section class="controls" aria-label="Study selection">
+    <div class="selectors">
+      <label>Simulation case<select id="case"></select></label>
+      <label>Time window<select id="window"></select></label>
+      <label>Station x/H<select id="station"></select></label>
+      <button id="reset" type="button">Reset</button>
+    </div>
+    <p id="config"></p>
+    <p class="sr" role="status" id="status"></p>
+  </section>
+
+  <section class="two" aria-label="Growth along the step">
+    <figure>
+      <h3>Layer width</h3>
+      <div class="kpi" id="widthValue"></div>
+      <div class="legend" id="widthKey"></div>
+      <svg class="chart" id="width" role="img" aria-label="Layer width in step heights against downstream distance"></svg>
+      <figcaption>Distance between the 20% and 70% velocity crossings. Gaps indicate an unresolved width.</figcaption>
+    </figure>
+    <figure>
+      <h3>Peak shear stress</h3>
+      <div class="kpi" id="peakValue"></div>
+      <div class="legend" id="peakKey"></div>
+      <svg class="chart" id="peak" role="img" aria-label="Peak shear in millipascals against downstream distance"></svg>
+      <figcaption>Peak positive stress at the sampled heights. Combined shear includes both temporal fluctuations and stationary span structure.</figcaption>
+    </figure>
+  </section>
+
+  <section aria-labelledby="profileTitle">
+    <div class="sectionTitle">
+      <div><h2 id="profileTitle"></h2><p id="coverage"></p></div>
+      <div class="pair">
+        <button id="prev" type="button" aria-label="Previous station">←</button>
+        <button id="next" type="button" aria-label="Next station">→</button>
+      </div>
+    </div>
+    <div class="three">
+      <figure>
+        <h3>Streamwise velocity</h3>
+        <div class="legend" id="speedKey"></div>
+        <svg class="chart" id="speed" role="img" aria-label="Velocity against height"></svg>
+        <figcaption>Measured and simulated U at matching heights. The step lip is at y/H = 1.</figcaption>
+      </figure>
+      <figure>
+        <h3>Shear stress</h3>
+        <div class="legend" id="stressKey"></div>
+        <svg class="chart" id="stress" role="img" aria-label="Signed shear against height"></svg>
+        <figcaption>Positive shear transfers downstream momentum toward the floor. Molecular stress is excluded.</figcaption>
+      </figure>
+      <figure>
+        <h3>Resolved shear</h3>
+        <div class="legend" id="partsKey"></div>
+        <svg class="chart" id="parts" role="img" aria-label="Temporal and stationary shear against height"></svg>
+        <figcaption id="rms"></figcaption>
+      </figure>
+    </div>
+    <p class="note">Temporal shear comes from velocity fluctuations over time within each plane. Stationary shear comes from differences between plane averages and can include an imposed inlet pattern.</p>
+  </section>
+
+  <details>
+    <summary>Compare all stations numerically</summary>
+    <div class="scroll" id="stationTable" role="region" aria-label="All station values" tabindex="0"></div>
+  </details>
+  <details>
+    <summary>Inspect the selected profile</summary>
+    <div class="scroll" id="profileTable" role="region" aria-label="Selected profile values" tabindex="0"></div>
+  </details>
+  <footer>
+    <p>H is the step height. Each profile uses the mean of the integer-second samples after the window start through its end. One millipascal (mPa) equals 0.001 Pa.</p>
+    <p>CFL3D SSTm profiles are available at x/H = 1, 4 and 6. Dashes mark unavailable values. The comparisons describe this benchmark only.</p>
+  </footer>
+</main>
+<script type="application/json" id="data">__GROWTH_DATA__</script>
+<script>
+"use strict";
+const get = id => document.getElementById(id);
+const cases = JSON.parse(get("data").textContent);
+const caseMenu = get("case"), stationMenu = get("station"), windowMenu = get("window");
+const defaultCase = cases.find(c => c.case === "limited_x4_y20") || cases[0];
+const series = {
+  measured: ["Measured", "var(--ink)", "circle", "2 4"],
+  flow: ["Rheon", "var(--accent)", "", ""],
+  combined: ["Combined", "var(--accent)", "", ""],
+  modeled: ["Modeled", "var(--model)", "", "7 4"],
+  cfl: ["CFL3D", "var(--cfl)", "diamond", ""],
+  time: ["Temporal", "var(--accent)", "", ""],
+  fixed: ["Stationary", "var(--model)", "", "7 4"]
+};
+function add(parent,tag,content) {
+  const el = document.createElement(tag);
+  if (content !== undefined) el.textContent = content;
+  parent.append(el);
+  return el;
+}
+function svg(parent,tag,attrs,content) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg",tag);
+  for (const [k,v] of Object.entries(attrs)) el.setAttribute(k,v);
+  if (content !== undefined) el.textContent = content;
+  parent.append(el);
+  return el;
+}
+const line = (el,x1,y1,x2,y2,cls) => svg(el,"line",{x1,y1,x2,y2,class:cls});
+const label = (el,x,y,text,anchor="middle",cls="") =>
+  svg(el,"text",{x,y,"text-anchor":anchor,class:cls},text);
+function marker(parent,key,x,y) {
+  const [,color,symbol] = series[key];
+  if (symbol === "circle") {
+    svg(parent,"circle",{cx:x,cy:y,r:3.45,fill:"white",stroke:color,"stroke-width":1.8});
+  } else if (symbol === "diamond") {
+    svg(parent,"path",{d:"M"+x+" "+(y-4.7)+"l4.7 4.7 -4.7 4.7 -4.7 -4.7Z",fill:color,stroke:"white","stroke-width":0.9});
+  }
+}
+function stroke(parent,key,d) {
+  const [,color,,dash] = series[key];
+  svg(parent,"path",{d,stroke:color,fill:"none","stroke-width":dash?2:2.7,
+    "stroke-linejoin":"round","stroke-linecap":"round","stroke-dasharray":dash || "none"});
+}
+function legend(id,fields) {
+  const el = get(id+"Key");
+  el.replaceChildren();
+  for (const key of Object.keys(fields)) {
+    const entry = add(el,"span");
+    entry.className = "key";
+    const icon = svg(entry,"svg",{viewBox:"0 0 23 13","aria-hidden":"true"});
+    if (key!=="cfl") stroke(icon,key,"M2 6.5H21");
+    marker(icon,key,11.5,6.5);
+    entry.append(series[key][0]);
+  }
+}
+function fmt(value,digits=3) {
+  if (value == null) return "—";
+  if (value!==0 && Math.abs(value)<Math.pow(10,-digits)) return value.toExponential(1);
+  return value.toFixed(digits);
+}
+function ticks(values,n) {
+  const low=Math.min(0,...values), high=Math.max(0,...values);
+  if (low===high) return [-1,0,1];
+  const rough=(high-low)/n, power=10**Math.floor(Math.log10(rough));
+  const step=[1,2,2.5,5,10].find(v=>v*power>=rough)*power;
+  const first=Math.floor(low/step), last=Math.ceil(high/step);
+  return Array.from({length:last-first+1},(_,i)=>Number(((first+i)*step).toPrecision(6)));
+}
+function tick(v) {
+  return v!==0 && Math.abs(v)<.001 ? v.toExponential() : String(v);
+}
+function chart(id,rows,fields,unit,factor,selected) {
+  const el=get(id), width=el.clientWidth, height=el.clientHeight;
+  if (!width || !height) return;
+  const vertical=selected===undefined;
+  const keys = Object.entries(fields).filter(([,key])=>rows.some(r=>r[key]!=null));
+  const values=keys.flatMap(([,key])=>rows.filter(r=>r[key]!=null).map(r=>r[key]*factor));
+  const dynamic=ticks(values,vertical ? (width<345?3:5) : 4);
+  const xt=vertical?dynamic:(width<320?[0,2,4,6]:[0,1,2,3,4,5,6]);
+  const yt=vertical?[0,.5,1,1.5,2]:dynamic;
+  const left=Math.max(33,...yt.map(v=>tick(v).length*7+11));
+  const right=width-(vertical?Math.max(19,tick(xt.at(-1)).length*4+3):12);
+  const top=22, bottom=height-39;
+  const X=x=>left+(x-xt[0])*(right-left)/(xt.at(-1)-xt[0]);
+  const Y=y=>bottom-(y-yt[0])*(bottom-top)/(yt.at(-1)-yt[0]);
+  el.setAttribute("viewBox","0 0 "+width+" "+height);
+  el.replaceChildren();
+  if (!vertical) {
+    const x=X(selected);
+    svg(el,"rect",{x:x-9,y:top,width:18,height:bottom-top,class:"selection",rx:3});
+    line(el,x,top,x,bottom,"active");
+  }
+  for (const y of yt) {
+    line(el,left,Y(y),right,Y(y),y===0?"zero":vertical&&y===1?"lip":"grid");
+    label(el,left-8,Y(y)+4,tick(y),"end");
+  }
+  for (const x of xt) {
+    if (vertical) line(el,X(x),top,X(x),bottom,x===0?"zero":"grid");
+    label(el,X(x),bottom+17,tick(x),"middle",x===selected?"activeText":"");
+  }
+  label(el,left,13,vertical?"y/H":unit,"start","axis");
+  label(el,(left+right)/2,height-2,vertical?unit:"Downstream distance  x/H","middle","axis");
+  if (!vertical) {
+    label(el,right,13,"x/H = "+selected,"end","activeText");
+  }
+  // CFL3D is sampled at just three stations. Never bridge missing values.
+  for (const [key,column] of keys) {
+    let path="",move=true;
+    const coords=[];
+    for (const row of rows) {
+      if (row[column]==null) { move=true; continue; }
+      const value=row[column]*factor;
+      const x=X(vertical?value:row.x), y=Y(vertical?row.y:value);
+      path+=(move?"M":"L")+x+" "+y;
+      move=false;
+      coords.push([x,y,row.x]);
+    }
+    if (vertical || key!=="cfl") stroke(el,key,path);
+    for (const [x,y,station] of coords) {
+      marker(el,key,x,y);
+      if (!vertical && !series[key][2] && (station===selected || coords.length===1))
+        svg(el,"circle",{cx:x,cy:y,r:4.4,fill:series[key][1],stroke:"white","stroke-width":1.5});
+    }
+  }
+}
+function highlight(id,value,ref,unit,precision) {
+  const el=get(id);
+  el.replaceChildren();
+  add(el,"strong",value==null?"Unavailable":fmt(value,precision)+" "+unit);
+  const text=add(el,"span","Measured ");
+  add(text,"b",ref==null?"—":fmt(ref,precision)+" "+unit);
+  if (value!=null && ref>0) {
+    const diff=100*(value-ref)/ref;
+    text.append("  ("+(diff>0?"+":"")+diff.toFixed(1)+"%)");
+  }
+}
+function table(id,rows,headings,selected) {
+  const host=get(id);
+  host.replaceChildren();
+  const tab=add(host,"table"), head=add(add(tab,"thead"),"tr");
+  for (const name of Object.keys(headings)) add(head,"th",name).scope="col";
+  const body=add(tab,"tbody");
+  for (const r of rows) {
+    const tr=add(body,"tr");
+    if (selected!==undefined && r.x===selected) tr.className="selected";
+    for (const [i,key] of Object.values(headings).entries()) {
+      if (i===0) add(tr,"th",r[key]).scope="row";
+      else add(tr,"td",fmt(r[key]==null?null:r[key]*(key.endsWith("_pa")?1000:1),4));
+    }
+  }
+}
+function caseLabel(c) {
+  const method=c.mode==="limited"?"Limited":"Donor";
+  const base=method+" · X"+c.x_per_h+" · Y"+c.height;
+  if (c.nz===1) return base+(c.case.endsWith("_half")?" · Half step":" · Standard step");
+  let input="Uniform";
+  if (c.vortex_amplitude_m_s) input=c.vortex_frequency_hz?"Traveling vortex":"Fixed vortex";
+  else if (c.inlet_amplitude) input="Inlet "+Number((100*c.inlet_amplitude).toPrecision(5))+"%";
+  else if (c.disturbance_m_s) input="Initial disturbance";
+  return method+" · "+c.nz+" planes · "+input;
+}
+function description(c) {
+  const parts=[c.case,c.x_per_h+" cells/H along x",c.height+" below the lip",
+    c.nz+(c.nz===1?" plane":" planes")];
+  if (c.disturbance_m_s) parts.push("Initial disturbance "+c.disturbance_m_s+" m/s");
+  if (c.inlet_amplitude) parts.push("Spanwise modulation "+(100*c.inlet_amplitude)+"%");
+  if (c.vortex_amplitude_m_s) parts.push("Vortex "+c.vortex_amplitude_m_s+" m/s at "+c.vortex_frequency_hz+" Hz");
+  return parts.join("   ·   ");
+}
+const widthSeries={flow:"width_h",measured:"measured_width_h",cfl:"cfl3d_width_h"};
+const peakSeries={combined:"combined_peak_shear_pa",modeled:"peak_shear_pa",measured:"measured_peak_shear_pa",cfl:"cfl3d_peak_shear_pa"};
+const partsSeries={time:"temporal_shear_pa",fixed:"stationary_shear_pa"};
+let choice;
+function draw() {
+  const {station,rows,speed,stress,unit,factor}=choice;
+  chart("width",rows,widthSeries,"Width / H",1,station.x);
+  chart("peak",rows,peakSeries,"Stress (mPa)",1000,station.x);
+  chart("speed",station.points,speed,"U (m/s)",1);
+  chart("stress",station.points,stress,"Shear (mPa)",1000);
+  chart("parts",station.points,partsSeries,"Shear ("+unit+")",factor);
+}
+function update() {
+  const run=cases[caseMenu.selectedIndex], windowData=run.windows[windowMenu.selectedIndex];
+  const rows=windowData.stations, index=stationMenu.selectedIndex;
+  const station=rows[index], x=station.x, pts=station.points;
+  const speed={flow:"u",measured:"measured_u"};
+  const stress={combined:"combined_shear_pa",modeled:"modeled_pa",measured:"measured_shear_pa"};
+  if (pts.some(r=>r.cfl3d_u!=null)) speed.cfl="cfl3d_u";
+  if (pts.some(r=>r.cfl3d_shear_pa!=null)) stress.cfl="cfl3d_shear_pa";
+  const max=Math.max(...pts.map(p=>Math.max(Math.abs(p.temporal_shear_pa),Math.abs(p.stationary_shear_pa))));
+  const [unit,factor]=!max || max>=1e-4?["mPa",1000]:max>=1e-7?["µPa",1e6]:["nPa",1e9];
+  choice={station,rows,speed,stress,unit,factor};
+  get("prev").disabled=index===0;
+  get("next").disabled=index===rows.length-1;
+  get("config").textContent=description(run);
+  get("probe").setAttribute("transform","translate("+(68+43*x)+" 0)");
+  get("probeLabel").textContent=x+" H";
+  get("profileTitle").textContent="Profiles at x/H = "+x;
+  get("coverage").textContent=pts.length+" matched heights · y/H "+pts[0].y+"–"+pts.at(-1).y+
+    (speed.cfl?" · Includes CFL3D":" · No CFL3D profile at this station");
+  get("rms").textContent="RMS in "+unit+" · Temporal "+fmt(station.temporal_shear_rms_pa*factor,4)+
+    " · Stationary "+fmt(station.stationary_shear_rms_pa*factor,4);
+  highlight("widthValue",station.width_h,station.measured_width_h,"H",3);
+  highlight("peakValue",station.combined_peak_shear_pa==null?null:station.combined_peak_shear_pa*1000,
+    station.measured_peak_shear_pa==null?null:station.measured_peak_shear_pa*1000,"mPa",2);
+  legend("speed",speed);
+  legend("stress",stress);
+  draw();
+  table("stationTable",rows,{"x/H":"x","Rheon width/H":"width_h","Measured width/H":"measured_width_h",
+    "CFL3D width/H":"cfl3d_width_h","Combined peak (mPa)":"combined_peak_shear_pa",
+    "Modeled peak (mPa)":"peak_shear_pa","Measured peak (mPa)":"measured_peak_shear_pa",
+    "CFL3D peak (mPa)":"cfl3d_peak_shear_pa"},x);
+  table("profileTable",pts,{"y/H":"y","Rheon U (m/s)":"u","Measured U (m/s)":"measured_u",
+    "CFL3D U (m/s)":"cfl3d_u","Combined (mPa)":"combined_shear_pa",
+    "Modeled (mPa)":"modeled_pa","Measured (mPa)":"measured_shear_pa","CFL3D (mPa)":"cfl3d_shear_pa",
+    "Temporal (mPa)":"temporal_shear_pa","Stationary (mPa)":"stationary_shear_pa"});
+  get("status").textContent=caseLabel(run)+", "+windowMenu.selectedOptions[0].label+", x/H = "+x+
+    ". Width "+get("widthValue").innerText+". Peak shear "+get("peakValue").innerText;
+}
+function selectCase(end) {
+  const run=cases[caseMenu.selectedIndex];
+  windowMenu.replaceChildren();
+  for (const w of run.windows) windowMenu.add(new Option(w.start+"–"+w.end+" s",w.end));
+  windowMenu.value=end;
+  if (windowMenu.selectedIndex===-1) windowMenu.selectedIndex=run.windows.length-1;
+  update();
+}
+function reset() {
+  caseMenu.value=defaultCase.case;
+  stationMenu.value="4";
+  selectCase(defaultCase.windows.at(-1).end);
+}
+for (const c of cases) caseMenu.add(new Option(caseLabel(c),c.case));
+for (const s of defaultCase.windows[0].stations) stationMenu.add(new Option(String(s.x),s.x));
+caseMenu.addEventListener("change",()=>selectCase(windowMenu.value));
+windowMenu.addEventListener("change",update);
+stationMenu.addEventListener("change",update);
+get("reset").addEventListener("click",reset);
+for (const [id,step] of [["prev",-1],["next",1]]) {
+  get(id).addEventListener("click",()=>{
+    stationMenu.selectedIndex+=step;
+    update();
+    if (get(id).disabled) stationMenu.focus();
+  });
+}
+legend("width",widthSeries);
+legend("peak",peakSeries);
+legend("parts",partsSeries);
+reset();
+const observer=new ResizeObserver(draw);
+for (const el of document.querySelectorAll(".chart")) observer.observe(el);
+</script>
+</body>
+</html>

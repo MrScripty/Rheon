@@ -1,5 +1,9 @@
 # How grid alignment changes wall shear
 
+For actual bracket translations on a fixed grid and a ramped plate
+comparison at fixed wet fractions, see the
+[placement and wall-layer study](voxel-bracket-alignment.md).
+
 **A small shift can move the velocity sample almost a full cell.** In a
 smooth planar flow on a 16 × 64 × 16 grid at 0.125 s, shifting the grid
 by 1/64 of a cell changed the solver's wall traction error from −0.91%

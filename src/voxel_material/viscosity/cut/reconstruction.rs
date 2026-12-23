@@ -176,7 +176,7 @@ fn reconstruct(
 }
 
 #[cfg(test)]
-mod alignment;
+pub(super) mod alignment;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod geometry_tests;

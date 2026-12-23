@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bracket grid alignment · Rheon</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none}
+:root{--ink:#153347;--soft:#496578;--line:#d6e0e4;--main:#007768;--control:#ab471a;--peer:#5946a5;--tint:#e8f5f3}
+body{margin:0;background:#f0f4f5;color:var(--ink);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1160px;margin:auto;padding:26px 22px}
+header,.controls,.row,.legend{display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px;justify-content:space-between}
+header{border-bottom:1px solid #bdcfd6;padding-bottom:16px}
+small{color:var(--main);font-weight:750;letter-spacing:.14em}
+h1{font-size:clamp(25px,4vw,34px);line-height:1.2;letter-spacing:-.04em;margin:4px 0}
+h2{font-size:18px;margin:0}
+p{margin:4px 0;color:var(--soft)}
+.controls{justify-content:start;margin:16px 0}
+label{display:grid;gap:4px;font-weight:620;font-size:13px;min-width:0}
+select{font:inherit;color:inherit;padding:9px 12px;border:1px solid #96abb7;border-radius:6px;background:white;cursor:pointer;min-width:0}
+:focus-visible{outline:3px solid #295da1;outline-offset:3px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+article,section{background:white;border:1px solid var(--line);border-radius:12px;padding:16px;box-shadow:0 2px 5px #16394b05}
+section{margin:14px 0}
+svg{display:block;width:100%;height:212px;cursor:crosshair}
+svg text{font:12px system-ui;fill:var(--soft)}
+.legend{justify-content:start;font-weight:620;color:var(--main);font-size:14px;margin:6px 0}
+.legend span:before{content:"";display:inline-block;width:20px;margin:0 6px 4px 0;border-top:3px solid}
+.control{color:var(--control)}
+.legend .control:before{border-top-style:dashed}
+.peer{color:var(--peer)}
+.legend .peer:before{border-top-style:dotted}
+#guide,#explain,section p,footer{font-size:14px}
+#guide{margin:9px 2px 12px}
+#sample{display:grid;grid-template-columns:1fr 1fr;align-items:center;gap:20px}
+#sample label{font-size:16px}
+input{width:100%;margin:7px 0;accent-color:var(--main);cursor:pointer}
+#domain{display:grid;align-items:center;text-align:center;font-size:13px;font-weight:600;line-height:1.25}
+#domain span{padding:8px 0;border-block:1px solid #a5bdc4;background:#f3f7f8}
+#domain strong{background:var(--ink);color:white;padding:10px 0;border-radius:4px}
+#clearance,#explain{margin-top:8px}
+#explain{background:var(--tint);border-left:3px solid var(--main);padding:10px 12px}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:14px;margin-top:7px}
+th,td{padding:7px 4px;border-bottom:1px solid #e5eaed}
+th:first-child{text-align:left;font-weight:550}
+tbody tr:hover,tr.current{background:var(--tint)}
+article .row{font-size:14px}
+article .row b{font-weight:650}
+@media(max-width:900px){
+ .grid,#sample{grid-template-columns:1fr}
+ #sample{gap:8px}
+}
+@media(max-width:650px){
+ main{padding:15px 9px}
+ article,section{padding:12px}
+ .controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+ .wide{grid-column:1/-1}
+ select{padding:8px 6px;width:100%}
+ table,#domain{font-size:12px}
+ th,td{padding:6px 2px}
+ thead{position:absolute;clip-path:inset(50%);width:1px;overflow:hidden}
+ tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));text-align:left;gap:4px 8px;padding:8px;border-bottom:1px solid var(--line)}
+ td:before{content:attr(data-title);display:block;font-size:12px;color:var(--soft)}
+ tbody th{font-size:16px;color:var(--main)}
+ th,td{border:0;font-size:14px;align-self:center}
+}
+</style>
+<main>
+<header>
+ <div><small>RHEON &nbsp; / &nbsp; OPEN FLOW</small>
+ <h1>Bracket grid alignment</h1><p>How do the loads change as the bracket moves through a grid cell?</p></div>
+ <p id="period"></p>
+</header>
+<noscript>This offline comparison requires JavaScript.</noscript>
+<div class="controls">
+ <label>Wall method<select id="wall"></select></label>
+ <label>Shift axis<select id="axis"></select></label>
+ <label>Time window<select id="window"></select></label>
+ <label>Grid<select id="edge"></select></label>
+ <label class="wide">Quantity<select id="metric"></select></label>
+ <label class="wide" id="comparison">Compare difference with<select id="peer"></select></label>
+</div>
+<div class="grid">
+ <article>
+  <h2 id="quantity"></h2>
+  <div class="legend"><span id="measured"></span><span class="control">Whole-cell control</span></div>
+  <svg id="response" aria-hidden="true"></svg>
+  <div class="row"><b id="value"></b><b id="estimate" class="control"></b></div>
+ </article>
+ <article>
+  <h2 id="departure"></h2>
+  <div class="legend"><span id="primary"></span><span id="secondary" class="peer"></span></div>
+  <svg id="difference" aria-hidden="true"></svg>
+  <div class="row"><b id="delta"></b><b id="other" class="peer"></b></div>
+ </article>
+</div>
+<p id="guide">The horizontal axes show shifts in cells. Click either chart to select the nearest sample on the main grid, or move the slider. Lines between measured points guide the eye.</p>
+<section>
+ <div id="sample">
+  <div>
+   <label for="shift" id="selected">Bracket shift</label>
+   <input id="shift" type="range" min="0" step="1" aria-label="Bracket shift" aria-describedby="guide">
+  </div>
+  <div>
+   <div id="domain" aria-hidden="true"><span id="low"></span><strong>Bracket</strong><span id="high"></span></div>
+   <p id="clearance"></p>
+  </div>
+ </div>
+ <div id="explain" role="status"></div>
+</section>
+<section>
+ <h2 id="summary"></h2>
+ <table>
+  <thead><tr><th scope="col">Grid</th><th scope="col">Shift (mm)</th><th scope="col">Measured</th><th scope="col">Control</th><th scope="col">Difference</th><th scope="col">Peak |difference|</th></tr></thead>
+  <tbody id="rows"></tbody>
+ </table>
+ <p>Peak magnitude uses every sampled shift on that grid. A dash indicates a missing sample. Equal shifts in cells move the bracket different physical distances on different grids.</p>
+</section>
+<footer>
+ <h2>Reading the control</h2>
+ <p>A whole-cell shift preserves the placement of each face within its cell while changing the clearance to the domain boundaries. The control joins adjacent whole-cell measurements with straight lines. Differences are zero there by construction.</p>
+ <p>At intermediate shifts, the difference can include both sensitivity to grid alignment and a nonlinear response to clearance. This comparison alone cannot isolate either effect or establish convergence.</p>
+ <p>Loads are signed along +X. Sample distances are area-weighted face means. The two caps are combined for cap spacing.</p>
+</footer>
+</main>
+<script type="application/json" id="data">__ALIGNMENT_DATA__</script>
+<script>
+"use strict";
+const get=id=>document.getElementById(id);
+const study=JSON.parse(get("data").textContent);
+const quantities={
+  drag_n:["Bracket drag","mN"],pressure_n:["Total pressure force","mN"],shear_n:["Total shear force","mN"],
+  upstream_n:["Upstream pressure force","mN"],upstream_cell_n:["Upstream cell pressure force","mN"],
+  underside_n:["Underside shear force","mN"],caps_n:["Both caps · shear force","mN"],
+  negative_cap_n:["−Z cap shear force","mN"],positive_cap_n:["+Z cap shear force","mN"],
+  normal_n:["Blocked normal reaction","mN"],reaction_n:["Inferred reaction","mN"],
+  dissipation_w:["Viscous dissipation","mW"],underside_distance_m:["Underside sample distance","mm"],
+  caps_distance_m:["Cap sample distance","mm"]
+};
+for(const [field,[title]] of Object.entries(quantities)) get("metric").add(new Option(title,field));
+const fmt=(v,digits=6)=>v && (Math.abs(v)<1e-4 || Math.abs(v)>=1e5)
+  ? v.toExponential(digits-1) : String(Number(v.toPrecision(digits)));
+const signed=v=>(v>0?"+":"")+fmt(v);
+const grid=n=>n+"³";
+const closest=(rows,offset)=>rows.reduce((a,b)=>Math.abs(b.offset-offset)<Math.abs(a.offset-offset)?b:a);
+const slider=get("shift");
+
+function choose(id,values,label,preferred) {
+  const node=get(id);
+  const before=node.value || String(preferred);
+  node.replaceChildren(...values.map(v=>new Option(label(v),v)));
+  node.value=values.some(v=>String(v)===before)?before:String(preferred);
+  if(node.selectedIndex<0) node.selectedIndex=0;
+  return node.value;
+}
+
+// Each group contains the whole-cell controls on either side of every fractional sample.
+function series(group,field) {
+  const samples=group.slice().sort((a,b)=>a.offset-b.offset);
+  const controls=new Map(samples.filter(r=>Number.isInteger(r.offset)).map(r=>[r.offset,r[field]]));
+  return samples.map(r=>{
+    const lo=Math.floor(r.offset), hi=Math.ceil(r.offset), t=r.offset-lo;
+    const estimate=controls.get(lo)+t*(controls.get(hi)-controls.get(lo));
+    return {...r,value:1000*r[field],estimate:1000*estimate,delta:1000*(r[field]-estimate)};
+  });
+}
+
+function plot(svg,curves,includeZero) {
+  const width=svg.clientWidth, left=80, right=width-24, base=174;
+  const flat=curves.flatMap(c=>c.rows.map(r=>r[c.key]));
+  let low=Math.min(...flat), high=Math.max(...flat);
+  if(includeZero){low=Math.min(0,low);high=Math.max(0,high);}
+  // Keep axis labels distinct when a quantity is constant to numerical precision.
+  const pad=Math.max((high-low || Math.abs(high) || 1)*.09,Math.abs(high)*.0003);
+  low-=pad;
+  high+=pad;
+  const extent=curves.reduce((e,c)=>Math.max(e,-c.rows[0].offset,c.rows[c.rows.length-1].offset),1);
+  const x=t=>left+(right-left)*(t/extent+1)/2;
+  const y=v=>base-(base-10)*(v-low)/(high-low);
+  const steps=width<340?2:4;
+  let drawing="";
+  for(let j=0;j<=steps;j++){
+    const t=extent*(2*j/steps-1);
+    drawing+=`<path d="M${x(t)} 10V${base}" stroke="#e8eef0"/><text x="${x(t)}" y="198" text-anchor="middle">${signed(t)}</text>`;
+  }
+  for(let j=0;j<=4;j++){
+    const v=low+(high-low)*j/4;
+    drawing+=`<path d="M${left} ${y(v)}H${right}" stroke="#d6e0e4"/><text x="${left-7}" y="${y(v)+4}" text-anchor="end">${fmt(v,5)}</text>`;
+  }
+  if(low<0 && high>0) drawing+=`<path d="M${left} ${y(0)}H${right}" stroke="#819aa7"/>`;
+  for(const {rows,key,color,dash} of curves) {
+    const path=rows.map(r=>x(r.offset)+","+y(r[key])).join(" ");
+    drawing+=`<polyline points="${path}" fill="none" stroke="var(--${color})" stroke-width="2.5" stroke-dasharray="${dash}"/>`;
+    for(const r of rows) {
+      const cx=x(r.offset),cy=y(r[key]);
+      if(color==="control") drawing+=`<rect x="${cx-5}" y="${cy-5}" width="10" height="10" fill="white" stroke="var(--control)" stroke-width="2"/>`;
+      else drawing+=`<circle cx="${cx}" cy="${cy}" r="4" fill="var(--${color})" stroke="white"/>`;
+    }
+  }
+  svg.innerHTML=drawing+"<g></g>";
+  svg.onclick=e=>selectOffset(extent*(2*(e.clientX-svg.getBoundingClientRect().left-left)/(right-left)-1));
+  return offset=>{
+    svg.querySelector("g").innerHTML=`<path d="M${x(offset)} 6V${base+4}" stroke="#153347" stroke-width="1.6" stroke-dasharray="2 3"/>`;
+  };
+}
+
+let groups,active,peer,unit,markers;
+let position=.5;
+function selectOffset(offset) {
+  const r=closest(active,offset);
+  position=r.offset;
+  slider.value=active.indexOf(r);
+  for(const mark of markers) mark(position);
+  const axis=r.axis.toUpperCase();
+  const shift=signed(1000*position/r.edge);
+  const selection=`${axis} shift · ${signed(position)} cells · ${shift} mm`;
+  slider.setAttribute("aria-valuetext",selection);
+  get("selected").textContent=selection;
+  get("value").textContent=`Measured ${fmt(r.value,8)} ${unit}`;
+  get("estimate").textContent=`Control ${fmt(r.estimate,8)} ${unit}`;
+  get("delta").textContent=`${grid(r.edge)} · ${signed(r.delta)} ${unit}`;
+  if(peer){
+    const sample=peer.find(row=>row.offset===position);
+    get("other").textContent=grid(peer[0].edge)+" · "+(sample?signed(sample.delta)+" "+unit:"No sample");
+  }
+  const a=r.clearance_low_m, b=r.clearance_high_m;
+  get("domain").style.gridTemplateColumns=`${a}fr ${1-a-b}fr ${b}fr`;
+  get("low").textContent="−"+axis;
+  get("high").textContent="+"+axis;
+  get("clearance").textContent=`Clearance to −${axis} is ${fmt(a*1000)} mm and to +${axis} is ${fmt(b*1000)} mm.`;
+  const note=Number.isInteger(position)?"This sample defines the control.":
+    `The line between ${signed(Math.floor(position))} and ${signed(Math.ceil(position))} cells gives ${fmt(r.estimate,8)} ${unit}.`;
+  get("explain").textContent=`${note} Measured minus control on ${grid(r.edge)} is ${signed(r.delta)} ${unit}.`;
+  get("summary").textContent=`Across grids at ${signed(position)} cells · ${unit}`;
+  const body=get("rows");
+  body.replaceChildren();
+  for(const [n,rows] of groups){
+    const tr=body.insertRow();
+    tr.classList.toggle("current",n===r.edge);
+    const th=document.createElement("th");
+    th.scope="row";
+    th.textContent=grid(n);
+    tr.append(th);
+    const sample=rows.find(row=>row.offset===position);
+    const peak=rows.reduce((v,row)=>Math.max(v,Math.abs(row.delta)),0);
+    const values=sample?[signed(1000*position/n),fmt(sample.value,8),fmt(sample.estimate,8),signed(sample.delta)]:["—","—","—","—"];
+    values.push(fmt(peak));
+    values.forEach((value,i)=>{
+      const cell=tr.insertCell();
+      cell.textContent=value;
+      cell.dataset.title=body.closest("table").tHead.rows[0].cells[i+1].textContent;
+    });
+  }
+}
+
+function draw() {
+  const curves=[{rows:active,key:"delta",color:"main",dash:"none"}];
+  if(peer) curves.push({rows:peer,key:"delta",color:"peer",dash:"3 4"});
+  markers=[
+    plot(get("response"),[
+      {rows:active,key:"value",color:"main",dash:"none"},
+      {rows:active.filter(r=>Number.isInteger(r.offset)),key:"estimate",color:"control",dash:"8 5"}
+    ],false),
+    plot(get("difference"),curves,true)
+  ];
+  selectOffset(position);
+}
+
+function render() {
+  let data=study;
+  for(const [field,names,preferred] of [
+    ["wall",{planar:"Planar","full-cell":"Full cell",average:"Averaged"},"planar"],
+    ["axis",{x:"X",y:"Y",z:"Z"},"y"],
+    ["window",{startup:"Startup",hold:"Hold"},"hold"]
+  ]){
+    const keys=Object.keys(names).filter(k=>data.some(r=>r[field]===k));
+    const value=choose(field,keys,key=>names[key],preferred);
+    data=data.filter(r=>r[field]===value);
+  }
+  const edges=[...new Set(data.map(r=>r.edge))].sort((a,b)=>b-a);
+  const edge=Number(choose("edge",edges,grid,edges[0]));
+  const others=edges.filter(n=>n!==edge);
+  const field=get("metric").value;
+  const [title,units]=quantities[field];
+  unit=units;
+  groups=new Map(edges.map(n=>[n,series(data.filter(r=>r.edge===n),field)]));
+  active=groups.get(edge);
+  peer=others.length?groups.get(Number(choose("peer",others,grid,others[0]))):null;
+  get("comparison").hidden=!peer;
+  get("secondary").hidden=get("other").hidden=!peer;
+  get("period").textContent=`1 m cube · ${fmt(active[0].start_s*1000)}–${fmt(active[0].end_s*1000)} ms`;
+  get("quantity").textContent=title+" · "+unit;
+  get("departure").textContent="Measured minus control · "+unit;
+  get("measured").textContent=grid(edge)+" measured";
+  get("primary").textContent=grid(edge);
+  if(peer) get("secondary").textContent=grid(peer[0].edge);
+  slider.max=active.length-1;
+  draw();
+}
+document.querySelectorAll("select").forEach(s=>s.onchange=render);
+slider.oninput=()=>selectOffset(active[Number(slider.value)].offset);
+window.addEventListener("resize",draw);
+render();
+</script>
+</html>

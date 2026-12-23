@@ -1,8 +1,21 @@
-//! Positive weighted symmetric strain on the transported dual masses.
+//! Positive weighted viscous rows on the transported dual masses.
+mod channel_end;
+mod channel_sst;
 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
 mod cuda;
+pub use channel_sst::{
+    ChannelSstBalance, ChannelSstReport, SstBoundaries, SstInflow, SstProduction,
+};
 mod cut;
+pub(super) use cut::{Profiles, WallStripAudit, WallStrips};
+pub use cut::{WallSourceResponse, WallStripFootprint, WallStripRegion};
+mod developed;
+mod eddy;
+pub use eddy::ChannelEddyViscosity;
 mod interface;
+mod outer;
+pub mod sst;
+mod wale;
 use super::{
     ForceTorque, VoxelMaterialError, VoxelMaterialState, capacity, check_limit, checked, divide,
     face_mass, faces, gamma, multiply, payload, upper,
@@ -11,7 +24,47 @@ use crate::periodic::lower_plane;
 use crate::{Axis, GridGeometry};
 pub use cut::{CubicWallShear, CutWallCubicEstimate, CutWallEstimate, CutWallShear, CutWallYPlus};
 pub use interface::InterfaceViscosity;
-use interface::Region;
+pub(super) use interface::{InterfaceStrain, Region};
+
+// A tiny strain or force can still give a normal velocity increment
+// after division by a small cell mass. WorkRoundoff covers lost quadratic
+// products. Weights, masses and spectral bounds retain strict checks.
+use super::finite as viscous_value;
+
+impl VoxelMaterialState {
+    fn strain_product(&self, a: f64, b: f64) -> Result<f64, VoxelMaterialError> {
+        if self.strips.is_some() {
+            viscous_value(a * b)
+        } else {
+            super::finite_product(a, b)
+        }
+    }
+    fn viscous_sum(&self, x: f64) -> Result<f64, VoxelMaterialError> {
+        if self.strips.is_some() {
+            viscous_value(x)
+        } else {
+            checked(x)
+        }
+    }
+    fn viscous_product(&self, a: f64, b: f64) -> Result<f64, VoxelMaterialError> {
+        if self.strips.is_some() {
+            viscous_value(a * b)
+        } else {
+            multiply(a, b)
+        }
+    }
+    pub(super) fn viscous_ratio(
+        &self,
+        value: f64,
+        divisor: f64,
+    ) -> Result<f64, VoxelMaterialError> {
+        if self.strips.is_some() && divisor.is_normal() {
+            viscous_value(value / divisor)
+        } else {
+            divide(value, divisor)
+        }
+    }
+}
 
 #[derive(Default)]
 struct WorkRoundoff {
@@ -26,6 +79,14 @@ impl WorkRoundoff {
             return Ok(0.0);
         }
         checked(value)
+    }
+
+    // Multiply the larger velocity by the mass first. If that product
+    // underflows for a normal mass, the smaller velocity cannot recover it.
+    fn weighted_product(&mut self, mass: f64, a: f64, b: f64) -> Result<f64, VoxelMaterialError> {
+        let (large, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+        let scaled = self.product(mass, large)?;
+        self.product(scaled, small)
     }
 
     fn square(
@@ -67,16 +128,38 @@ pub struct ViscosityReport {
     /// Absent for other geometries and for unrepresentable summaries.
     pub cut_wall_shear: Option<CutWallShear>,
     pub wall_reaction: ForceTorque,
+    /// Part of the reported solid shear force (N) whose transpose lands
+    /// on fixed velocity samples, for example at a reentrant corner.
+    /// Positive on the solid. Only the remaining part changes fluid momentum.
+    pub constrained_solid_shear_n: [f64; 3],
     /// Tangential force on exterior walls, indexed by `[axis][low/high][component]`.
     pub domain_wall_force_n: [[[f64; 3]; 2]; 3],
+    /// Maximum rate (1/s) across explicitly advanced strain terms.
     pub spectral_bound: f64,
+    /// Kinetic energy before viscosity, including any wall profiles (J).
     pub kinetic_before: f64,
+    /// Kinetic energy after viscosity, including any wall profiles (J).
     pub kinetic_after: f64,
+    /// Interval-mean viscous loss rate (W), excluding numerical damping.
     pub dissipation: f64,
-    /// Work of prescribed boundary speeds in the numerical frame.
+    /// Work of prescribed boundary speeds, developed end shear and
+    /// temporary strip forcing, including both terms below.
     pub prescribed_work_j: f64,
+    /// Work of the acceleration predictor during the two wall stages.
+    pub strip_source_work_j: f64,
+    /// Work of translating wall means into and out of the predictor.
+    /// Together with strip_source_work_j this counts the net work left
+    /// in the viscous update. The full pressure and body impulses follow.
+    pub strip_reset_work_j: f64,
+    /// Velocity-increment correction from explicitly sampled impulses.
+    pub explicit_correction_j: f64,
+    /// Loss from off-midpoint integration of implicit wall layers.
+    pub implicit_damping_j: f64,
+    /// Power residual of the explicit strain assembly (W).
     pub work_error: f64,
     pub work_budget: f64,
+    /// Absolute residual in ΔK − work + dt × dissipation + implicit
+    /// damping − explicit correction, in joules.
     pub identity_error: f64,
     pub arithmetic_budget: f64,
 }
@@ -121,6 +204,9 @@ fn panel_stiffness(
 
 pub(crate) struct MaterialViscosityWorkspace {
     grid: GridGeometry,
+    eddy: Option<eddy::Wale>,
+    sst: Option<Box<channel_sst::Channel>>,
+    quadratic_outer: bool,
     #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
     pub(super) gpu: Option<rheon_cuda::CutWorkspace>,
     ku: [Vec<f64>; 3],
@@ -130,6 +216,7 @@ pub(crate) struct MaterialViscosityWorkspace {
     power_roundoff: WorkRoundoff,
     cut_shear_totals: cut::ShearTotals,
     wall_reaction: ForceTorque,
+    constrained_solid_shear_n: [f64; 3],
     domain_wall_force_n: [[[f64; 3]; 2]; 3],
     prescribed_power: f64,
     allocated_bytes: usize,
@@ -143,6 +230,9 @@ impl MaterialViscosityWorkspace {
         check_limit(allocated_bytes, limit)?;
         Ok(Self {
             grid: grid.clone(),
+            eddy: None,
+            sst: None,
+            quadratic_outer: false,
             #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
             gpu: None,
             ku,
@@ -152,6 +242,7 @@ impl MaterialViscosityWorkspace {
             power_roundoff: WorkRoundoff::default(),
             cut_shear_totals: Default::default(),
             wall_reaction: ForceTorque::default(),
+            constrained_solid_shear_n: [0.; 3],
             domain_wall_force_n: [[[0.0; 3]; 2]; 3],
             prescribed_power: 0.0,
             allocated_bytes,
@@ -160,16 +251,31 @@ impl MaterialViscosityWorkspace {
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.allocated_bytes
     }
+    // The next strain assembly rebuilds both fields. A periodic energy
+    // audit can borrow them before assembly or between diffusion and
+    // projection, which uses neither field.
+    pub(super) fn energy_scratch(&mut self) -> (&mut [Vec<f64>; 3], &mut [Vec<f64>; 3]) {
+        (&mut self.ku, &mut self.row_bound)
+    }
     fn strain(
         &mut self,
         state: &VoxelMaterialState,
         dofs: &[Dof],
         weight: f64,
     ) -> Result<(), VoxelMaterialError> {
-        self.strain_with_trace(state, dofs, weight, 0.0)
+        self.strain_with_trace::<false>(state, dofs, weight, 0.0)
     }
 
-    fn strain_with_trace(
+    fn solid_strain(
+        &mut self,
+        state: &VoxelMaterialState,
+        dofs: &[Dof],
+        weight: f64,
+    ) -> Result<(), VoxelMaterialError> {
+        self.strain_with_trace::<true>(state, dofs, weight, 0.0)
+    }
+
+    fn strain_with_trace<const SOLID: bool>(
         &mut self,
         state: &VoxelMaterialState,
         dofs: &[Dof],
@@ -188,15 +294,12 @@ impl MaterialViscosityWorkspace {
             if dof.mass == 0.0 && speed == 0.0 {
                 continue;
             }
-            strain =
-                checked(strain + multiply(dof.coefficient, state.velocity[dof.axis][dof.index])?)?;
-            absolute_strain = upper(
-                absolute_strain
-                    + upper(multiply(
-                        dof.coefficient.abs(),
-                        state.velocity[dof.axis][dof.index].abs(),
-                    )?)?,
-            )?;
+            let term = state.strain_product(dof.coefficient, speed)?;
+            strain = viscous_value(strain + term)?;
+            if term != 0. || absolute_strain != 0. {
+                let magnitude = if term == 0. { 0. } else { term.abs().next_up() };
+                absolute_strain = viscous_value((absolute_strain + magnitude).next_up())?;
+            }
             if dof.mass > 0.0 {
                 let root = dof.mass.sqrt().next_down();
                 alpha[i] = upper(divide(dof.coefficient.abs(), root)?)?;
@@ -215,22 +318,31 @@ impl MaterialViscosityWorkspace {
         if trace != 0.0 {
             let work = self
                 .power_roundoff
-                .product(trace, multiply(weight, strain)?)?;
+                .product(trace, state.viscous_product(weight, strain)?)?;
             self.prescribed_power = checked(self.prescribed_power + work)?;
         }
         for (i, dof) in dofs.iter().enumerate() {
             if dof.mass == 0.0 {
                 let speed = state.velocity[dof.axis][dof.index];
-                if speed != 0.0 {
-                    let value = multiply(multiply(weight, dof.coefficient)?, strain)?;
-                    self.prescribed_power = checked(
-                        self.prescribed_power + self.power_roundoff.product(speed, value)?,
-                    )?;
+                if SOLID || speed != 0.0 {
+                    let value = state.strain_product(multiply(weight, dof.coefficient)?, strain)?;
+                    if SOLID {
+                        // A fixed sample can carry a force even at zero
+                        // velocity. Record the same transpose that would
+                        // have acted on a free mass, without applying it.
+                        let total = &mut self.constrained_solid_shear_n[dof.axis];
+                        *total = state.viscous_sum(*total + value)?;
+                    }
+                    if speed != 0.0 {
+                        self.prescribed_power = checked(
+                            self.prescribed_power + self.power_roundoff.product(speed, value)?,
+                        )?;
+                    }
                 }
                 continue;
             }
-            let value = multiply(multiply(weight, dof.coefficient)?, strain)?;
-            self.ku[dof.axis][dof.index] = checked(self.ku[dof.axis][dof.index] + value)?;
+            let value = state.strain_product(multiply(weight, dof.coefficient)?, strain)?;
+            self.ku[dof.axis][dof.index] = viscous_value(self.ku[dof.axis][dof.index] + value)?;
             let bound = upper(multiply(upper(multiply(weight, alpha[i])?)?, alpha_sum)?)?;
             self.row_bound[dof.axis][dof.index] =
                 upper(self.row_bound[dof.axis][dof.index] + bound)?;
@@ -243,7 +355,13 @@ impl MaterialViscosityWorkspace {
         cancelled: impl FnMut() -> bool,
     ) -> Result<f64, VoxelMaterialError> {
         self.assemble_region(state, Region::Whole, cancelled)?;
-        Ok(self.spectral_bound())
+        let base = self.spectral_bound();
+        if self.quadratic_outer {
+            // See outer.rs for the full three-component work bound.
+            upper(multiply(3., base)?)
+        } else {
+            Ok(base)
+        }
     }
 
     fn assemble_region(
@@ -255,18 +373,37 @@ impl MaterialViscosityWorkspace {
         if &self.grid != state.geometry() {
             return Err(VoxelMaterialError::GeometryMismatch);
         }
+        self.reset();
+        if let Some(model) = &mut self.eddy {
+            model.prepare(state, &mut cancelled)?;
+        }
+        self.assemble_bulk(state, region, &mut cancelled)?;
+        self.assemble_end_shear(state)?;
+        if let Some(model) = &mut self.sst {
+            model.record_bulk_work(state, self.dissipation)?;
+        }
+        if !matches!(region, Region::Exterior(..)) {
+            self.assemble_solid_shear(state, &mut cancelled)?;
+        }
+        if self.quadratic_outer {
+            if !matches!(region, Region::Whole) {
+                return Err(VoxelMaterialError::InvalidSettings);
+            }
+            self.assemble_quadratic_outer(state, &mut cancelled)
+        } else {
+            self.assemble_exterior_shear(state, region, &mut cancelled)
+        }
+    }
+
+    fn reset(&mut self) {
         self.dissipation = 0.0;
         self.strain_work_scale = 0.0;
         self.power_roundoff = WorkRoundoff::default();
         self.cut_shear_totals = Default::default();
         self.wall_reaction = ForceTorque::default();
+        self.constrained_solid_shear_n = [0.; 3];
         self.domain_wall_force_n = [[[0.0; 3]; 2]; 3];
         self.prescribed_power = 0.0;
-        self.assemble_bulk(state, region, &mut cancelled)?;
-        if !matches!(region, Region::Exterior(..)) {
-            self.assemble_solid_shear(state, &mut cancelled)?;
-        }
-        self.assemble_exterior_shear(state, region, &mut cancelled)
     }
 
     fn spectral_bound(&self) -> f64 {
@@ -275,6 +412,18 @@ impl MaterialViscosityWorkspace {
             .flat_map(|v| v.iter())
             .copied()
             .fold(0.0_f64, f64::max)
+    }
+
+    // The wall limit of the eddy viscosity is zero. Only interior strains use the
+    // enhanced coefficient. Their stresses and stability bound share it.
+    pub(super) fn bulk_viscosity(&self, state: &VoxelMaterialState, i: usize) -> f64 {
+        if let Some(model) = &self.sst {
+            return model.dynamic_viscosity(i);
+        }
+        match &self.eddy {
+            Some(model) => model.effective[i],
+            None => state.materials.viscosity(state.liquid_fraction[i]),
+        }
     }
 
     fn assemble_bulk(
@@ -293,6 +442,9 @@ impl MaterialViscosityWorkspace {
         for a in &mut self.row_bound {
             a.fill(0.0);
         }
+        if let Some(axis) = state.developed_axis {
+            return self.assemble_developed(state, axis, cancelled);
+        }
         let n = self.grid.counts();
         let h = self.grid.spacing();
         let v = self.grid.cell_volume();
@@ -306,11 +458,7 @@ impl MaterialViscosityWorkspace {
                     if region.covered(p) || state.solid_cell(p) {
                         continue;
                     }
-                    let mu = checked(
-                        state
-                            .materials
-                            .viscosity(state.liquid_fraction[self.grid.cell_unchecked(p)]),
-                    )?;
+                    let mu = checked(self.bulk_viscosity(state, self.grid.cell_unchecked(p)))?;
                     for d in 0..3 {
                         let mut hi = p;
                         hi[d] += 1;
@@ -361,7 +509,7 @@ impl MaterialViscosityWorkspace {
                         let mut mu = [0.0; 4];
                         for (coefficient, cell) in mu.iter_mut().zip(cells) {
                             let i = self.grid.cell_unchecked(cell);
-                            let viscosity = state.materials.viscosity(state.liquid_fraction[i]);
+                            let viscosity = self.bulk_viscosity(state, i);
                             *coefficient = match cut {
                                 Some(g) => multiply(viscosity, g.fluid_volumes()[i])?,
                                 None => viscosity,
@@ -426,7 +574,7 @@ impl MaterialViscosityWorkspace {
                         return Err(VoxelMaterialError::Cancelled);
                     }
                     fluid[d] = side * (counts[d] - 1);
-                    if region.covered(fluid) {
+                    if region.covered(fluid) || state.solid_cell(fluid) {
                         continue;
                     }
                     let stiffness = panel_stiffness(state, normal, fluid)?;
@@ -438,7 +586,12 @@ impl MaterialViscosityWorkspace {
                             let dof = region.sample(state, a, p, 1.0)?;
                             let speed = checked(state.velocity[a][dof.index] + frame_speed[a])?;
                             let reaction = multiply(stiffness, speed)?;
-                            self.strain_with_trace(state, &[dof], stiffness, frame_speed[a])?;
+                            self.strain_with_trace::<false>(
+                                state,
+                                &[dof],
+                                stiffness,
+                                frame_speed[a],
+                            )?;
                             let force = &mut self.domain_wall_force_n[d][side][a];
                             *force = checked(*force + reaction)?;
                         }
@@ -482,7 +635,7 @@ impl MaterialViscosityWorkspace {
                     p[a] += offset;
                     let dof = Dof::sample(state, a, p, 1.0)?;
                     let force = multiply(stiffness, state.velocity[a][dof.index])?;
-                    self.strain(state, &[dof], stiffness)?;
+                    self.solid_strain(state, &[dof], stiffness)?;
                     let mut position = grid
                         .face_position(tangent, p)
                         .ok_or(VoxelMaterialError::GeometryMismatch)?;
@@ -517,6 +670,68 @@ impl MaterialViscosityWorkspace {
         dt: f64,
         spectral_bound: f64,
         region: Region,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<(ViscosityReport, f64, f64), VoxelMaterialError> {
+        self.advance_with_mass(
+            state,
+            dt,
+            spectral_bound,
+            matches!(region, Region::Whole),
+            |s, axis, p, _| region.mass(s, axis, p),
+            cancelled,
+        )
+    }
+
+    /// Apply the same strain rows with a diagonal change of inertia.
+    /// The original row bounds R dominate the symmetric strain matrix
+    /// K in the sense K <= diag(R_i m_i), from 2ab <= a² + b² on
+    /// each mass-normalized cross term. Thus max R_i m_i / M_i bounds
+    /// the spectrum with the new masses M. Fixed faces stay fixed.
+    pub(super) fn apply_with_cut_mass(
+        &mut self,
+        state: &mut VoxelMaterialState,
+        masses: &[Vec<f64>; 3],
+        dt: f64,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<ViscosityReport, VoxelMaterialError> {
+        self.assemble_region(state, Region::Whole, &mut cancelled)?;
+        let mut bound = 0.0_f64;
+        for axis in Axis::ALL {
+            let d = axis.index();
+            let [nx, ny, _] = self.grid.face_counts(axis);
+            for (i, &row) in self.row_bound[d].iter().enumerate() {
+                if row == 0. {
+                    continue;
+                }
+                let p = [i % nx, i / nx % ny, i / (nx * ny)];
+                let old = face_mass(state, state.liquid_fraction(), axis, p)?;
+                let ratio = upper(divide(old, masses[d][i])?)?;
+                bound = bound.max(upper(multiply(row, ratio)?)?);
+            }
+        }
+        self.advance_with_mass(
+            state,
+            dt,
+            bound,
+            true,
+            |_, axis, _, i| Ok(masses[axis.index()][i]),
+            cancelled,
+        )
+        .map(|(report, _, _)| report)
+    }
+
+    fn advance_with_mass(
+        &mut self,
+        state: &mut VoxelMaterialState,
+        dt: f64,
+        spectral_bound: f64,
+        check_decay: bool,
+        mass_at: impl Fn(
+            &VoxelMaterialState,
+            Axis,
+            [usize; 3],
+            usize,
+        ) -> Result<f64, VoxelMaterialError>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<(ViscosityReport, f64, f64), VoxelMaterialError> {
         let number = multiply(dt, spectral_bound)?;
@@ -539,18 +754,28 @@ impl MaterialViscosityWorkspace {
                 for j in 0..dims[1] {
                     for i in 0..dims[0] {
                         let p = [i, j, k];
-                        let mass = region.mass(state, axis, p)?;
+                        let index = self.grid.face_unchecked(axis, p);
+                        let mass = mass_at(state, axis, p, index)?;
                         if mass == 0. {
                             continue;
                         }
-                        let index = self.grid.face_unchecked(axis, p);
                         let old = state.velocity[d][index];
                         let force = self.ku[d][index];
                         if old.to_bits() == 0 && force == 0.0 {
                             continue;
                         }
-                        let delta = -divide(multiply(dt, force)?, mass)?;
-                        let new = checked(old + delta)?;
+                        let impulse = dt * force;
+                        let delta = if impulse.abs() < f64::MIN_POSITIVE
+                            && force != 0.
+                            && mass.is_normal()
+                            && mass < 1.
+                        {
+                            // Divide first if scaling by dt lost significant bits.
+                            state.viscous_product(-dt, force / mass)?
+                        } else {
+                            -state.viscous_ratio(state.viscous_product(dt, force)?, mass)?
+                        };
+                        let new = state.viscous_sum(old + delta)?;
                         for (speed, energy) in [
                             (old, &mut before),
                             (new, &mut after),
@@ -592,10 +817,22 @@ impl MaterialViscosityWorkspace {
             before + after + dissipated + update_energy + prescribed_work_j.abs(),
         )?;
         let arithmetic_budget = upper(direct_arithmetic_budget + propagated)?;
+        if self.quadratic_outer {
+            // A local wall row may add energy. Check the global bound on
+            // the explicit correction before accepting the full update.
+            let allowed = 0.5 * number * dissipated;
+            let excess = checked((update_energy - allowed).max(0.))?;
+            if excess > arithmetic_budget {
+                return Err(VoxelMaterialError::Balance {
+                    stage: "quadratic exterior strain",
+                    actual: excess,
+                    budget: arithmetic_budget,
+                });
+            }
+        }
         // A nested region may gain energy from its partner. The combined
         // update checks decay after both local identities have passed.
-        if identity_error > arithmetic_budget
-            || (matches!(region, Region::Whole) && energy_change > arithmetic_budget)
+        if identity_error > arithmetic_budget || (check_decay && energy_change > arithmetic_budget)
         {
             return Err(VoxelMaterialError::Balance {
                 stage: "viscous energy",
@@ -607,12 +844,17 @@ impl MaterialViscosityWorkspace {
             ViscosityReport {
                 cut_wall_shear: self.cut_shear_totals.report(),
                 wall_reaction: self.wall_reaction,
+                constrained_solid_shear_n: self.constrained_solid_shear_n,
                 domain_wall_force_n: self.domain_wall_force_n,
                 spectral_bound,
                 kinetic_before: before,
                 kinetic_after: after,
                 dissipation: self.dissipation,
                 prescribed_work_j,
+                strip_source_work_j: 0.,
+                strip_reset_work_j: 0.,
+                explicit_correction_j: update_energy,
+                implicit_damping_j: 0.,
                 work_error: power_work_error,
                 work_budget: power_budget,
                 identity_error,
@@ -725,6 +967,45 @@ mod tests {
         assert!((report.wall_reaction.torque_n_m[2] - 0.02).abs() < 1e-14);
         assert!(report.wall_reaction.torque_n_m[1].abs() < 1e-14);
     }
+    fn tiny_periodic_shear(rho: f64) -> Result<VoxelMaterialState, VoxelMaterialError> {
+        let grid = GridGeometry::new([4; 3], [0.25; 3], [0.; 3]).unwrap();
+        let fluid = MaterialProperties::new(rho, rho / 64.).unwrap();
+        let mut state = VoxelMaterialState::new_with_periodic_axes(
+            grid.clone(),
+            MaterialPair::new(fluid, fluid),
+            &[1.; 64],
+            [true; 3],
+            LIMIT,
+        )
+        .unwrap();
+        // The X checkerboard has viscous decay rate 4ν/h² = 1/s.
+        // At density one, every force is half the smallest normal.
+        for (i, u) in state.velocity[1].iter_mut().enumerate() {
+            *u = if i % 2 == 0 { 32. } else { -32. } * f64::MIN_POSITIVE;
+        }
+        let mut workspace = MaterialViscosityWorkspace::new(&grid, LIMIT).unwrap();
+        workspace.apply(&mut state, 1. / 16., || false)?;
+        Ok(state)
+    }
+
+    #[test]
+    fn periodic_shear_recovers_normal_velocity_from_tiny_force() {
+        let state = tiny_periodic_shear(1.).unwrap();
+        for (i, &u) in state.velocity(Axis::Y).iter().enumerate() {
+            assert_eq!(u, if i % 2 == 0 { 30. } else { -30. } * f64::MIN_POSITIVE);
+        }
+    }
+
+    #[test]
+    fn periodic_shear_rejects_a_force_that_rounds_to_zero() {
+        // Scaling both coefficients preserves the decay rate, but the
+        // force on each sample no longer fits in the intermediate array.
+        assert!(matches!(
+            tiny_periodic_shear(2_f64.powi(-64)),
+            Err(VoxelMaterialError::ArithmeticFailure)
+        ));
+    }
+
     #[test]
     fn periodic_strain_uses_one_seam_and_matches_a_shear_wave_decay() {
         const N: usize = 8;

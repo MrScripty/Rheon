@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Flat plate · Rheon</title>
+<style>
+:root {
+  --ink:#122b40;--muted:#506678;--line:#d7e1e7;--a:#006d76;--b:#ad490d;
+  --ref:#60448a; background:#f1f5f7; color:var(--ink);
+  font:15px/1.45 system-ui,-apple-system,sans-serif;
+  font-variant-numeric:tabular-nums;
+}
+*{box-sizing:border-box}
+body,p,h1,h2,h3,dl,dd{margin:0}
+nav,main{max-width:1200px;margin:auto;padding:0 28px}
+header{background:#112b40;color:white}
+nav,.row,.links,.legend,.brand{display:flex;align-items:center;flex-wrap:wrap;gap:8px 15px}
+nav,.row{justify-content:space-between}
+nav{min-height:60px;padding-block:12px}
+.brand{font-size:19px;font-weight:750}
+.brand span{color:#c4dae7;font-size:12px;letter-spacing:.1em;text-transform:uppercase;padding-left:13px;border-left:1px solid #607f90}
+a{font-size:14px;color:#eef7ff;text-underline-offset:4px;text-decoration-color:#8caebf}
+a:hover{text-decoration-color:white}
+h1{font-size:clamp(26px,3vw,34px);letter-spacing:-.035em;line-height:1.18}
+h2{font-size:19px;letter-spacing:-.02em;line-height:1.25}
+h3{font-size:16px}
+.intro{margin:26px 0 16px}
+p,dt,footer{color:var(--muted)}
+p{margin-top:7px}
+.small,dt,footer,.legend{font-size:13px}
+.filters,.pair,.energy{display:grid;gap:16px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.filters{grid-template-columns:auto auto auto 1fr;align-items:end;margin-bottom:14px}
+label{font-size:14px;display:flex;align-items:center;gap:10px;font-weight:650;min-width:0}
+select,button{background:white;font:inherit;font-weight:550;border:1px solid #a6bbc7;border-radius:7px;color:var(--ink);padding:8px 10px;min-width:0;max-width:100%;cursor:pointer}
+button{justify-self:end;font-size:14px}
+select:hover,button:hover{border-color:var(--a)}
+select:disabled{cursor:default;opacity:.8}
+:is(a,button,select,summary):focus-visible{outline:3px solid #388eea;outline-offset:3px}
+article,.box{padding:17px 19px;background:white;border-radius:12px;border:1px solid var(--line);min-width:0;overflow-wrap:anywhere}
+.pair,.box{margin-bottom:16px}
+.a{--c:var(--a)}
+.b{--c:var(--b)}
+article{border-top:3px solid var(--c)}
+article label:first-child, .energy h3{color:var(--c)}
+article select{flex:1}
+article .controls{display:grid;grid-template-columns:1fr auto;gap:12px}
+article .controls label:last-child{font-size:13px}
+dl{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+dd{font-weight:690;font-size:clamp(16px,1.65vw,21px);letter-spacing:-.025em}
+.legend{margin:8px 0 2px;font-weight:650;gap:5px 16px}
+.legend span{color:var(--c);overflow-wrap:anywhere;min-width:0}
+.legend span:before{content:"";display:inline-block;border-top:3px solid;vertical-align:middle;width:20px;margin-right:6px}
+.legend .b:before{border-top-style:dashed}
+.legend .ref{--c:var(--ref)}
+.legend .ref:before{border:2px solid;width:7px;height:7px;transform:rotate(45deg);margin-right:9px}
+.plot{width:100%;display:block;height:254px;font:12px system-ui,sans-serif;color:var(--muted)}
+.plot text{fill:currentColor}
+.empty{color:var(--muted);padding:30px 10px;text-align:center;max-width:36ch;margin:auto}
+.note{color:#754110;background:#fff3df;padding:8px 10px;border-radius:6px;font-size:14px;margin-top:12px}
+.note[hidden],label[hidden]{display:none}
+.row select{font-size:13px;padding:6px}
+.bar{display:grid;grid-template-columns:9.6em 1fr 6.2em;align-items:center;gap:10px;font-size:14px;margin:8px 0}
+.bar div{border-radius:4px;background:#e8eef2;height:12px;overflow:hidden}
+.bar i{height:100%;display:block;background:var(--c)}
+.bar:first-of-type i{background:#405669}
+.bar:last-of-type i{background:repeating-linear-gradient(120deg,var(--c) 0 4px,white 4px 6px)}
+.bar b{text-align:right}
+.energy{border-top:1px solid var(--line);margin-top:14px;padding-top:14px;gap:30px}
+.energy h3{display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px}
+.energy h3 span{color:var(--ink);font-size:15px}
+details{margin-top:12px}
+summary{cursor:pointer;font-weight:620;font-size:14px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:5px 2px;text-align:right;border-bottom:1px solid var(--line)}
+caption{text-align:left;margin:10px 0 4px;font-weight:650}
+footer{padding:0 0 26px}
+@media(max-width:1020px){
+  dl{grid-template-columns:repeat(2,1fr)}
+  .filters{grid-template-columns:auto 1fr}
+  button{justify-self:start}
+  article .controls{grid-template-columns:1fr}
+  .bar{font-size:13px;gap:6px}
+}
+@media(max-width:765px){
+  .pair,.energy{grid-template-columns:1fr}
+  nav,main{padding-inline:16px}
+  .filters{grid-template-columns:1fr}
+  .filters select{flex:1}
+  article,.box{padding:14px}
+  .energy{gap:18px}
+  .bar{grid-template-columns:9.4em 1fr 5.8em;gap:5px}
+  .intro{margin-top:18px}
+}
+@media(max-width:380px){
+  .bar{grid-template-columns:1fr auto}
+  .bar div{grid-row:2;grid-column:1/-1}
+  th,td{font-size:12px}
+}
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="Study files">
+    <div class="brand">Rheon <span>Flow studies</span></div>
+    <div class="links"><a href="method.md">Method</a><a download href="history.csv">History CSV</a><a download href="stations.csv">Stations CSV</a><a download href="profiles.csv">Profiles CSV</a><a download href="streamwise.csv">Streamwise CSV</a></div>
+  </nav>
+</header>
+<main>
+  <section class="intro">
+    <h1>Turbulent flow over a flat plate</h1>
+    <p>Compare two k–ω SST runs with direct numerical simulation (DNS) from KTH. Match at the same momentum thickness Reynolds number, Reθ. Each run can reach it at a different position on the plate.</p>
+  </section>
+  <noscript>Enable JavaScript to compare runs or download the data tables above.</noscript>
+  <div id="study" hidden>
+    <div class="filters">
+      <label>Snapshot <select id="time"></select></label>
+      <label>DNS station · Reθ <select id="station"></select></label>
+      <label>Compare <select id="preset"></select></label>
+      <button id="reset">Reset comparison</button>
+    </div>
+    <div class="pair" id="cases"></div>
+    <div class="pair">
+      <section class="box">
+        <div class="row"><h2>Along the plate</h2><select id="quantity" aria-label="Streamwise quantity"><option>Skin friction · Cf × 10³</option><option>Momentum thickness · Reθ</option></select></div>
+        <div class="legend"></div>
+        <div id="cf"></div>
+        <p class="small" id="caption"></p>
+      </section>
+      <section class="box">
+        <div class="row"><h2>Velocity profile</h2><select id="profile" aria-label="Profile quantity"><option>Speed · U / U∞</option><option>Error · ΔU / U∞</option></select></div>
+        <div class="legend"></div>
+        <div id="velocity"></div>
+        <p class="small">Each DNS point averages the same wall-normal slab as its simulated value. The comparison includes only full cells inside the reference boundary layer.</p>
+      </section>
+    </div>
+    <section class="box">
+      <div class="row"><h2>Energy transfer to turbulence</h2><strong id="interval"></strong></div>
+      <p>Compare the mean flow energy removed by eddy viscosity with the energy supplied to k. A ratio of 1 means the uncapped production equals the eddy work.</p>
+      <div class="energy" id="work"></div>
+      <p class="small">Values in m²/s² per interval, averaged over the flow volume. Each run uses its own bar scale. The limiter can reduce the production actually applied to k.</p>
+    </section>
+    <section class="box">
+      <h2>Inspect the samples</h2>
+      <p class="small">Velocity errors are relative RMS differences. The near-wall comparison uses cells fully inside y⁺ ≤ 30. A dash indicates unavailable data.</p>
+      <div id="tables"></div>
+    </section>
+    <footer>Reference · Schlatter &amp; Örlü, <i>Journal of Fluid Mechanics</i> 659 (2010), 116–126. KTH 2012 update. DOI 10.1017/S0022112010003113. Matching a station tests friction and mean velocity. Transition, separation and CAD loads need separate validation.</footer>
+  </div>
+  <p id="error" role="alert"></p>
+</main>
+<template id="case">
+  <article>
+    <div class="controls">
+      <label><span></span><select class="run"></select></label>
+      <label>Crossing <select class="hit"></select></label>
+    </div>
+    <p class="small setup"></p>
+    <div class="results" role="status"></div>
+  </article>
+</template>
+<script type="application/json" id="data">__PLATE_DATA__</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("data").textContent);
+const $ = id => document.getElementById(id);
+const unique = values => [...new Set(values)];
+const names = unique(data.map(d=>d.case));
+const times = unique(data.map(d=>d.time)).sort((x,y)=>x-y);
+const stations = unique(data.flatMap(d=>d.stations.map(m=>m.re_theta))).sort((x,y)=>x-y);
+const colors = ["#006d76","#ad490d","#60448a"];
+const fixed = (v,n=2) => v==null ? "—" : v.toFixed(n).replace("-","−");
+const pct = v => v==null ? "—" : fixed(v)+"%";
+const label = i => i ? "B" : "A";
+function el(tag, value="", cls="") {
+  const e = document.createElement(tag);
+  e.textContent=value;
+  e.className=cls;
+  return e;
+}
+function choices(control, values, format=String) {
+  control.replaceChildren(...values.map(v=>new Option(format(v),String(v))));
+}
+function card(i) {
+  const c=$("case").content.firstElementChild.cloneNode(true);
+  c.className=i?"b":"a";
+  c.querySelector("span").textContent="Run "+label(i);
+  const run=c.querySelector(".run"), hit=c.querySelector(".hit");
+  choices(run,names);
+  hit.setAttribute("aria-label","Crossing for run "+label(i));
+  run.onchange=()=>{hit.value="1";draw()};
+  hit.onchange=draw;
+  $("cases").append(c);
+  return {run,hit,setup:c.querySelector(".setup"),results:c.querySelector(".results")};
+}
+function metrics(pairs) {
+  const dl=el("dl");
+  for(const [key,v] of pairs){
+    const item=el("div");
+    item.append(el("dt",key),el("dd",v));
+    dl.append(item);
+  }
+  return dl;
+}
+function selectRun(c,i) {
+  const name=c.run.value;
+  const s=data.find(d=>d.case===name && d.time===Number($("time").value));
+  const theta=Number($("station").value);
+  const found=s?s.stations.filter(r=>r.re_theta===theta).sort((x,y)=>x.crossing-y.crossing):[];
+  const prior=c.hit.value;
+  choices(c.hit,found.map(m=>m.crossing),v=>v+" of "+found.length);
+  if(found.some(m=>String(m.crossing)===prior)) c.hit.value=prior;
+  c.hit.parentElement.hidden=found.length<2;
+  const match=found[c.hit.selectedIndex];
+  c.setup.textContent=s ? s.nx+" × "+s.ny+" × 4 · "+(s.matched?"Work-matched":"Cell strain")+" · "+(s.donor?"Donor":"Centered")+" · "+(s.lid?"Slip lid":"Open top")+" · H "+fixed(s.height*1000,1)+" mm · Δt ≤ "+Number((s.dt_max*1000).toPrecision(5))+" ms" : "";
+  c.results.replaceChildren();
+  if(!s) c.results.append(el("p","No snapshot at this time.","note"));
+  else if(!match) c.results.append(el("p","No crossing of the selected station. Maximum Reθ "+fixed(s.re_theta_max,1)+".","note"));
+  else {
+    c.results.append(metrics([["Cf bias",pct(match.cf_bias_pct)],["U error",pct(match.u_relative_pct)],["Near-wall error",pct(match.near_u_relative_pct)],["x / L",fixed(match.x,4)]]));
+    c.results.append(el("p","Cf "+fixed(match.cf,6)+" · DNS "+fixed(match.cf_ref,6)+" · "+match.cells+" layers · First y⁺ "+fixed(match.y_plus_first),"small"));
+  }
+  return {s,match,i,name};
+}
+function chart(id, curves, marks, xlabel, ylabel, message) {
+  const host=$(id);
+  const points=curves.flatMap(c=>c.points).concat(marks.map(m=>m.point));
+  if(!points.length){ host.replaceChildren(el("p",message,"empty")); return }
+  const width=host.clientWidth, h=254, left=52,right=width-18;
+  const low=Math.min(0,...points.map(q=>q[1])), high=Math.max(0,...points.map(q=>q[1]));
+  const step=(high-low||1)/4;
+  const top=(high===low?1:high)+0.1*step, bottom=low<0?low-0.1*step:0;
+  const xmax=id==="cf"?1:Math.max(...points.map(q=>q[0]));
+  const x=v=>left+(right-left)*v/xmax, y=v=>202-167*(v-bottom)/(top-bottom);
+  const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+  svg.setAttribute("class","plot");
+  svg.setAttribute("role","img");
+  svg.setAttribute("aria-label",ylabel+" by "+xlabel+". Data in Inspect the samples.");
+  function add(tag,attributes,content=""){
+    const item=document.createElementNS(svg.namespaceURI,tag);
+    for(const [key,value] of Object.entries(attributes))item.setAttribute(key,value);
+    item.textContent=content;
+    svg.append(item);
+  }
+  const line=(x1,y1,x2,y2,stroke="#dde5ea",dash="none")=>add("line",{x1,y1,x2,y2,stroke,"stroke-dasharray":dash});
+  const text=(x,y,value,anchor="middle")=>add("text",{x,y,"text-anchor":anchor},value);
+  text(left,16,ylabel,"start");
+  text((right+left)/2,247,xlabel);
+  const ticks=width<370?4:5;
+  for(let i=0;i<=ticks;i++){
+    const v=i*xmax/ticks;
+    line(x(v),32,x(v),202);
+    text(x(v),221,String(Number(v.toPrecision(3))));
+  }
+  for(let i=0;i<=4;i++){
+    const v=low+i*step;
+    line(left,y(v),right,y(v));
+    text(left-8,y(v)+4,String(Number(Math.abs(v)<step*1e-10?0:v.toPrecision(3))),"end");
+  }
+  line(left,y(0),right,y(0),"#9eb2be");
+  for(const {points,index} of curves){
+    add("polyline",{points:points.map(([a,b])=>[x(a),y(b)].join(",")).join(" "),fill:"none",stroke:colors[index],"stroke-width":2.5,"stroke-dasharray":index?"7 4":"none"});
+    if(points.length===1) add("circle",{cx:x(points[0][0]),cy:y(points[0][1]),r:3,fill:colors[index]});
+  }
+  for(const {point:[a,b],index} of marks){
+    if(index===2)add("rect",{x:-3,y:-3,width:6,height:6,transform:"translate("+x(a)+" "+y(b)+") rotate(45)",fill:"white",stroke:colors[index],"stroke-width":1.6});
+    else {
+      line(x(a),y(b),x(a),202,colors[index],"3 3");
+      add("circle",{cx:x(a),cy:y(b),r:4,fill:colors[index],stroke:"white"});
+    }
+  }
+  host.replaceChildren(svg);
+}
+function plots(pair) {
+  const theta=$("quantity").selectedIndex===1, error=$("profile").selectedIndex===1;
+  const friction=[], marks=[], speed=[], dns=[];
+  for(const {i,s,match:m} of pair) {
+    if(!s) continue;
+    friction.push({index:i,points:s.stream.map(([x,cf,re])=>[x,theta?re:1000*cf])});
+    if(!m) continue;
+    marks.push({index:i,point:[m.x,theta?m.re_theta:1000*m.cf]});
+    if(!theta) marks.push({index:2,point:[m.x,1000*m.cf_ref]});
+    if(!m.profile.length) continue;
+    speed.push({index:i,points:m.profile.map(([y,u,r])=>[y,error?u-r:u])});
+    if(!error) for(const [y,,r] of m.profile)dns.push({index:2,point:[y,r]});
+  }
+  chart("cf",friction,marks,"Distance along plate · x / L",theta?"Reθ":"Cf × 10³","No streamwise data for this snapshot.");
+  chart("velocity",speed,dns,"Wall distance · DNS y⁺",error?"ΔU / U∞":"U / U∞","No matched velocity samples. Try a later time or a lower Reθ.");
+  $("caption").textContent=theta?"Circles mark the selected crossing on each curve.":"Circles show the selected crossings. Diamonds place the DNS friction at those positions for comparison.";
+  for(const [j,legend] of [...document.querySelectorAll(".legend")].entries()){
+    legend.replaceChildren(...pair.filter(r=>j?r.match?.profile.length:r.s).map(r=>el("span",label(r.i)+" · "+r.name,r.i?"b":"a")));
+    if(j?dns.length:marks.some(r=>r.index===2))legend.append(el("span","DNS","ref"));
+  }
+}
+function work({s,i,name}) {
+  const group=el("div","",i?"b":"a");
+  const title=el("h3",label(i)+" · "+name);
+  group.append(title);
+  if(!s){group.append(el("p","No snapshot at this time."));return group}
+  const ratio=s.eddy_work>0?s.uncapped/s.eddy_work:null;
+  title.append(el("span",ratio===null?"No positive eddy work":fixed(ratio)+"× eddy work"));
+  const scale=Math.max(s.uncapped,s.eddy_work,s.produced);
+  for(const [text,v] of [["Eddy work",s.eddy_work],["Uncapped source",s.uncapped],["Applied to k",s.produced]]){
+    const row=el("div",text,"bar"), track=el("div"), fill=el("i");
+    fill.style.width=(scale>0?100*Math.max(0,v)/scale:0)+"%";
+    track.append(fill);
+    row.append(track,el("b",v.toPrecision(4)));
+    group.append(row);
+  }
+  return group;
+}
+function table(title, headings, rows) {
+  const t=el("table");
+  t.append(el("caption",title));
+  const head=t.createTHead().insertRow();
+  for(const heading of headings)head.append(el("th",heading));
+  const body=t.createTBody();
+  for(const values of rows) {
+    const row=body.insertRow();
+    for(const v of values)row.insertCell().textContent=v;
+  }
+  return t;
+}
+function inspect({s,i,name,match}) {
+  const box=el("details");
+  box.append(el("summary",label(i)+" · "+name));
+  if(!s){box.append(el("p","No snapshot at this time."));return box}
+  box.append(el("p","ReL "+s.re_l+" · Inlet k "+s.k_inf+" m²/s² · Inlet ω "+s.omega_inf+" s⁻¹","small"));
+  if(match)box.append(table("At x / L = "+fixed(match.x,5),["y⁺","U / U∞","DNS","ΔU / U∞"],match.profile.map(([y,u,r])=>[fixed(y,2),fixed(u,5),fixed(r,5),fixed(u-r,5)])));
+  box.append(table("Along the plate",["x / L","Reθ","Cf × 10³"],s.stream.map(([x,cf,re])=>[fixed(x,4),fixed(re,2),fixed(cf*1000,5)])));
+  return box;
+}
+const cards=[card(0),card(1)];
+const presets=[
+  ["Production rule · 80 layers","plain80","work80"],
+  ["Production rule · 120 layers","plain120","work120"],
+  ["Grid · 48 vs 80 layers","work48","work80"],
+  ["Grid · 80 vs 120 layers","work80","work120"],
+  ["Grid · 120 vs 160 layers","work120","work160"],
+  ["Streamwise resolution","work80","wide80"],
+  ["Half step limit","work80","half80"],
+  ["Quarter step limit","work80","quarter80"],
+  ["Domain height","work80","upper80"],
+  ["Momentum scheme","work80","donor80"]
+].filter(([,a,b])=>names.includes(a)&&names.includes(b));
+function draw(){
+  const pair=cards.map(selectRun);
+  $("preset").selectedIndex=1+presets.findIndex(([,a,b])=>a===pair[0].name && b===pair[1].name);
+  plots(pair);
+  const time=Number($("time").value);
+  $("interval").textContent=fixed(time-0.5,1)+"–"+fixed(time,1)+" s";
+  $("work").replaceChildren(...pair.map(work));
+  $("tables").replaceChildren(...pair.map(inspect));
+}
+function reset(){
+  cards[0].run.value=names.includes("plain80")?"plain80":names[0];
+  cards[1].run.value=names.includes("work80")?"work80":names[1]??names[0];
+  $("time").value=times.includes(2)?2:times.at(-1);
+  $("station").selectedIndex=0;
+  $("quantity").selectedIndex=$("profile").selectedIndex=0;
+  for(const c of cards)c.hit.value="1";
+  draw();
+}
+try{
+  choices($("preset"),["Custom",...presets.map(p=>p[0])]);
+  $("preset").firstElementChild.disabled=true;
+  $("preset").parentElement.hidden=!presets.length;
+  $("preset").onchange=()=>{
+    const [,a,b]=presets[$("preset").selectedIndex-1];
+    cards[0].run.value=a;
+    cards[1].run.value=b;
+    for(const c of cards)c.hit.value="1";
+    draw();
+  };
+  choices($("time"),times,v=>v.toFixed(1)+" s");
+  choices($("station"),stations.length?stations:["No matches"]);
+  $("station").disabled=!stations.length;
+  $("study").hidden=false;
+  $("time").onchange=$("station").onchange=()=>{for(const c of cards)c.hit.value="1";draw()};
+  $("quantity").onchange=$("profile").onchange=()=>plots(cards.map(selectRun));
+  $("reset").onclick=reset;
+  let width=$("study").clientWidth;
+  window.onresize=()=>{if(width!==$("study").clientWidth){width=$("study").clientWidth;plots(cards.map(selectRun))}};
+  reset();
+}catch(error){
+  $("study").hidden=true;
+  $("error").textContent="The comparison could not be displayed. Inspect the CSV files or regenerate this report.";
+  throw error;
+}
+</script>
+</body>
+</html>

@@ -56,11 +56,19 @@ impl Profile {
     }
 }
 
-fn empty_plate(n: usize, offset: f64) -> VoxelMaterialState {
+pub(in crate::voxel_material::viscosity::cut) fn empty_plate(
+    n: usize,
+    offset: f64,
+) -> VoxelMaterialState {
+    plate_grid(n, 16, offset, LIMIT)
+}
+
+fn plate_grid(n: usize, lateral: usize, offset: f64, limit: usize) -> VoxelMaterialState {
+    let t = 1. / lateral as f64;
     let h = 1. / n as f64;
     let grid = GridGeometry::new(
-        [16, n as u64, 16],
-        [0.0625, h, 0.0625],
+        [lateral as u64, n as u64, lateral as u64],
+        [t, h, t],
         [0., -offset * h, 0.],
     )
     .unwrap();
@@ -96,7 +104,7 @@ fn empty_plate(n: usize, offset: f64) -> VoxelMaterialState {
         MeshPolicy::ConvexSolid,
     )
     .unwrap();
-    let cut = CutCellGeometry::from_convex_mesh(&grid, &mesh, LIMIT).unwrap();
+    let cut = CutCellGeometry::from_convex_mesh(&grid, &mesh, limit).unwrap();
     let fluid = MaterialProperties::new(RHO, MU).unwrap();
     VoxelMaterialState::new_with_solid(
         grid.clone(),
@@ -104,7 +112,7 @@ fn empty_plate(n: usize, offset: f64) -> VoxelMaterialState {
         &vec![1.; grid.cell_len()],
         [true, false, true],
         Some(OccupiedSolid::Cut(cut)),
-        LIMIT,
+        limit,
     )
     .unwrap()
 }

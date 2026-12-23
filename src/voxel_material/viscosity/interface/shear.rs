@@ -2,6 +2,9 @@
 //! scatter the force with the transpose of that very same row.
 use super::{Dof, Error, Level, Pair, checked, divide, multiply, upper};
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+
 type Point = [usize; 3];
 
 struct Terms<const N: usize> {
@@ -29,11 +32,11 @@ impl<const N: usize> Terms<N> {
     }
 }
 
-// A flat edge uses at most two coarse endpoints times three axial
+// A flat edge uses at most four coarse endpoints times three axial
 // samples, plus three child velocities. At a corner each of the two
 // derivatives uses one coarse endpoint and one child velocity.
 struct Row {
-    coarse: Terms<6>,
+    coarse: Terms<12>,
     fine: Terms<3>,
 }
 
@@ -53,6 +56,29 @@ impl Row {
         let mut p = std::array::from_fn(|d| pair.block.lower()[d] + q[d] / 2);
         p[b] -= usize::from(!high);
         let odd = q[a] % 2;
+        if pair.cubic && odd == 1 {
+            // For a periodic slab the four neighbours are active even
+            // across the seam. Linear interpolation here adds H_a² u_aa/8
+            // to the midpoint speed before division by the normal width.
+            // The cubic weights sum to one. Keep all signed coefficients
+            // in the same strain row for the transpose and absolute bound.
+            let topology = pair.coarse.state.periodic;
+            let n = pair.coarse.state.grid.counts()[a];
+            let left = p[a];
+            let right = topology.next(a, left, n);
+            for (i, factor) in [
+                (topology.previous(a, left, n), -1. / 16.),
+                (left, 9. / 16.),
+                (right, 9. / 16.),
+                (topology.next(a, right, n), -1. / 16.),
+            ] {
+                let mut sample = p;
+                sample[a] = i;
+                let weight = multiply(-scale, factor)?;
+                self.interpolate(&pair.coarse, a, c, sample, weight, q[c] % 2 == 1)?;
+            }
+            return Ok(width);
+        }
         for end in 0..=odd {
             let mut sample = p;
             sample[a] += end;

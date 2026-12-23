@@ -112,3 +112,5 @@ fn impulsive_plate_grid_sensitivity() {
     sweep(64, 12, [[0.63, 0.33], [0.16, 0.09]]);
     sweep(128, 48, [[0.38, 0.13], [0.05, 0.07]]);
 }
+
+mod ramp;

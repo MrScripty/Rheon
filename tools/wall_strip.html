@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Finite plate · Rheon</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#153347;--soft:#496578;--line:#d6e0e4;--teal:#007768;--orange:#ab471a;--tint:#e8f5f3}
+body{margin:0;background:#f0f4f5;color:var(--ink);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1230px;margin:auto;padding:24px 18px}
+header,.row,.controls{display:flex;align-items:center;flex-wrap:wrap;gap:10px 18px;justify-content:space-between}
+header{border-bottom:1px solid #bdcfd6;padding-bottom:14px}
+small{color:var(--teal);font-weight:750;letter-spacing:.14em}
+h1{font-size:clamp(25px,4vw,34px);line-height:1.2;letter-spacing:-.04em;margin:4px 0}
+h2{font-size:17px;margin:0}
+p{margin:4px 0;color:var(--soft)}
+.controls{justify-content:start;margin:16px 0;gap:10px 14px}
+label{display:grid;gap:4px;font-weight:620;font-size:13px;min-width:0}
+select,button{font:inherit;color:inherit;border:1px solid #96abb7;border-radius:6px;background:white;cursor:pointer}
+select{padding:9px 12px;min-width:0}
+button{padding:6px;min-height:32px;min-width:44px;white-space:nowrap;font-weight:600}
+button:hover{background:#edf5f6}
+button[aria-pressed=true]{background:var(--ink);color:white;border-color:var(--ink)}
+:focus-visible{outline:3px solid #295da1;outline-offset:3px}
+article,section{background:white;border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:0 2px 5px #16394b05}
+section{display:flex;align-items:center;justify-content:space-between;gap:12px 20px;flex-wrap:wrap}
+dl{margin:0;display:flex;flex-wrap:wrap;gap:12px 26px}
+dt{font-size:13px;color:var(--soft)}
+dd{margin:0;font-size:clamp(18px,2vw,23px);font-weight:650}
+#details{flex:1 1 350px;max-width:520px}
+#layers{display:block;width:100%;height:14px;margin:7px 0 3px}
+#protocol,#guide,section p,footer{font-size:14px}
+#protocol{margin:0 0 12px}
+#guide{margin:12px 2px}
+#choices{font-weight:600;color:var(--orange)}
+#panels{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(355px,100%),1fr));gap:14px;align-items:start}
+article p{font-size:13px}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:13px;margin-top:8px}
+th,td{padding:7px 3px;border-bottom:1px solid #e5eaed}
+th:first-child{text-align:left}
+td{white-space:nowrap}
+tr.current{background:var(--tint)}
+td:last-child{width:24%}
+.interval{display:block;margin-top:2px;color:var(--soft);font-size:11px;font-weight:500}
+.bar{display:block;height:6px;margin-top:4px;background:#e7edef;position:relative;border-radius:2px}
+.bar:after{content:"";position:absolute;left:50%;height:10px;top:-2px;border-left:1px solid #597281}
+.bar i{display:block;position:absolute;height:100%;background:currentColor}
+.positive{color:var(--teal)}
+.negative{color:var(--orange)}
+.note{margin:12px 0 0;padding-left:10px;border-left:3px solid #afcbcf;color:var(--ink)}
+footer{margin-top:16px}
+@media(max-width:760px){
+ main{padding:15px 10px}
+ .controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+ select{padding:8px 6px;width:100%}
+ article,section{padding:12px}
+ dl{gap:8px 16px}
+}
+@media(max-width:450px){
+ article,section{padding:10px 8px}
+ table{font-size:12px}
+ th,td{padding:7px 2px}
+ button{padding:4px;min-width:40px}
+}
+@media(max-width:360px){
+ th,td{padding:6px 1px}
+ table{font-size:11px}
+ #metric-label, .controls label:first-child{grid-column:1/-1}
+}
+</style>
+<main>
+<header>
+ <div><small>RHEON &nbsp; / &nbsp; WALL SHEAR</small>
+ <h1>Finite plate refinement</h1><p>Compare a near-wall strip with the planar wall method and an analytical solution.</p></div>
+ <b id="period"></b>
+</header>
+<noscript>This offline report requires JavaScript.</noscript>
+<div class="controls">
+ <label>Case<select id="case"></select></label>
+ <label id="metric-label">Quantity<select id="metric">
+  <option value="mean">Mean shear</option>
+  <option value="endpoint">Endpoint shear</option>
+  <option value="bulk">Bulk velocity</option>
+ </select></label>
+ <label>Grid N<select id="edge"></select></label>
+ <label>Wet fraction<select id="wet"></select></label>
+ <label>Wall method<select id="split"></select></label>
+ <label>Steps<select id="steps"></select></label>
+</div>
+<p id="protocol"></p>
+<section aria-label="Selected measurement" aria-live="polite" aria-atomic="true">
+ <dl>
+  <div><dt>Measured</dt><dd id="measured"></dd></div>
+  <div><dt>Analytical</dt><dd id="exact"></dd></div>
+  <div><dt>Signed error</dt><dd id="error"></dd></div>
+ </dl>
+ <div id="details">
+  <b id="selection"></b>
+  <svg id="layers" aria-hidden="true" preserveAspectRatio="none"></svg>
+  <p id="mesh"></p>
+  <p id="choices"></p>
+ </div>
+</section>
+<p id="guide">Choose a row to update all comparisons. Each table varies one setting. Bars show signed percentage errors on a separate scale for each table, with zero at the centre.</p>
+<div id="panels"></div>
+<footer>
+ <h2>How to read these measurements</h2>
+ <p>Signed error is the measured value divided by the analytical value, minus one, expressed as a percentage. Differences between errors are in percentage points. Only measured combinations appear.</p>
+ <p>The strip subdivides the first three layers next to the wall. The rest retain spacing h = 1/N metres. The wet fraction sets the fluid depth in the first layer, so changing alignment also changes the distance H to the symmetry plane.</p>
+ <p>Bulk velocity is the depth average at the endpoint. These tests isolate the plate’s viscous response. They do not establish accuracy for general three-dimensional flow.</p>
+</footer>
+</main>
+<script id="data" type="application/json">__STRIP_DATA__</script>
+<script>
+"use strict";
+const get=id=>document.getElementById(id);
+const rows=JSON.parse(get("data").textContent);
+const cases={
+  ramp:["Ramp","0–6 ms","A cubic ramp raises the imposed outer speed from rest to 0.1 m/s."],
+  hold:["Hold","6–12 ms","The outer speed holds at 0.1 m/s after the 6 ms cubic ramp."],
+  impulse:["Impulsive start","0–12.5 ms","The fluid starts at 1 m/s with no slip from time zero. The strip uses two implicit half steps for the first nominal Δt."],
+  steady:["Steady","Equilibrium","A pressure gradient of 0.2 Pa/m drives the flow. The test starts from discrete equilibrium."]
+};
+const fmt=(v,digits=5)=>v && (Math.abs(v)<1e-4 || Math.abs(v)>=1e5)
+  ? v.toExponential(digits-1) : String(Number(v.toPrecision(digits)));
+const signed=(v,digits)=>(v>0?"+":"")+fmt(v,digits);
+const method=n=>n?"Strip ×"+n:"Planar";
+const wet=f=>fmt(f*100,7)+"%";
+const steps=n=>String(n);
+const labels={case:v=>cases[v][0],edge:String,wet,split:method,steps};
+const dimensions=Object.keys(labels);
+const values=(data,key)=>[...new Set(data.map(r=>r[key]))];
+const options=(key,entries)=>get(key).replaceChildren(...entries.map(v=>new Option(labels[key](v),v)));
+const errorPercent=(row,key)=>100*row[key+"_error"];
+const sign=v=>v<0?"negative":v>0?"positive":"";
+const panels=get("panels");
+
+function group(current,key) {
+  return rows.filter(r=>dimensions.every(d=>d===key || r[d]===current[d]))
+    .sort((a,b)=>a[key]-b[key]);
+}
+
+function note(key,matched,r,metric){
+  if(key==="wet"){
+    const span=r[metric+"_error_span"];
+    return span==null?"One wall placement was recorded at these settings.":
+      `Across ${r.alignment_count} placements the signed errors span ${fmt(100*span)} percentage points.`;
+  }
+  if(key==="steps"){
+    const change=r[metric+"_step_change"];
+    if(matched.length===1) return "One timestep was recorded at these settings.";
+    return change==null?"The selected run uses the coarsest recorded timestep.":
+      `From ${r.previous_steps} to ${r.steps} steps, signed error changes by ${signed(100*change)} percentage points.`;
+  }
+  if(!r.split) return matched.length>1?"Select a strip to compare it with this planar result.":"No matching strip measurement.";
+  const baseline=r["planar_"+metric+"_error"];
+  return baseline==null?"No planar measurement matches this grid, alignment and step count.":
+    `Error magnitude is ${fmt(Math.abs(errorPercent(r,metric)))}% for the selected strip and ${fmt(100*Math.abs(baseline))}% for planar.`;
+}
+
+function panel(key,title,heading,r,metric,field,unit){
+  const matched=group(r,key);
+  const article=document.createElement("article");
+  const max=matched.reduce((v,row)=>Math.max(v,Math.abs(errorPercent(row,metric))),0);
+  article.innerHTML=`<h2 id="${key}-title">${title}</h2>
+    <table aria-labelledby="${key}-title">
+    <thead><tr><th scope="col">${heading}</th><th scope="col">Measured<br>${unit}</th>
+    <th scope="col">Analytical<br>${unit}</th><th scope="col">Error<br>%</th></tr></thead>
+    <tbody></tbody></table><p class="note"></p>`;
+  const body=article.querySelector("tbody");
+  for(const row of matched){
+    const tr=body.insertRow();
+    const th=document.createElement("th");
+    th.scope="row";
+    const button=document.createElement("button");
+    button.type="button";
+    button.textContent=labels[key](row[key]);
+    button.setAttribute("aria-label",heading+" "+button.textContent);
+    button.setAttribute("aria-pressed",row===r);
+    button.onclick=()=>{
+      render(row);
+      document.querySelector("#"+key+'-title + table button[aria-pressed="true"]').focus({preventScroll:true});
+    };
+    th.append(button);
+    if(key==="steps"){
+      const interval=document.createElement("span");
+      interval.className="interval";
+      interval.textContent=fmt(row.dt_s*1e6)+" µs";
+      th.append(interval);
+    }
+    tr.append(th);
+    tr.classList.toggle("current",row===r);
+    tr.insertCell().textContent=fmt(row[field],6);
+    tr.insertCell().textContent=fmt(row["exact_"+field],6);
+    const cell=tr.insertCell();
+    const value=errorPercent(row,metric);
+    cell.textContent=signed(value);
+    cell.className=sign(value);
+    const bar=document.createElement("span");
+    bar.className="bar";
+    bar.setAttribute("aria-hidden","true");
+    const fill=document.createElement("i");
+    fill.style[value<0?"right":"left"]="50%";
+    fill.style.width=(max?50*Math.abs(value)/max:0)+"%";
+    bar.append(fill);
+    cell.append(bar);
+  }
+  article.querySelector(".note").textContent=note(key,matched,r,metric);
+  panels.append(article);
+}
+
+// A cut first layer has wet*h thickness, followed by two complete layers.
+function diagram(r) {
+  const first=Math.max(1,Math.round(r.wet*r.split));
+  const counts=[first,r.split || 1,r.split || 1];
+  const svg=get("layers");
+  svg.setAttribute("viewBox",`0 0 ${2+r.wet} 1`);
+  let content="";
+  let left=0;
+  counts.forEach((n,j)=>{
+    const width=j===0?r.wet:1;
+    content+=`<rect x="${left}" width="${width}" height="1" fill="${j===0?"#007768":"#b4d8d6"}"/>`;
+    for(let k=1;k<n;k++){
+      content+=`<path d="M${left+width*k/n} 0V1" stroke="white" vector-effect="non-scaling-stroke"/>`;
+    }
+    if(j>0) content+=`<path d="M${left} 0V1" stroke="#153347" vector-effect="non-scaling-stroke"/>`;
+    left+=width;
+  });
+  svg.innerHTML=content;
+  const layers=r.split?"Subcells "+counts.join(" / "):"Three parent layers";
+  get("mesh").textContent=`Wall at left · ${layers} · h = ${fmt(1000/r.edge)} mm · H = ${fmt(1000*r.height_m,7)} mm`;
+}
+
+function render(requested){
+  // Options cascade from case through step count. Preserve a choice only
+  // when it exists at the newly selected values of the preceding controls.
+  let candidates=rows;
+  const adjusted=[];
+  for(const key of dimensions){
+    const menu=get(key);
+    const wanted=String(requested?requested[key]:menu.value);
+    const available=values(candidates,key);
+    if(key==="case") available.sort((a,b)=>Object.keys(cases).indexOf(a)-Object.keys(cases).indexOf(b));
+    else available.sort((a,b)=>a-b);
+    options(key,available);
+    if(available.some(v=>String(v)===wanted)) menu.value=wanted;
+    else{
+      menu.selectedIndex=available.length-1;
+      adjusted.push(menu.labels[0].firstChild.textContent.toLowerCase());
+    }
+    candidates=candidates.filter(r=>String(r[key])===menu.value);
+  }
+  const r=candidates[0];
+  for(const option of get("metric").options) option.disabled=r[option.value+"_error"]==null;
+  if(r[get("metric").value+"_error"]==null){
+    get("metric").value="mean";
+    adjusted.push("quantity");
+  }
+  const metric=get("metric").value;
+  const field=metric==="bulk"?"bulk_m_s":metric+"_pa";
+  const unit=metric==="bulk"?"m/s":"Pa";
+  const error=errorPercent(r,metric);
+  const [name,period,description]=cases[r.case];
+  const ramp=r.case==="hold" || r.case==="ramp";
+  get("period").textContent=name+" · "+period;
+  get("protocol").textContent=description+(ramp?" Steps cover both 6 ms windows.":"")+
+    " Only quantities with analytical references are selectable.";
+  get("measured").textContent=fmt(r[field],8)+" "+unit;
+  get("exact").textContent=fmt(r["exact_"+field],8)+" "+unit;
+  get("error").textContent=signed(error,6)+"%";
+  get("error").className=sign(error);
+  const dt=r.dt_s==null?"":` · Δt = ${fmt(1e6*r.dt_s)} µs`;
+  get("selection").textContent=`${method(r.split)} · ${wet(r.wet)} wet · N = ${r.edge}${dt}`;
+  diagram(r);
+  get("choices").textContent=adjusted.length?"Adjusted "+adjusted.join(", ")+" to available data.":"";
+  panels.replaceChildren();
+  panel("split","Local refinement","Method",r,metric,field,unit);
+  panel("wet","Wall alignment","Wet fraction",r,metric,field,unit);
+  if(r.dt_s!=null) panel("steps","Time refinement","Steps",r,metric,field,unit);
+}
+
+// Prefer a matched hold sample. The 96-grid bracket underside has 16% wet mass.
+const hold=rows.filter(r=>r.case==="hold");
+const initial=(hold.length?hold:rows).slice().sort((a,b)=>
+  Number(a.planar_mean_error==null)-Number(b.planar_mean_error==null) ||
+  b.alignment_count-a.alignment_count || Math.abs(a.edge-96)-Math.abs(b.edge-96) ||
+  Math.abs(a.wet-.16)-Math.abs(b.wet-.16) || b.split-a.split || b.steps-a.steps)[0];
+document.querySelectorAll("select").forEach(s=>s.onchange=()=>render());
+render(initial);
+</script>
+</html>

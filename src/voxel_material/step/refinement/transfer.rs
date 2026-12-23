@@ -147,12 +147,13 @@ fn fill_cell(
     Ok(())
 }
 
-fn max_divergence(state: &State, cancelled: &mut impl FnMut(Stage) -> bool) -> Result<f64, Error> {
-    let cut = state
-        .cut_cell_geometry()
-        .ok_or(Error::UnsupportedWallRefinement)?;
+pub(super) fn max_divergence(
+    state: &State,
+    cancelled: &mut impl FnMut(Stage) -> bool,
+) -> Result<f64, Error> {
     let mut maximum = 0_f64;
-    for (i, &volume) in cut.fluid_volumes().iter().enumerate() {
+    for i in 0..state.grid.cell_len() {
+        let volume = state.wet_volume(i);
         if i % 4096 == 0 && cancelled(Stage::Transport) {
             return Err(Error::Cancelled);
         }
@@ -167,7 +168,10 @@ fn max_divergence(state: &State, cancelled: &mut impl FnMut(Stage) -> bool) -> R
             hi[d] += 1;
             let rate = |q| {
                 let index = state.grid.face_unchecked(axis, q);
-                multiply(cut.open_areas(axis)[index], state.velocity(axis)[index])
+                multiply(
+                    Interface::open_area(state, axis, index)?,
+                    state.velocity(axis)[index],
+                )
             };
             flux[d] = checked(rate(hi)? - rate(p)?)?;
         }

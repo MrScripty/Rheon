@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flat-plate shear · Rheon</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#153347;--soft:#496578;--line:#d6e0e4;--fine:#007768;--exact:#ab471a;--delta:#5946a5;--tint:#e8f5f3}
+body{margin:0;background:#f0f4f5;color:var(--ink);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1160px;margin:auto;padding:26px 22px}
+header,.controls,.row,.legend{display:flex;align-items:center;flex-wrap:wrap;gap:9px 16px;justify-content:space-between}
+header{border-bottom:1px solid #bdcfd6;padding-bottom:16px}
+small{color:var(--fine);font-weight:750;letter-spacing:.14em}
+h1{font-size:clamp(25px,4vw,34px);line-height:1.2;letter-spacing:-.04em;margin:4px 0}
+h2{font-size:18px;margin:0}
+p{margin:4px 0;color:var(--soft)}
+.controls{justify-content:start;margin:16px 0}
+label{display:grid;gap:4px;font-weight:620;font-size:13px;min-width:0}
+select{font:inherit;color:inherit;padding:9px 12px;border:1px solid #96abb7;border-radius:6px;background:white;cursor:pointer;min-width:0}
+:focus-visible{outline:3px solid #295da1;outline-offset:3px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+article,section{background:white;border:1px solid var(--line);border-radius:12px;padding:16px;box-shadow:0 2px 5px #16394b05}
+section{margin:14px 0}
+svg{display:block;width:100%;height:242px;cursor:crosshair}
+svg text{font:12px system-ui;fill:var(--soft)}
+.legend{justify-content:start;font-weight:650;font-size:14px;margin:7px 0}
+.legend span:before{content:"";display:inline-block;width:11px;height:11px;vertical-align:middle;margin:0 6px 2px 0;border-radius:50%;border:2px solid}
+.legend .fine:before{background:var(--fine);border:0}
+.legend .exact:before{border:0;border-radius:0;width:22px;height:0;border-top:3px dashed}
+.fine{color:var(--fine)}
+.exact{color:var(--exact)}
+.delta{color:var(--delta)}
+#protocol,article p,section p,footer{font-size:14px}
+#protocol{margin-bottom:12px}
+#analytic{font-size:18px;font-weight:680}
+#cursor{grid-template-columns:minmax(210px,auto) 1fr;gap:16px;align-items:center;display:grid;margin-top:14px}
+#cursor label{font-size:15px}
+input{width:100%;margin:7px 0;accent-color:var(--fine);cursor:pointer}
+aside{background:var(--tint);border-left:3px solid var(--fine);padding:10px 12px;margin-top:12px}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:14px;margin-top:7px}
+th,td{padding:7px 4px;border-bottom:1px solid #e5eaed}
+th:first-child{text-align:left;font-weight:620}
+tbody tr:hover,tr.current{background:var(--tint)}
+tbody td{white-space:nowrap}
+@media(max-width:980px){
+ .grid{grid-template-columns:1fr}
+ table{font-size:13px}
+}
+@media(max-width:850px){
+ thead{position:absolute;clip-path:inset(50%);width:1px;overflow:hidden}
+ tbody tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));text-align:left;gap:7px 10px;padding:10px;border-bottom:1px solid var(--line)}
+ td:before{content:attr(data-title);display:block;font-size:12px;color:var(--soft)}
+ tbody th{font-size:16px;color:var(--fine)}
+ th,td{border:0;font-size:14px;align-self:center;padding:0}
+}
+@media(max-width:600px){
+ main{padding:15px 9px}
+ article,section{padding:12px}
+ .controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+ .wide{grid-column:1/-1}
+ select{padding:8px 6px;width:100%}
+ #cursor{grid-template-columns:1fr;gap:4px}
+ .legend{gap:6px 10px}
+ tbody tr{grid-template-columns:repeat(2,minmax(0,1fr))}
+ tbody td:last-child{grid-column:1/-1}
+}
+</style>
+<main>
+<header>
+ <div><small>RHEON &nbsp; / &nbsp; WALL SHEAR</small>
+ <h1>Flat-plate shear</h1><p>Does a finer wall-normal grid bring the computed shear closer to the analytical value?</p></div>
+ <div><p id="period"></p><div id="analytic" class="exact"></div></div>
+</header>
+<noscript>This offline study requires JavaScript.</noscript>
+<div class="controls">
+ <label>Wall method<select id="method"></select></label>
+ <label>Time window<select id="window"></select></label>
+ <label class="wide">Wet fractions from<select id="source"></select></label>
+ <label class="wide">Plate face<select id="face"></select></label>
+</div>
+<p id="protocol"></p>
+<div class="grid">
+ <article>
+  <h2>Mean shear · mPa</h2>
+  <div class="legend"><span>512 steps</span><span class="fine">1024 steps</span><span class="exact">Analytical</span></div>
+  <svg id="shear" aria-hidden="true"></svg>
+  <div class="row"><b id="coarse"></b><b class="fine" id="fine"></b></div>
+  <p>Time-weighted means use 256 × 23.4375 µs or 512 × 11.71875 µs in this 6 ms window.</p>
+ </article>
+ <article>
+  <h2>Change on halving the timestep · µPa</h2>
+  <div class="legend delta">1024 steps minus 512 steps</div>
+  <svg id="change" aria-hidden="true"></svg>
+  <div class="row"><b id="delta" class="delta"></b><span id="normal"></span></div>
+  <p>Each mean weights intervals by duration. Both use the same 6 ms window of the 12 ms run.</p>
+ </article>
+</div>
+<div id="cursor">
+ <label for="spacing" id="selection">Column spacing</label>
+ <input id="spacing" type="range" min="0" step="1" aria-label="Column spacing" aria-describedby="guide">
+</div>
+<p id="guide">Both charts show spacing h = 1/N metres on a logarithmic scale, finer to the right. Click a spacing or move the slider to read the values.</p>
+<aside id="trend" role="status"></aside>
+<section>
+ <h2>Signed errors against the analytical plate</h2>
+ <table>
+  <thead><tr><th scope="col">N</th><th scope="col">h (mm)</th><th scope="col">512 steps<br>Shear (mPa)</th><th scope="col">512 error<br>(mPa)</th><th scope="col">512 error<br>(%)</th><th scope="col">1024 steps<br>Shear (mPa)</th><th scope="col">1024 error<br>(mPa)</th><th scope="col">1024 error<br>(%)</th><th scope="col">Change<br>(µPa)</th></tr></thead>
+  <tbody id="rows"></tbody>
+ </table>
+ <p>Signed error is computed shear minus analytical shear. The percentage uses analytical shear as the denominator. The last column compares the two timestep counts at fixed spacing.</p>
+</section>
+<footer>
+ <h2>What this test isolates</h2>
+ <p>Each face supplies the area and wet fraction of a separate infinite plate. The wet fraction is the fluid share of the wall-adjacent layer. It stays fixed as the spacing changes. The outer stream follows a cubic ramp from rest to 0.1 m/s in 6 ms, then holds that speed for 6 ms.</p>
+ <p>The analytical reference is a one-dimensional Stokes layer. These synthetic columns omit pressure forces, edges and changes in outer flow. They cannot predict drag on the three-dimensional bracket.</p>
+</footer>
+</main>
+<script type="application/json" id="data">__LAYER_DATA__</script>
+<script>
+"use strict";
+const get=id=>document.getElementById(id);
+const dataset=JSON.parse(get("data").textContent);
+const fmt=(v,digits=6)=>v && (Math.abs(v)<1e-4 || Math.abs(v)>=1e5)
+  ? v.toExponential(digits-1) : String(Number(v.toPrecision(digits)));
+const signed=(v,digits)=>(v>0?"+":"")+fmt(v,digits);
+const faceNames={"−Y 0.21":"Underside","+Y 0.42":"Inner shelf","+Y 0.79":"Top",
+                 "−Z 0.28":"Negative cap","+Z 0.72":"Positive cap"};
+const slider=get("spacing");
+function options(id,values,label,preferred){
+  const menu=get(id);
+  for(const v of values) menu.add(new Option(label(v),v));
+  if(values.includes(preferred)) menu.value=preferred;
+}
+const unique=key=>[...new Set(dataset.map(r=>r[key]))];
+options("method",unique("method"),v=>v==="planar"?"Planar":"Full cell","planar");
+options("window",unique("window"),v=>v==="hold"?"Hold":"Startup","hold");
+options("source",unique("synthetic_wet_edge").sort((a,b)=>a-b),v=>v+"³ bracket grid",96);
+options("face",unique("face"),v=>v==="Total"?"Total · area mean":faceNames[v]+" · "+v,"Total");
+
+function pairSteps(rows) {
+  const fine=rows.filter(r=>r.steps===1024).sort((a,b)=>a.edge-b.edge);
+  return fine.map(r=>{
+    const other=rows.find(s=>s.steps===512 && s.edge===r.edge);
+    const error=s=>1000*(s.shear_pa-r.exact_shear_pa);
+    const percent=s=>100*(s.shear_pa-r.exact_shear_pa)/r.exact_shear_pa;
+    return {
+      edge:r.edge, h:1000/r.edge, distance:r.normal_distance_m,
+      exact:1000*r.exact_shear_pa, coarse:1000*other.shear_pa, fine:1000*r.shear_pa,
+      error512:error(other), error1024:error(r), pct512:percent(other), pct1024:percent(r),
+      delta:1e6*(r.shear_pa-other.shear_pa)
+    };
+  });
+}
+
+function trend(rows) {
+  const size=r=>Math.abs(r.pct1024);
+  const point=r=>fmt(size(r),4)+"% at N = "+r.edge;
+  let best=rows[0], from=best, to=best;
+  for(const r of rows){
+    if(size(r)-size(best)>size(to)-size(from)){from=best;to=r;}
+    if(size(r)<size(best)) best=r;
+  }
+  const last=rows[rows.length-1];
+  if(from!==to){
+    return `With 1024 steps, the error magnitude rises from ${point(from)} to ${point(to)}`+
+      (to===last?".":`, then reaches ${point(last)}.`);
+  }
+  return `With 1024 steps, the absolute error falls from ${point(rows[0])} to ${point(last)} over the sampled spacings.`;
+}
+
+function table(rows){
+  const body=get("rows");
+  body.replaceChildren();
+  for(const r of rows){
+    const tr=body.insertRow();
+    const th=document.createElement("th");
+    th.scope="row";
+    th.textContent="N = "+r.edge;
+    tr.append(th);
+    const values=[fmt(r.h),fmt(r.coarse,8),signed(r.error512),signed(r.pct512),
+                  fmt(r.fine,8),signed(r.error1024),signed(r.pct1024),signed(r.delta)];
+    values.forEach((v,i)=>{
+      const cell=tr.insertCell();
+      cell.textContent=v;
+      cell.dataset.title=body.closest("table").tHead.rows[0].cells[i+1].innerText.replace("\n"," ").replace(" steps Shear"," shear");
+    });
+  }
+}
+
+function chart(svg,rows,isChange) {
+  const width=svg.clientWidth, left=57, right=width-28, base=172;
+  const first=rows[0], last=rows[rows.length-1];
+  const x=r=>left+(right-left)*Math.log(first.h/r.h)/Math.log(first.h/last.h);
+  const values=isChange?rows.map(r=>r.delta):rows.flatMap(r=>[r.coarse,r.fine,r.exact]);
+  const low=Math.min(0,...values), high=Math.max(0,...values);
+  const pad=(high-low || 1)*.07;
+  const y=v=>base-161*(v-low+pad)/(high-low+2*pad);
+  let drawing="";
+  // Anchor the signed scale at zero so the two directions stay easy to compare.
+  const step=(high-low || 1)/4;
+  for(let i=Math.ceil(low/step);i<=Math.floor(high/step);i++){
+    const v=step*i;
+    drawing+=`<path d="M${left} ${y(v)}H${right}" stroke="#d6e0e4"/>
+      <text x="${left-13}" y="${y(v)+4}" text-anchor="end">${fmt(v,3)}</text>`;
+  }
+  const stagger=x(rows[1])-left<40;
+  rows.forEach((r,i)=>{
+    const tick=stagger && i%2?209:194;
+    drawing+=`<path d="M${x(r)} 10V${tick-13}" stroke="#e4ecee"/>
+      <text x="${x(r)}" y="${tick}" text-anchor="middle">${fmt(r.h,3)}</text>`;
+  });
+  drawing+=`<text x="${(left+right)/2}" y="232" text-anchor="middle">Column spacing h (mm) · finer →</text>
+    <path d="M${left} ${y(0)}H${right}" stroke="#8095a1"/>`;
+  if(isChange){
+    for(const r of rows) drawing+=`<path d="M${x(r)} ${y(0)}V${y(r.delta)}" stroke="var(--delta)" stroke-width="4"/>
+      <circle cx="${x(r)}" cy="${y(r.delta)}" r="4.5" fill="var(--delta)"/>`;
+  } else {
+    const path=key=>rows.map(r=>x(r)+","+y(r[key])).join(" ");
+    drawing+=`<polyline points="${path("coarse")}" stroke="var(--ink)" stroke-width="3.6" fill="none"/>
+      <polyline points="${path("fine")}" stroke="var(--fine)" stroke-width="2.8" fill="none"/>
+      <path d="M${left} ${y(first.exact)}H${right}" stroke="var(--exact)" stroke-dasharray="7 5" stroke-width="2.5"/>`;
+    for(const r of rows) drawing+=`<circle cx="${x(r)}" cy="${y(r.coarse)}" r="6.4" fill="white" stroke="var(--ink)" stroke-width="1.8"/>
+      <circle cx="${x(r)}" cy="${y(r.fine)}" r="4" fill="var(--fine)"/>`;
+  }
+  svg.innerHTML=drawing+'<path stroke="#153347" stroke-dasharray="2 4" stroke-width="1.4"/>';
+  svg.onclick=e=>{
+    const px=e.clientX-svg.getBoundingClientRect().left;
+    const nearest=rows.reduce((a,b)=>Math.abs(x(a)-px)<Math.abs(x(b)-px)?a:b);
+    select(rows.indexOf(nearest));
+  };
+  return r=>svg.lastElementChild.setAttribute("d",`M${x(r)} 3V${base+4}`);
+}
+
+let series,marks;
+function select(i){
+  const r=series[i];
+  slider.value=i;
+  marks.forEach(mark=>mark(r));
+  const title=`N = ${r.edge} · h = ${fmt(r.h)} mm`;
+  get("selection").textContent=title;
+  get("coarse").textContent=`512 · ${fmt(r.coarse,8)} mPa`;
+  get("fine").textContent=`1024 · ${fmt(r.fine,8)} mPa`;
+  get("delta").textContent=signed(r.delta)+" µPa";
+  get("normal").textContent=r.distance==null?"Area mean":`Sample distance ${fmt(1000*r.distance)} mm`;
+  slider.setAttribute("aria-valuetext",title+`, 1024-step error ${signed(r.pct1024)}%, timestep change ${signed(r.delta)} µPa`);
+  Array.from(get("rows").rows).forEach((tr,j)=>tr.classList.toggle("current",j===i));
+}
+
+function draw(){
+  marks=[chart(get("shear"),series,false),chart(get("change"),series,true)];
+  select(Number(slider.value));
+}
+
+function render(){
+  const rows=dataset.filter(r=>r.method===get("method").value && r.window===get("window").value &&
+    r.synthetic_wet_edge===Number(get("source").value) && r.face===get("face").value);
+  const first=rows[0];
+  const geometry=first.face==="Total"
+    ?"Total is the area-weighted mean across five plates."
+    :`Wet fraction ${fmt(first.wet_fraction*100)}% · Plate area ${fmt(first.area_m2)} m².`;
+  get("protocol").textContent="This 1D test keeps each plate’s wet fraction fixed while varying the column spacing. "+geometry;
+  get("period").textContent=first.window==="hold"?"Hold · 6–12 ms":"Startup · 0–6 ms";
+  get("analytic").textContent="Analytical mean "+fmt(first.exact_shear_pa*1000,8)+" mPa";
+  series=pairSteps(rows);
+  get("trend").textContent=trend(series);
+  table(series);
+  slider.max=series.length-1;
+  draw();
+}
+slider.value=2;
+slider.oninput=()=>select(Number(slider.value));
+document.querySelectorAll("select").forEach(s=>s.onchange=render);
+window.addEventListener("resize",draw);
+render();
+</script>
+</html>

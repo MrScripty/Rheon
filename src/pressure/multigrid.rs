@@ -309,6 +309,7 @@ mod tests {
             .unwrap()
             .with_solid(Some(SolidView::Mask(&mask)))
             .with_open_faces(open.then_some(OpenPressureBoundary {
+                profile: None,
                 pressure: [[None, Some(2.0)], [None; 2], [Some(-1.0), None]],
                 normal_velocity: [[0.0; 2]; 3],
             }));

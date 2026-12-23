@@ -1,10 +1,19 @@
 //! A global MAC solve supplies normal fluxes to a finer wall grid.
 //! Optionally feed fine momentum and pressure into that global solve.
 //! Both candidates must pass their own gates and the interface audit.
+mod energy;
+pub use energy::{RefinedEnergy, RefinedEnergyStage};
 mod feedback;
+mod momentum;
+mod stress;
+pub use momentum::RefinedOpenMomentum;
 mod open;
+mod periodic;
 mod pressure;
-pub use pressure::SubfacePressure;
+mod seed;
+pub use pressure::{MatchedPressure, MomentTransfer, NormalPressure, SubfacePressure};
+pub(super) use seed::sample_faces;
+use seed::seed_periodic;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod pressure_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -20,7 +29,8 @@ use super::{
     VoxelMaterialState as State, VoxelMaterialStepReport as Report, check_limit, checked, divide,
     multiply, retry_timestep, roundoff,
 };
-use crate::voxel_material::{InterfaceViscosity, ViscosityReport};
+use crate::voxel_material::transport::InterfaceAdvection;
+use crate::voxel_material::{InterfaceViscosity, ViscosityReport, viscosity::InterfaceStrain};
 use crate::{
     Axis, CutCellGeometry, GridGeometry,
     voxel_material::{OpenExchange, TransportReport, allocate, sum, supports_counts},
@@ -144,6 +154,15 @@ struct Interface<'a> {
     flux: &'a TransportWorkspace,
 }
 impl Interface<'_> {
+    fn open_area(state: &State, axis: Axis, face: usize) -> Result<f64, Error> {
+        if let Some(cut) = state.cut_cell_geometry() {
+            return Ok(cut.open_areas(axis)[face]);
+        }
+        let h = state.grid.spacing();
+        let d = axis.index();
+        multiply(h[(d + 1) % 3], h[(d + 2) % 3])
+    }
+
     fn rate(&self, axis: Axis, p: [usize; 3]) -> f64 {
         self.flux
             .volume_rates(axis, self.parent.grid.face_unchecked(axis, p))
@@ -192,16 +211,12 @@ impl Interface<'_> {
     fn impose_offsets(
         self,
         state: &mut State,
-        speeds: Option<&[Vec<f64>; 3]>,
+        offsets: Option<pressure::Offsets<'_>>,
         balanced: bool,
     ) -> Result<Option<f64>, Error> {
-        let cut = state
-            .cut_cell_geometry()
-            .ok_or(Error::UnsupportedWallRefinement)?
-            .clone();
         let closed = state.open.is_empty();
         let correction = balanced
-            .then(|| pressure::moments(self, state, speeds))
+            .then(|| pressure::moments(self, state, offsets))
             .transpose()?;
         let mut peak = 0_f64;
         let mut total = 0_f64;
@@ -209,13 +224,14 @@ impl Interface<'_> {
         self.block.visit(|axis, p, children| {
             let d = axis.index();
             let sign = if p[d] == self.block.low[d] { -1. } else { 1. };
-            let rates = if let Some(speeds) = speeds {
+            let rates = if let Some(source) = offsets {
                 let ids = children.map(|q| state.grid.face_unchecked(axis, q));
-                let offsets = pressure::deviations(ids.map(|i| speeds[d][i]))?;
+                let deviations = pressure::deviations(ids.map(|i| source.speeds[d][i]))?;
                 let mean = multiply(0.25, self.rate(axis, p))?;
                 let mut rates = [mean; 4];
                 for k in 0..4 {
-                    rates[k] = checked(mean + multiply(cut.open_areas(axis)[ids[k]], offsets[k])?)?;
+                    let area = Self::open_area(state, axis, ids[k])?;
+                    rates[k] = checked(mean + multiply(area, deviations[k])?)?;
                 }
                 rates
             } else {
@@ -227,7 +243,7 @@ impl Interface<'_> {
             };
             for ((child, rate), change) in children.into_iter().zip(rates).zip(changes) {
                 let i = state.grid.face_unchecked(axis, child);
-                let area = cut.open_areas(axis)[i];
+                let area = Self::open_area(state, axis, i)?;
                 let speed = divide(rate, area)?;
                 state.velocity[d][i] = if change == 0. {
                     speed
@@ -266,7 +282,7 @@ impl Interface<'_> {
             let sign = if p[d] == self.block.low[d] { -1. } else { 1. };
             for child in children {
                 let i = state.grid.face_unchecked(axis, child);
-                let area = cut.open_areas(axis)[i];
+                let area = Self::open_area(state, axis, i)?;
                 let u = &mut state.velocity[d][i];
                 let limit = 8. * f64::EPSILON * u.abs();
                 let delta = divide(excess, area)?.clamp(-limit, limit);
@@ -293,15 +309,21 @@ impl Interface<'_> {
         children: [[usize; 3]; 4],
         stage: &'static str,
     ) -> Result<f64, Error> {
-        let cut = child
-            .cut_cell_geometry()
-            .ok_or(Error::UnsupportedWallRefinement)?;
+        Self::check_tile(child, axis, children, self.rate(axis, p), stage)
+    }
+
+    fn check_tile(
+        child: &State,
+        axis: Axis,
+        children: [[usize; 3]; 4],
+        expected: f64,
+        stage: &'static str,
+    ) -> Result<f64, Error> {
         let mut rates = [0.; 4];
         for (q, rate) in children.into_iter().zip(&mut rates) {
             let i = child.grid.face_unchecked(axis, q);
-            *rate = multiply(cut.open_areas(axis)[i], child.velocity(axis)[i])?;
+            *rate = multiply(Self::open_area(child, axis, i)?, child.velocity(axis)[i])?;
         }
-        let expected = self.rate(axis, p);
         let actual = checked(sum(rates.into_iter())? - expected)?.abs();
         let budget = roundoff(32, expected.abs() + sum(rates.into_iter().map(f64::abs))?)?;
         if actual > budget {
@@ -315,9 +337,6 @@ impl Interface<'_> {
     }
 
     fn check(self, child: &State, two_way: bool) -> Result<(f64, [f64; 3]), Error> {
-        let cut = child
-            .cut_cell_geometry()
-            .ok_or(Error::UnsupportedWallRefinement)?;
         let mut maximum = 0_f64;
         let mut mismatch = [0_f64; 3];
         self.block.visit(|axis, p, children| {
@@ -333,7 +352,7 @@ impl Interface<'_> {
             let coarse = self.parent.velocity(axis)[self.parent.grid.face_unchecked(axis, inner)];
             let samples = self.block.children(axis, inner).map(|q| {
                 let i = child.grid.face_unchecked(axis, q);
-                (child.velocity(axis)[i], cut.open_areas(axis)[i])
+                (child.velocity(axis)[i], i)
             });
             let mean = sum(samples.into_iter().map(|(u, _)| 0.25 * u))?;
             mismatch[d] = mismatch[d].max(checked(coarse - mean)?.abs());
@@ -341,7 +360,8 @@ impl Interface<'_> {
             // unresolved transverse variation against the same limited
             // reconstruction used to supply the next boundary.
             if two_way {
-                for ((u, area), q) in samples.into_iter().zip(self.split(axis, inner)?) {
+                for ((u, i), q) in samples.into_iter().zip(self.split(axis, inner)?) {
+                    let area = Self::open_area(child, axis, i)?;
                     mismatch[d] = mismatch[d].max(checked(u - divide(q, area)?)?.abs());
                 }
             }
@@ -368,7 +388,8 @@ pub struct RefinedStepReport {
     /// Extra parent and child projection pairs on the accepted attempt.
     /// Zero after startup or when no initial exchange was needed.
     pub startup_passes: u8,
-    /// Additional projection pairs after a step size or block change.
+    /// Additional projection pairs after a step size or block change,
+    /// or while the previous interval included an inlet ramp.
     /// Counted separately from the initial pressure exchanges.
     pub refresh_passes: u8,
     /// Additional pairs used to update the pressure force on shared faces.
@@ -381,13 +402,23 @@ pub struct RefinedStepReport {
     /// Sum over tiles of the missing normal pressure impulse in N·s,
     /// oriented in world coordinates. Opposite errors can cancel.
     pub pressure_impulse_residual_ns: Option<[f64; 3]>,
+    /// Target and applied mean pressure impulses and the work of their
+    /// difference. Available under the same conditions as the residual.
+    pub normal_pressure: Option<NormalPressure>,
+    /// Redistribution between neighbouring coarse velocities. Present only
+    /// with [RefinedCutCells::enable_matched_subface_pressure]. This impulse
+    /// is recorded separately from the shared normal pressure impulse.
+    pub matched_pressure: Option<MatchedPressure>,
     /// Adjacent pressure work minus that of the shared pressure impulse
     /// in J, using the final fine normal velocities. Includes within-tile
-    /// pressure and velocity covariance. This is an interface diagnostic.
+    /// pressure and velocity covariance. The moment method also removes
+    /// the work of the tangential impulse on the coarse staggered masses.
+    /// Matched pressure also subtracts the work of the redistribution.
+    /// See [MomentTransfer::paired_residual_j] for the transformed metric.
     pub pressure_work_residual_j: Option<f64>,
     /// Fine normal pressure iteration and work, when explicitly enabled
     /// on a partial block. The work above includes the remaining trace
-    /// and residual work after subtracting the applied subface impulse.
+    /// and residual work after subtracting the actual applied impulses.
     pub subface_pressure: Option<SubfacePressure>,
     /// Largest change to a parent predictor speed in any feedback pass.
     /// None for one-way operation or when the fine grid spans the domain.
@@ -415,8 +446,13 @@ pub struct RefinedStepReport {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViscousCoupling {
     Local,
-    Shared,
-    Subfaces,
+    Shared(InterfaceStrain),
+}
+
+enum StepAudit<'a, 'observer> {
+    None,
+    Open(&'a mut momentum::Audit),
+    Periodic(&'a mut energy::Audit<'observer>),
 }
 
 #[derive(Clone, Copy)]
@@ -425,6 +461,7 @@ struct FeedbackPasses {
     refresh: u8,
     pressure: pressure::Iterations,
     shared_advection: bool,
+    trace: InterfaceAdvection,
     viscosity: ViscousCoupling,
 }
 
@@ -436,6 +473,7 @@ pub struct RefinedCutCells {
     device_bytes: usize,
     device_limit: usize,
     padding: [usize; 3],
+    fixed_cut_slab: bool,
     growth: Option<Growth>,
     two_way: Option<FeedbackPasses>,
     last: Option<RefinedStepReport>,
@@ -454,13 +492,24 @@ impl RefinedCutCells {
     /// boundary axis. The parent configuration's
     /// memory limit covers both grids and construction scratch. The device
     /// limit covers both pressure and optional bulk workspaces together.
-    pub fn new(mut parent: Simulation, padding: usize, device_limit: usize) -> Result<Self, Error> {
+    pub fn new(parent: Simulation, padding: usize, device_limit: usize) -> Result<Self, Error> {
+        Self::new_cut(parent, padding, device_limit, None)
+    }
+
+    fn new_cut(
+        mut parent: Simulation,
+        padding: usize,
+        device_limit: usize,
+        slab: Option<Axis>,
+    ) -> Result<Self, Error> {
         let state = parent.state();
         let cut = state
             .cut_cell_geometry()
             .ok_or(Error::UnsupportedWallRefinement)?;
         let phase = state.liquid_fraction()[0];
         if state.generation() != 0
+            || state.uses_wall_strips()
+            || parent.response.is_some()
             || state
                 .open
                 .0
@@ -481,9 +530,15 @@ impl RefinedCutCells {
         {
             return Err(Error::UnsupportedWallRefinement);
         }
-        let block = WallBlock::around(cut, padding)?.with_pressure_axis(state, None)?;
+        let mut block = WallBlock::around(cut, padding)?.with_pressure_axis(state, None)?;
+        if let Some(axis) = slab {
+            block.span_transverse(state, axis)?;
+        }
         let (mut child, device_bytes) =
             Self::make_child(&parent, block, parent.allocated_bytes(), device_limit)?;
+        if let Some(axis) = slab {
+            block.check_slab_clearance(parent.state(), child.state(), axis)?;
+        }
         open::seed(&mut parent, &mut child, block)?;
         Ok(Self {
             parent,
@@ -492,6 +547,7 @@ impl RefinedCutCells {
             device_bytes,
             device_limit,
             padding: [padding; 3],
+            fixed_cut_slab: slab.is_some(),
             growth: None,
             two_way: None,
             last: None,
@@ -528,8 +584,13 @@ impl RefinedCutCells {
             .ok_or(Error::CapacityOverflow)?;
         check_limit(device_bytes, device_limit)?;
         let limit = parent.config.memory_limit - used_host;
-        let geometry = CutCellGeometry::from_closed_mesh(&grid, cut.source_mesh(), limit)
-            .map_err(Error::RefinementGeometry)?;
+        let geometry = match cut.spanning_axis() {
+            Some(axis) => {
+                CutCellGeometry::from_periodic_prism(&grid, cut.source_mesh(), axis, limit)
+            }
+            None => CutCellGeometry::from_closed_mesh(&grid, cut.source_mesh(), limit),
+        }
+        .map_err(Error::RefinementGeometry)?;
         let cells = grid.cell_len();
         let seed_bytes = cells * size_of::<f64>();
         let minimum = if parent.uses_local_transport() {
@@ -537,8 +598,14 @@ impl RefinedCutCells {
         } else {
             Simulation::minimum_payload_with_cut_cells(&geometry, false, backend)?
         };
+        let sample_bytes = if parent.uses_integrated_inlet_ramp() {
+            Simulation::integrated_inlet_payload(&grid)?
+        } else {
+            0
+        };
         let required = minimum
             .checked_add(parent.momentum_transport().additional_payload(&grid)?)
+            .and_then(|n| n.checked_add(sample_bytes))
             .and_then(|n| n.checked_add(seed_bytes))
             .ok_or(Error::CapacityOverflow)?;
         check_limit(required, limit)?;
@@ -572,7 +639,7 @@ impl RefinedCutCells {
             VoxelMaterialPhysics {
                 periodic_axes: periodic,
                 no_slip_walls: walls,
-                open_boundaries: block.open_boundaries(state),
+                open_boundaries: block.physical_faces(parent.target_open_boundaries()),
                 constituents: parent.constituents(),
                 momentum_transport: parent.momentum_transport(),
                 ..Default::default()
@@ -580,7 +647,19 @@ impl RefinedCutCells {
             backend,
             &geometry,
         )?;
-        if state.uses_planar_wall_traction() {
+        if parent.inlet_ramp_duration_s().is_some() {
+            child.inherit_ramp(parent)?;
+            // Growth can expose physical openings part way through a ramp.
+            // Transfer uses the accepted speeds, not the final targets.
+            child.state.open = block.open_boundaries(state);
+            child.candidate.open = child.state.open;
+        }
+        if let Some(rule) = state.prism_traction {
+            child.configure_prism_traction(rule)?;
+        }
+        if state.uses_averaged_wall_traction() {
+            child.enable_averaged_wall_traction()?;
+        } else if state.uses_planar_wall_traction() {
             child.enable_planar_wall_traction()?;
         }
         child.state.interface_phase = interface_phase;
@@ -596,7 +675,8 @@ impl RefinedCutCells {
     /// Feed fine velocity and pressure into the global projection.
     /// Two provisional pressure exchanges supply the missing history
     /// on the first interval and two refresh it after a time step
-    /// or block change. This matches normal volume rates
+    /// or block change, and through the first interval at constant
+    /// speed after an inlet ramp. This matches normal volume rates
     /// at the interface. Growth also transfers fine pressure history
     /// and balances momentum in the new shell where its boundary
     /// conditions allow. Each transport stage exchanges advective
@@ -615,7 +695,7 @@ impl RefinedCutCells {
     }
 
     /// Choose the number of extra projection pairs for startup and for
-    /// changes in step size or block extent. Each defaults to two.
+    /// changes in step size, block extent or inlet forcing. Each defaults to two.
     /// Zero skips that exchange and retains the original predictor
     /// restriction. A simultaneous resize and time step change triggers
     /// only one refresh. No extra work is done on a full-domain child.
@@ -635,6 +715,7 @@ impl RefinedCutCells {
             refresh,
             pressure: pressure::Iterations::mean(pressure),
             shared_advection: true,
+            trace: InterfaceAdvection::Standard,
             viscosity: ViscousCoupling::Local,
         });
     }
@@ -648,6 +729,7 @@ impl RefinedCutCells {
             refresh,
             pressure: pressure::Iterations::mean(0),
             shared_advection: false,
+            trace: InterfaceAdvection::Standard,
             viscosity: ViscousCoupling::Local,
         });
     }
@@ -657,13 +739,170 @@ impl RefinedCutCells {
     /// and at least one pressure pass. Choosing a two-way configuration
     /// again resets this experimental option. Check the reported residuals
     /// and loads for convergence with the number of iterations.
+    /// This restores the reconstructed coarse pressure slopes after either
+    /// experimental alternative.
     pub fn enable_subface_pressure(&mut self) -> Result<(), Error> {
+        self.select_subface_pressure(pressure::SubfaceMethod::Reconstructed)
+    }
+
+    /// Experimental alternative to [`Self::enable_subface_pressure`] with
+    /// the same prerequisites. Each fine normal deviation responds to its
+    /// pressure relative to the fine tile mean over a quarter coarse cell.
+    /// This keeps the mean impulse and makes the pressure trace work zero.
+    /// It can disturb hydrostatic rest under transverse gravity.
+    ///
+    /// The selection also sets the relaxation weights for balanced inlets.
+    /// It preserves any enabled subface viscosity and inlet constraint.
+    /// Choosing a new two-way configuration resets these options.
+    pub fn enable_mass_adjoint_subface_pressure(&mut self) -> Result<(), Error> {
+        self.select_subface_pressure(pressure::SubfaceMethod::MassAdjoint)
+    }
+
+    /// Remove the transverse hydrostatic head before the mass-adjoint
+    /// update of the fine normal deviations. This experimental option uses
+    /// the parent's uniform gravity on nonperiodic axes. Periodic driving
+    /// is unchanged.
+    ///
+    /// The shared mean impulse is unchanged. [`SubfacePressure::trace_work_j`]
+    /// reports the work of the removed hydrostatic variation. The method
+    /// has the same prerequisites, relaxation and balanced inlet weights
+    /// as [`Self::enable_mass_adjoint_subface_pressure`]. A new two-way
+    /// configuration resets the selection.
+    pub fn enable_hydrostatic_subface_pressure(&mut self) -> Result<(), Error> {
+        self.select_subface_pressure(pressure::SubfaceMethod::Hydrostatic)
+    }
+
+    /// Pair the fine normal pressure variation with tangential fluxes
+    /// on uncovered coarse faces. Requires shared two-way advection and
+    /// positive pressure passes. Like the other subface methods this
+    /// affects the next trial only. The coarse velocity is the volume
+    /// flux velocity. Its additional staggered impulse is reported in
+    /// [SubfacePressure::moment_transfer].
+    pub fn enable_moment_subface_pressure(&mut self) -> Result<(), Error> {
+        self.select_subface_pressure(pressure::SubfaceMethod::Moment { zero_mean: false })
+    }
+
+    /// Use moment pressure on a fixed periodic fluid slab and remove the
+    /// mean tangential transfer around each closed row. This leaves the
+    /// pressure pairing and divergence unchanged while preventing a net
+    /// tangential impulse from the transfer. The shared normal pressure
+    /// residual still depends on convergence of the iteration.
+    ///
+    /// Requires [Self::new_periodic] or [Self::new_periodic_cut_slab],
+    /// one refined axis, shared advection and positive pressure passes.
+    /// Experimental.
+    pub fn enable_zero_mean_subface_pressure(&mut self) -> Result<(), Error> {
+        self.require_periodic_slab()?;
+        self.select_subface_pressure(pressure::SubfaceMethod::Moment { zero_mean: true })
+    }
+
+    /// Use the full distance between coarse and fine cell centres for
+    /// pressure differences on each fine normal face. The shared mean
+    /// equation and zero-mean tangential return are unchanged. The paired
+    /// energy now includes the coarse half mass for within-tile variation.
+    /// Stored velocities retain their original mass and work definition.
+    ///
+    /// Experimental. Requires the same periodic slab and positive pass
+    /// count as [Self::enable_zero_mean_subface_pressure].
+    pub fn enable_full_span_subface_pressure(&mut self) -> Result<(), Error> {
+        self.require_periodic_slab()?;
+        self.select_subface_pressure(pressure::SubfaceMethod::FullSpan)
+    }
+
+    /// Use the full span with a non-diagonal pressure mass on the exterior
+    /// coarse grid. Each pressure pass updates a conservative redistribution
+    /// from the previous projected velocity change. Inspect
+    /// [RefinedStepReport::matched_pressure] for the remaining correction.
+    /// This also changes the paired kinetic energy and pressure work.
+    ///
+    /// Experimental. Requires centered momentum, a single periodic slab
+    /// and the same coupling as [Self::enable_full_span_subface_pressure].
+    /// Selecting a new coupling resets the option.
+    pub fn enable_matched_subface_pressure(&mut self) -> Result<(), Error> {
+        self.require_periodic_slab()?;
+        if self.parent.momentum_transport() != crate::voxel_material::MomentumTransport::Centered {
+            return Err(Error::UnsupportedPeriodicFlow);
+        }
+        self.select_subface_pressure(pressure::SubfaceMethod::Matched)
+    }
+
+    fn require_periodic_slab(&self) -> Result<(), Error> {
+        let partial = self.fine().refinement_axes();
+        if (self.coarse().solid().is_some() && !self.fixed_cut_slab)
+            || self.coarse().periodic_axes() != [true; 3]
+            || partial.into_iter().filter(|&v| v).count() != 1
+        {
+            return Err(Error::UnsupportedPeriodicFlow);
+        }
+        Ok(())
+    }
+
+    /// Use a tangential velocity reconstructed at the physical interface
+    /// for shared advection on a periodic single-fluid slab. The normal
+    /// flux and equal-and-opposite momentum impulses are unchanged in
+    /// form. This experimental trace is not kinetic-energy neutral.
+    pub fn enable_affine_interface_advection(&mut self) -> Result<(), Error> {
+        self.select_interface_advection(InterfaceAdvection::Affine)
+    }
+
+    /// Correct the centered velocity on a periodic slab with a local
+    /// skew-symmetric momentum exchange. The correction alone preserves
+    /// instantaneous kinetic energy with frozen mass fluxes. This does
+    /// not bound the energy of a finite step or change the normal update.
+    /// Requires shared advection. Replaces any affine interface trace.
+    pub fn enable_skew_interface_advection(&mut self) -> Result<(), Error> {
+        self.select_interface_advection(InterfaceAdvection::Skew)
+    }
+
+    /// Add a three-cell skew-symmetric momentum exchange along the slab
+    /// normal for each tangential velocity. This experimental option also
+    /// changes transport in the coarse exterior. For constant normal flow
+    /// it differentiates a linear shear profile exactly in space. The
+    /// added terms have zero instantaneous power for frozen mass rates.
+    /// This does not guarantee stability of the full time step.
+    ///
+    /// Requires a single periodic slab and shared advection. A stationary
+    /// solid must use [Self::new_periodic_cut_slab]. Replaces earlier
+    /// tangential advection choices. Reconfiguring two-way coupling
+    /// restores the standard centered update.
+    pub fn enable_cycle_interface_advection(&mut self) -> Result<(), Error> {
+        self.select_interface_advection(InterfaceAdvection::Cycle)
+    }
+
+    fn select_interface_advection(&mut self, trace: InterfaceAdvection) -> Result<(), Error> {
+        self.require_periodic_slab()?;
+        if self.fixed_cut_slab && trace != InterfaceAdvection::Cycle {
+            return Err(Error::UnsupportedWallRefinement);
+        }
+        self.two_way
+            .as_mut()
+            .filter(|p| p.shared_advection)
+            .ok_or(Error::UnsupportedWallRefinement)?
+            .trace = trace;
+        Ok(())
+    }
+
+    /// Use wrapped cubic interpolation of the tangential component at
+    /// hanging shear edges. Requires shared viscosity and a periodic
+    /// single-fluid slab, optionally with a solid enclosed by
+    /// [Self::new_periodic_cut_slab]. The transpose supplies the force.
+    pub fn enable_cubic_interface_shear(&mut self) -> Result<(), Error> {
+        self.require_periodic_slab()?;
+        let Some(ViscousCoupling::Shared(strain)) = self.two_way.as_mut().map(|p| &mut p.viscosity)
+        else {
+            return Err(Error::UnsupportedWallRefinement);
+        };
+        strain.cubic = true;
+        Ok(())
+    }
+
+    fn select_subface_pressure(&mut self, method: pressure::SubfaceMethod) -> Result<(), Error> {
         self.two_way
             .as_mut()
             .filter(|p| p.shared_advection && p.pressure.count > 0)
             .ok_or(Error::UnsupportedWallRefinement)?
             .pressure
-            .subfaces = true;
+            .subfaces = Some(method);
         Ok(())
     }
 
@@ -678,7 +917,7 @@ impl RefinedCutCells {
             .filter(|p| p.shared_advection)
             .ok_or(Error::UnsupportedWallRefinement)?;
         if passes.viscosity == ViscousCoupling::Local {
-            passes.viscosity = ViscousCoupling::Shared;
+            passes.viscosity = ViscousCoupling::Shared(InterfaceStrain::default());
         }
         Ok(())
     }
@@ -690,9 +929,12 @@ impl RefinedCutCells {
         let passes = self
             .two_way
             .as_mut()
-            .filter(|p| p.pressure.subfaces && p.viscosity != ViscousCoupling::Local)
+            .filter(|p| p.pressure.subfaces.is_some())
             .ok_or(Error::UnsupportedWallRefinement)?;
-        passes.viscosity = ViscousCoupling::Subfaces;
+        let ViscousCoupling::Shared(strain) = &mut passes.viscosity else {
+            return Err(Error::UnsupportedWallRefinement);
+        };
+        strain.free_offsets = true;
         Ok(())
     }
 
@@ -705,6 +947,9 @@ impl RefinedCutCells {
         max_padding: usize,
         tolerance_m_s: f64,
     ) -> Result<(), Error> {
+        if self.fixed_cut_slab || self.coarse().cut_cell_geometry().is_none() {
+            return Err(Error::UnsupportedWallRefinement);
+        }
         if max_padding > crate::voxel_material::MAX_VOXEL_AXIS_CELLS
             || self.padding.iter().any(|&n| max_padding < n)
         {
@@ -757,6 +1002,28 @@ impl RefinedCutCells {
         requested_dt: f64,
         mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<RefinedStepReport, Error> {
+        self.step_internal(requested_dt, &mut cancelled, None)
+    }
+
+    fn step_internal(
+        &mut self,
+        requested_dt: f64,
+        cancelled: impl FnMut(Stage) -> bool,
+        audit: Option<&mut momentum::Audit>,
+    ) -> Result<RefinedStepReport, Error> {
+        self.step_audited(
+            requested_dt,
+            cancelled,
+            audit.map_or(StepAudit::None, StepAudit::Open),
+        )
+    }
+
+    fn step_audited(
+        &mut self,
+        requested_dt: f64,
+        mut cancelled: impl FnMut(Stage) -> bool,
+        mut audit: StepAudit<'_, '_>,
+    ) -> Result<RefinedStepReport, Error> {
         let cap = self.parent.limited_dt(requested_dt)?;
         let padding = self.next_padding();
         let mut block = self.block;
@@ -804,15 +1071,24 @@ impl RefinedCutCells {
         }
         let child = replacement.as_mut().unwrap_or(&mut self.child);
         let mut dt = child.limited_dt(cap)?;
+        if let (StepAudit::Open(tracker), Some(change)) = (&mut audit, transfer.as_ref()) {
+            tracker.growth(
+                &self.parent.state,
+                &child.state,
+                block,
+                change.momentum_change,
+                &mut cancelled,
+            )?;
+        }
         for attempt in 1..=MAX_STEP_ATTEMPTS {
             match Self::attempt(
                 &mut self.parent,
                 child,
                 block,
                 self.two_way,
-                dt,
-                attempt,
+                (dt, attempt),
                 &mut cancelled,
+                &mut audit,
             ) {
                 Ok(mut report) => {
                     report.transfer_divergence_s_inv = transfer.map(|t| t.divergence);
@@ -852,19 +1128,20 @@ impl RefinedCutCells {
         parent: &mut Simulation,
         child: &mut Simulation,
         block: WallBlock,
+        trace: InterfaceAdvection,
         dt: f64,
         cancelled: &mut impl FnMut(Stage) -> bool,
     ) -> Result<(TransportReport, TransportReport), Error> {
         let outer = parent.prepare_transport(dt, None, cancelled)?;
         let inner = child.prepare_transport(dt, None, cancelled)?;
-        outer.paired(inner, block, || cancelled(Stage::Transport))
+        outer.paired(inner, block, trace, || cancelled(Stage::Transport))
     }
 
     fn diffuse_pair(
         parent: &mut Simulation,
         child: &mut Simulation,
         block: WallBlock,
-        free_offsets: bool,
+        strain: InterfaceStrain,
         dt: f64,
         cancelled: &mut impl FnMut(Stage) -> bool,
     ) -> Result<(ViscosityReport, ViscosityReport, InterfaceViscosity), Error> {
@@ -872,7 +1149,7 @@ impl RefinedCutCells {
             &mut parent.candidate,
             (&mut child.viscosity, &mut child.candidate),
             block,
-            free_offsets,
+            strain,
             dt,
             || cancelled(Stage::Viscosity),
         )
@@ -883,8 +1160,9 @@ impl RefinedCutCells {
         child: &mut Simulation,
         block: WallBlock,
         dt: f64,
-        viscosity: ViscousCoupling,
+        coupling: Option<FeedbackPasses>,
         cancelled: &mut impl FnMut(Stage) -> bool,
+        audit: &mut StepAudit<'_, '_>,
     ) -> Result<
         (
             super::Prediction,
@@ -893,7 +1171,19 @@ impl RefinedCutCells {
         ),
         Error,
     > {
-        let (outer, inner) = Self::advect_pair(parent, child, block, dt, cancelled)?;
+        let viscosity = coupling.map_or(ViscousCoupling::Local, |p| p.viscosity);
+        let (outer, inner) = if let StepAudit::Open(tracker) = audit {
+            tracker.advect(parent, child, block, dt, coupling.is_some(), cancelled)?
+        } else {
+            Self::advect_pair(
+                parent,
+                child,
+                block,
+                coupling.map_or(InterfaceAdvection::Standard, |p| p.trace),
+                dt,
+                cancelled,
+            )?
+        };
         // The paired stages copy the full normal velocity change,
         // including the old pressure term, onto the four subfaces.
         // They are prescribed on the child so its gravity update skips
@@ -912,26 +1202,44 @@ impl RefinedCutCells {
                 Ok(())
             })?;
         }
-        if viscosity != ViscousCoupling::Local {
-            let outer = parent.begin_diffusion(outer, dt, None, cancelled)?;
-            let inner = child.begin_diffusion(inner, dt, None, cancelled)?;
-            let (c, f, report) = Self::diffuse_pair(
-                parent,
-                child,
-                block,
-                viscosity == ViscousCoupling::Subfaces,
-                dt,
-                cancelled,
-            )?;
-            let outer = parent.complete_prediction(outer, c, cancelled)?;
-            let inner = child.complete_prediction(inner, f, cancelled)?;
-            open::restrict_outlets(&mut parent.candidate, &child.candidate, block)?;
-            Ok((outer, inner, Some(report)))
-        } else {
-            let outer = parent.finish_prediction(outer, dt, None, cancelled)?;
-            let inner = child.finish_prediction(inner, dt, None, cancelled)?;
-            Ok((outer, inner, None))
+        let shared = viscosity != ViscousCoupling::Local;
+        if !shared && matches!(audit, StepAudit::None) {
+            let outer = parent.finish_prediction(outer, dt, None, cancelled, None)?;
+            let inner = child.finish_prediction(inner, dt, None, cancelled, None)?;
+            return Ok((outer, inner, None));
         }
+        let outer = parent.begin_diffusion(outer, dt, None, cancelled)?;
+        let inner = child.begin_diffusion(inner, dt, None, cancelled)?;
+        match audit {
+            StepAudit::Open(tracker) => {
+                tracker.before_diffusion(parent, child, block, shared, dt, cancelled)?
+            }
+            StepAudit::Periodic(tracker) => tracker.transported(parent, child, cancelled)?,
+            StepAudit::None => {}
+        }
+        let (c, f, report) = if let ViscousCoupling::Shared(strain) = viscosity {
+            let (c, f, report) = Self::diffuse_pair(parent, child, block, strain, dt, cancelled)?;
+            (c, f, Some(report))
+        } else {
+            let c = parent
+                .viscosity
+                .apply(&mut parent.candidate, dt, || cancelled(Stage::Viscosity))?;
+            let f = child
+                .viscosity
+                .apply(&mut child.candidate, dt, || cancelled(Stage::Viscosity))?;
+            (c, f, None)
+        };
+        match audit {
+            StepAudit::Open(tracker) => tracker.after_diffusion(parent, child, block, cancelled)?,
+            StepAudit::Periodic(tracker) => tracker.diffused(parent, child, cancelled)?,
+            StepAudit::None => {}
+        }
+        let outer = parent.complete_prediction(outer, c, None, cancelled)?;
+        let inner = child.complete_prediction(inner, f, None, cancelled)?;
+        if shared {
+            open::restrict_outlets(&mut parent.candidate, &child.candidate, block)?;
+        }
+        Ok((outer, inner, report))
     }
 
     fn attempt(
@@ -939,11 +1247,12 @@ impl RefinedCutCells {
         child: &mut Simulation,
         block: WallBlock,
         two_way: Option<FeedbackPasses>,
-        dt: f64,
-        attempt: usize,
+        (dt, attempt): (f64, usize),
         cancelled: &mut impl FnMut(Stage) -> bool,
+        audit: &mut StepAudit<'_, '_>,
     ) -> Result<RefinedStepReport, Error> {
         let partial = child.state.refinement_axes().contains(&true);
+        open::sample_pair(parent, child, block, two_way, dt, cancelled)?;
         parent.transport.exclude_open_cells(
             (partial && !child.state.open.is_empty())
                 .then(|| std::array::from_fn(|d| block.low[d]..block.high[d])),
@@ -951,19 +1260,30 @@ impl RefinedCutCells {
         let mut startup_passes = 0;
         let mut refresh_passes = 0;
         let mut iterations = pressure::Iterations::mean(0);
+        let coupling = two_way.filter(|p| partial && p.shared_advection);
         let mut interface_viscosity = None;
+        // With full coverage the fine level is the physical domain.
+        let mut whole = (!partial && matches!(audit, StepAudit::Open(_)))
+            .then(|| child.open_audit())
+            .transpose()?;
+        // An audited independent pair also stops at the shared stage boundaries
+        // so that all measurements precede the application of body forces.
+        let predicted = if coupling.is_some() || (partial && matches!(audit, StepAudit::Open(_))) {
+            let (outer, inner, stress) =
+                Self::predict_pair(parent, child, block, dt, coupling, cancelled, audit)?;
+            interface_viscosity = stress;
+            Some((outer, inner))
+        } else {
+            None
+        };
         let (mut coarse, predictor, feedback_max_m_s) =
             if let Some(passes) = two_way.filter(|_| partial) {
-                let (outer, inner) = if passes.shared_advection {
-                    let (outer, inner, stress) =
-                        Self::predict_pair(parent, child, block, dt, passes.viscosity, cancelled)?;
-                    interface_viscosity = stress;
-                    (outer, inner)
-                } else {
-                    (
-                        parent.predict(dt, None, cancelled)?,
-                        child.predict(dt, None, cancelled)?,
-                    )
+                let (outer, inner) = match predicted {
+                    Some(pair) => pair,
+                    None => (
+                        parent.predict(dt, None, cancelled, None)?,
+                        child.predict(dt, None, cancelled, None)?,
+                    ),
                 };
                 if parent.state.generation() == 0
                     && (parent.config.gravity != [0.; 3] || !parent.state.open.is_empty())
@@ -972,13 +1292,26 @@ impl RefinedCutCells {
                 } else if let Some(previous) = parent.report
                 // A replacement child inherits state but has no interval report.
                 && (child.report.is_none()
+                    // The accepted pressure includes the previous acceleration.
+                    // Refresh through the first interval at constant speed.
+                    || parent.inlet_ramp_duration_s().is_some_and(|t| previous.interval_start < t)
                     || (previous.dt - dt).abs() > 64. * f64::EPSILON * previous.dt.max(dt))
                 {
                     refresh_passes = passes.refresh;
                 }
                 iterations = passes.pressure;
-                if iterations.subfaces {
-                    pressure::prepare(child, block, passes.viscosity == ViscousCoupling::Subfaces)?;
+                if iterations.subfaces.is_some() {
+                    pressure::prepare(
+                        child,
+                        block,
+                        matches!(
+                            passes.viscosity,
+                            ViscousCoupling::Shared(InterfaceStrain {
+                                free_offsets: true,
+                                ..
+                            })
+                        ),
+                    )?;
                 }
                 let passes = startup_passes.max(refresh_passes);
                 let change =
@@ -988,10 +1321,24 @@ impl RefinedCutCells {
                     inner,
                     Some(change),
                 )
+            } else if let Some((outer, inner)) = predicted {
+                (
+                    parent.project_trial(outer, attempt, None, cancelled)?,
+                    inner,
+                    None,
+                )
             } else {
                 (
-                    parent.trial(dt, attempt, None, cancelled)?,
-                    child.predict(dt, None, cancelled)?,
+                    {
+                        let predictor = parent.predict(dt, None, cancelled, None)?;
+                        parent.project_trial(predictor, attempt, None, cancelled)?
+                    },
+                    child.predict(
+                        dt,
+                        None,
+                        cancelled,
+                        whole.as_mut().map(super::TrialObserver::Open).as_mut(),
+                    )?,
                     None,
                 )
             };
@@ -1014,21 +1361,52 @@ impl RefinedCutCells {
         };
         let adjustment = boundary.impose_offsets(
             &mut child.candidate,
-            iterations
-                .subfaces
-                .then(|| &*child.transport.pressure_scratch()),
+            iterations.offsets(child.transport.pressure_scratch()),
             iterations.balanced,
         )?;
         let fine = child.project_trial(predictor, attempt, None, cancelled)?;
         let (mismatch, discrepancy) = boundary.check(&child.candidate, two_way.is_some())?;
         let residual = if feedback_max_m_s.is_some() {
             Some(pressure::residual(
-                parent, child, block, dt, iterations, adjustment,
+                parent, child, block, dt, iterations, adjustment, cancelled,
             )?)
         } else {
             None
         };
         let composite_open_exchange = open::exchange(parent, child, &coarse.report, &fine.report)?;
+        if let StepAudit::Open(tracker) = audit {
+            if let Some(mut uniform) = whole {
+                uniform.finish(
+                    &child.state,
+                    &child.candidate,
+                    &fine.report,
+                    child.config.gravity,
+                )?;
+                tracker.whole(uniform.result)?;
+            } else {
+                let applied = (iterations.count > 0).then(|| &*parent.transport.pressure_scratch());
+                let control = momentum::Control {
+                    block,
+                    gravity: parent.config.gravity,
+                    applied,
+                    moment: residual
+                        .and_then(|r| r.subfaces)
+                        .and_then(|s| s.moment_transfer),
+                    exchange: &composite_open_exchange,
+                    step: &fine.report,
+                };
+                tracker.finish(
+                    &parent.state,
+                    &parent.candidate,
+                    &child.candidate,
+                    control,
+                    cancelled,
+                )?;
+            }
+        }
+        if let StepAudit::Periodic(tracker) = audit {
+            tracker.finish(parent, child, cancelled)?;
+        }
         if cancelled(Stage::BeforeCommit) {
             return Err(Error::Cancelled);
         }
@@ -1045,6 +1423,8 @@ impl RefinedCutCells {
             pressure_residual_max_m_s: residual.map(|r| r.maximum),
             pressure_residual_rms_m_s: residual.map(|r| r.rms),
             pressure_impulse_residual_ns: residual.map(|r| r.impulse),
+            normal_pressure: residual.map(|r| r.normal),
+            matched_pressure: residual.and_then(|r| r.matched),
             pressure_work_residual_j: residual.map(|r| r.work),
             feedback_max_m_s,
             coarse: parent.publish(coarse),

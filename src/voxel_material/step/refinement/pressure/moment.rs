@@ -2,14 +2,14 @@
 //! Each tile keeps its own zeroth moment (the parent volume rate).
 use super::{
     super::Interface,
-    Axis, Error, State, WallBlock, checked, divide, multiply,
-    subfaces::{conductance, overlap, weight},
+    Axis, Error, Offsets, State, SubfaceMethod, WallBlock, checked, divide, multiply,
+    subfaces::{conductance, overlap, stripe_overlap, weight},
     sum,
 };
 
 pub(in crate::voxel_material::step::refinement) struct Constraint {
     h: [f64; 3],
-    relaxed: bool,
+    relaxation: Option<SubfaceMethod>,
     lambda: [f64; 3],
 }
 
@@ -20,8 +20,11 @@ impl Constraint {
     // constrained part of an update, and equal masses at startup.
     fn stripe(&self, d: usize, t: usize, m: f64) -> Result<(f64, f64), Error> {
         let c = divide(self.h[t], self.h[d])?;
-        let w = if self.relaxed {
-            weight(conductance(self.h[d], self.h[t])?, m)?
+        let w = if let Some(method) = self.relaxation {
+            weight(
+                conductance(method, self.h[d], self.h[t])?,
+                stripe_overlap(method, m),
+            )?
         } else {
             1.
         };
@@ -55,24 +58,21 @@ impl Constraint {
 pub(in crate::voxel_material::step::refinement) fn moments(
     interface: Interface<'_>,
     state: &State,
-    speeds: Option<&[Vec<f64>; 3]>,
+    offsets: Option<Offsets<'_>>,
 ) -> Result<Constraint, Error> {
-    let cut = state
-        .cut_cell_geometry()
-        .ok_or(Error::UnsupportedWallRefinement)?;
     fit(
         interface.block,
         state.grid.spacing(),
-        speeds.is_some(),
+        offsets.map(|source| source.method),
         |axis, p, children| {
             let d = axis.index();
             let ids = children.map(|q| state.grid.face_unchecked(axis, q));
-            let u = if let Some(speeds) = speeds {
-                ids.map(|i| speeds[d][i])
+            let u = if let Some(source) = offsets {
+                ids.map(|i| source.speeds[d][i])
             } else {
                 let mut rates = interface.split(axis, p)?;
                 for (q, i) in rates.iter_mut().zip(ids) {
-                    *q = divide(*q, cut.open_areas(axis)[i])?;
+                    *q = divide(*q, Interface::open_area(state, axis, i)?)?;
                 }
                 rates
             };
@@ -92,7 +92,7 @@ pub(super) fn free_rms(
     area: f64,
 ) -> Result<f64, Error> {
     let h = state.grid.spacing();
-    let reaction = fit(block, h, false, |axis, _, children| {
+    let reaction = fit(block, h, None, |axis, _, children| {
         Ok(children.map(|q| raw[axis.index()][state.grid.face_unchecked(axis, q)]))
     })?;
     let mut squares = 0.;
@@ -112,12 +112,12 @@ pub(super) fn free_rms(
 fn fit(
     block: WallBlock,
     h: [f64; 3],
-    relaxed: bool,
+    relaxation: Option<SubfaceMethod>,
     mut velocities: impl FnMut(Axis, [usize; 3], [[usize; 3]; 4]) -> Result<[f64; 4], Error>,
 ) -> Result<Constraint, Error> {
     let mut result = Constraint {
         h,
-        relaxed,
+        relaxation,
         lambda: [0.; 3],
     };
     let mut total = [0.; 3];
