@@ -166,6 +166,8 @@ type Outlets = [(usize, usize, f64); 6];
 
 enum Found {
     Row(Row, Outlets),
+    /// A row with patches can have more outlets.
+    Patched(Row, Vec<f64>),
     /// Needs the openings, which share one work allowance.
     Shared,
 }
@@ -202,7 +204,20 @@ impl Rows<'_, '_> {
             &mut poll,
             |(next, _, _), i| {
                 if i >= self.graph.n || self.graph.contacts(i).next().is_some() {
-                    return Ok(Found::Shared);
+                    let mut traces = vec![0.; self.edges(i).count()];
+                    let mut shared = false;
+                    let row = self.row(next, i, walls, &mut traces, |face, plane| {
+                        if aperture::needs_sweep(self.graph, face, plane)? {
+                            shared = true;
+                            return Err(Error::GeometryMismatch);
+                        }
+                        Ok(None)
+                    });
+                    return if shared {
+                        Ok(Found::Shared)
+                    } else {
+                        Ok(Found::Patched(row?, traces))
+                    };
                 }
                 let mut traces = [0.; 6];
                 let row = self.row(next, i, walls, &mut traces, |_, _| Ok(None))?;
@@ -220,6 +235,13 @@ impl Rows<'_, '_> {
                     Found::Row(row, outlets) => {
                         for &(d, index, trace) in &outlets[..row.len] {
                             next.velocity[d][index] = trace;
+                        }
+                        row
+                    }
+                    Found::Patched(row, traces) => {
+                        let faces = self.edges(i).filter(|a| a.leaves());
+                        for (a, &trace) in faces.zip(&traces[..row.len]) {
+                            work.store(next, a, trace);
                         }
                         row
                     }

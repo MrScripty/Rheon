@@ -64,6 +64,16 @@ fn minimum_parallel_values(stage: CalculationStage) -> usize {
     }
 }
 
+/// Results of `count` items that each cost far more than a scheduler
+/// handoff, such as the shape of a cut cell, in their original order.
+pub(crate) fn map_costly<T: Send>(count: usize, find: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    #[cfg(feature = "parallel")]
+    if count > 1 && rayon::current_num_threads() > 1 {
+        return (0..count).into_par_iter().map(&find).collect();
+    }
+    (0..count).map(find).collect()
+}
+
 /// Whether every value passes a cheap test.
 pub(crate) fn all<T: Sync>(values: &[T], test: impl Fn(&T) -> bool + Sync) -> bool {
     #[cfg(feature = "parallel")]

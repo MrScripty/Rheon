@@ -164,13 +164,8 @@ impl Separator {
         Ok(Partition::halves(first.axis, at))
     }
 
-    fn common(
-        &mut self,
-        poses: &[&CutCellGeometry],
-        path: Option<&Passage>,
-        adaptive: &mut Vec<Partition>,
-        budget: &mut Budget,
-    ) -> Result<()> {
+    /// Find one division that suits every pose.
+    fn common(&self, poses: &[&CutCellGeometry], path: Option<&Passage>) -> Result<Division> {
         let cell = self.cell;
         let shell = !poses[0].fragments().is_prism();
         let mut all_split = true;
@@ -185,7 +180,7 @@ impl Separator {
                     .strip
                     .filter(|s| s.axis == first.axis && s.sides == first.sides)
                 else {
-                    return self.subdivide(poses, path, adaptive, budget);
+                    return self.subdivide(poses, path);
                 };
                 gap[0] = gap[0].max(s.gap[0]);
                 gap[1] = gap[1].min(s.gap[1]);
@@ -195,7 +190,7 @@ impl Separator {
                 if shell {
                     at = Bounds::cut_position(at);
                     if at < gap[0] || at > gap[1] {
-                        return self.subdivide(poses, path, adaptive, budget);
+                        return self.subdivide(poses, path);
                     }
                 }
                 if !all_split {
@@ -212,7 +207,7 @@ impl Separator {
                         for &b in &cut.boxes[..cut.count] {
                             match connectivity::check_part(&local, b, cell) {
                                 Err(Error::UnresolvedCell { .. }) => {
-                                    return self.subdivide(poses, path, adaptive, budget);
+                                    return self.subdivide(poses, path);
                                 }
                                 result => result?,
                             }
@@ -225,36 +220,56 @@ impl Separator {
                     && (shell || !all_split)
                     && !path.accepts(poses, &cut)?
                 {
-                    return self.subdivide(poses, Some(path), adaptive, budget);
+                    return self.subdivide(poses, Some(path));
                 }
-                self.fixed = Some(Position::Plane(at));
-                return Ok(());
+                return Ok(Division::Plane(at));
             }
             if all_split && !shell {
-                return Ok(());
+                return Ok(Division::Strip);
             }
         }
-        self.subdivide(poses, path, adaptive, budget)
+        self.subdivide(poses, path)
     }
 
-    fn subdivide(
-        &mut self,
-        poses: &[&CutCellGeometry],
-        path: Option<&Passage>,
-        adaptive: &mut Vec<Partition>,
-        budget: &mut Budget,
-    ) -> Result<()> {
+    fn subdivide(&self, poses: &[&CutCellGeometry], path: Option<&Passage>) -> Result<Division> {
         let cell = self.cell;
         let partition = match poses {
             [p] => divide(&[section(p, cell)?], cell, None)?,
             [a, b] => divide(&[section(a, cell)?, section(b, cell)?], cell, path)?,
             _ => return Err(Error::UnresolvedCell { cell }),
         };
-        self.strip = None;
-        self.fixed = Some(Position::Adaptive(adaptive.len()));
-        budget.push(adaptive, partition)
+        Ok(Division::Boxes(Box::new(partition)))
+    }
+
+    fn divide(
+        &mut self,
+        division: Division,
+        adaptive: &mut Vec<Partition>,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        match division {
+            Division::Strip => {}
+            Division::Plane(at) => self.fixed = Some(Position::Plane(at)),
+            Division::Boxes(partition) => {
+                self.strip = None;
+                self.fixed = Some(Position::Adaptive(adaptive.len()));
+                budget.push(adaptive, *partition)?;
+            }
+        }
+        Ok(())
     }
 }
+
+/// How to divide one voxel at every pose.
+enum Division {
+    /// Keep the strip that each prism pose already has.
+    Strip,
+    Plane(f64),
+    Boxes(Box<Partition>),
+}
+
+/// Voxels divided together. This bounds the partitions held at a time.
+const VOXELS: usize = 256;
 
 /// Two boxes have the fewest patches to integrate. Otherwise join small
 /// boxes into pockets. That costs far less than a search for three or four
@@ -372,10 +387,20 @@ impl FragmentLayout {
         }
         cuts.sort_unstable_by_key(|s| s.cell);
         cuts.dedup_by_key(|s| s.cell);
-        for cut in &mut cuts {
-            if cut.fixed.is_none() {
+        // Voxels do not depend on each other. Store them in order.
+        for cuts in cuts.chunks_mut(VOXELS) {
+            let divisions = crate::parallel::map_costly(cuts.len(), |i| {
+                let cut = &cuts[i];
+                if cut.fixed.is_some() {
+                    return Ok(None);
+                }
                 let path = Passage::new(poses, cut.cell, motions)?;
-                cut.common(poses, path.as_ref(), &mut adaptive, &mut budget)?;
+                cut.common(poses, path.as_ref()).map(Some)
+            });
+            for (cut, division) in cuts.iter_mut().zip(divisions) {
+                if let Some(division) = division? {
+                    cut.divide(division, &mut adaptive, &mut budget)?;
+                }
             }
         }
         Ok(Self {

@@ -11,8 +11,8 @@ mod phase;
 mod portion;
 
 use super::{
-    BodyMotion, Bounds, CutCellGeometry, Error, Invalid, MAX_VISITS, Moment, Motion, Point, ROUND,
-    Result, Sum, SweptAperture, Triangle, Work, motion::harmonic, runs::aperture,
+    BodyMotion, Bounds, CutCellGeometry, Error, Failure, Invalid, MAX_VISITS, Moment, Motion,
+    Point, ROUND, Result, Sum, SweptAperture, Triangle, Work, motion::harmonic, runs::aperture,
 };
 use crate::cut_cell::{MAX_CUT_BODIES, fragments::Patch};
 use column::Column;
@@ -97,6 +97,7 @@ impl<'a> PatchSweep<'a> {
     /// bounds lo and hi are local to p and lie in [0,1]. Use MAC indices
     /// and at=0 for a grid face, or a cell index and its divider offset.
     /// Empty overlaps have zero area and a conventional midpoint.
+    #[cfg(test)]
     pub(crate) fn patch(
         &mut self,
         patch: Patch,
@@ -109,6 +110,46 @@ impl<'a> PatchSweep<'a> {
         let result = self.integrate(patch, &mut work);
         self.remaining = work.remaining;
         Ok(result?)
+    }
+
+    /// Evaluate several patches at once. Each may use the whole remaining
+    /// allowance. Charge them in order, so that the limit is reached at the
+    /// same patch as with one call after another.
+    pub(crate) fn patches(
+        &mut self,
+        patches: std::ops::Range<usize>,
+        window: impl Fn(usize) -> std::result::Result<Patch, Invalid> + Sync,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Output<Vec<Output<SweptAperture>>> {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let (first, start) = (patches.start, self.remaining);
+        let this = &*self;
+        let found = crate::parallel::map_costly(patches.len(), |i| {
+            let mut never = || false;
+            let mut work = Work {
+                remaining: start,
+                cancelled: &mut never,
+            };
+            let result = window(first + i)
+                .map_err(Failure::from)
+                .and_then(|patch| this.integrate(patch, &mut work));
+            (result, start - work.remaining)
+        });
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(found
+            .into_iter()
+            .map(|(result, used)| {
+                let left = self.remaining.checked_sub(used);
+                self.remaining = left.unwrap_or(0);
+                left.ok_or(Invalid::RasterizationLimit)
+                    .map_err(Failure::from)?;
+                Ok(result?)
+            })
+            .collect())
     }
 
     fn visit(

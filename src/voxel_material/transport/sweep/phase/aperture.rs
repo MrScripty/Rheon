@@ -18,6 +18,23 @@ pub(super) struct Openings<'a> {
     prism: Option<ApertureSweep>,
 }
 
+/// Whether the trace on this outlet follows a trajectory of the walls.
+pub(super) fn needs_sweep(
+    graph: &Graph<'_>,
+    face: Face,
+    plane: Option<PatchPlane>,
+) -> Result<bool, Error> {
+    let (Some(id), Some(_)) = (face.patch, plane) else {
+        return Ok(false);
+    };
+    let parts = graph.parts.as_ref().ok_or(Error::GeometryMismatch)?;
+    parts
+        .old
+        .geometry
+        .divided_outlet(id, face.high)
+        .map_err(Error::MovingGeometry)
+}
+
 impl<'a> Openings<'a> {
     pub(super) fn new(graph: &'a Graph<'_>, walls: Walls<'a>, dt: f64) -> Self {
         Self {
@@ -39,16 +56,13 @@ impl<'a> Openings<'a> {
         graph: &Graph<'_>,
         cancel: &mut impl FnMut() -> bool,
     ) -> Result<Option<f64>, Error> {
+        if !needs_sweep(graph, face, plane)? {
+            return Ok(None);
+        }
         let (Some(id), Some(mut plane)) = (face.patch, plane) else {
             return Ok(None);
         };
         let [old, end] = self.poses.ok_or(Error::GeometryMismatch)?;
-        if !old
-            .divided_outlet(id, face.high)
-            .map_err(Error::MovingGeometry)?
-        {
-            return Ok(None);
-        }
         let d = face.axis.index();
         plane.travel[d] = self.dt * graph.panels[id].speed / old.geometry().spacing()[d];
         let [minority, wet] = if self.walls.stationary() {
