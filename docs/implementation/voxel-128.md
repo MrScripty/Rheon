@@ -102,8 +102,11 @@ The multigrid hierarchy sums the conductances of all edges crossing each
 2 × 2 × 2 block boundary. This is the Galerkin operator for a constant
 correction within each aggregate. A periodic seam appears once, a blocked
 face contributes zero, and a pressure boundary contributes its diagonal.
-Each descent and ascent uses damped Jacobi with weight 2/3. The coarse
-correction multiplier is 1.6, and the smallest grid uses 16 fixed sweeps.
+Each descent and ascent uses damped Jacobi with weight 0.9. On the CPU, the
+coarse levels instead relax the cells of a checkerboard one color after the
+other. The coarse correction multiplier is 1.7, and the smallest grid uses 16
+fixed sweeps. The runs below used weight 2/3, multiplier 1.6 and Jacobi sweeps
+on every level, so they needed more iterations.
 These are preconditioner choices. The fine equations retain the original
 face densities and topology. Two fluid regions in the same coarse block can
 share a coarse correction, so narrow passages and large aspect ratios may

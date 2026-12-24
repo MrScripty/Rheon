@@ -40,6 +40,19 @@ pub struct PressureSettings {
     pub max_iterations: usize,
 }
 
+impl PressureSettings {
+    /// Solve to half of the divergence limit. The check of the corrected
+    /// flow also looks at each pocket of a split voxel, so it can find more
+    /// than the solver predicts. A failure there costs a whole step, but the
+    /// margin costs about one iteration.
+    pub(crate) fn with_margin(self) -> Self {
+        Self {
+            divergence_limit: 0.5 * self.divergence_limit,
+            ..self
+        }
+    }
+}
+
 /// Successful pressure qualification before f32 velocity correction.
 /// Actual corrected-velocity divergence remains a separate acceptance gate.
 #[derive(Debug, Clone, Copy)]
