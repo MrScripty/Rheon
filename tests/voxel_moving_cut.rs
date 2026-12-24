@@ -37,6 +37,8 @@ mod tag;
 mod through;
 #[path = "voxel_moving_cut/visibility.rs"]
 mod visibility;
+#[path = "voxel_moving_cut/vortex.rs"]
+mod vortex;
 
 use rheon::{
     Axis, CollisionMesh, CutCellGeometry, GridGeometry, MeshPolicy, PressureSettings,
