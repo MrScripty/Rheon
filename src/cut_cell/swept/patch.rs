@@ -11,8 +11,8 @@ mod phase;
 mod portion;
 
 use super::{
-    BodyMotion, Bounds, Cover, CutCellGeometry, Error, Failure, Invalid, MAX_VISITS, Moment,
-    Motion, Point, ROUND, Result, Sum, SweptAperture, Triangle, Work, motion::harmonic,
+    BodyMotion, Bounds, Cover, CutCellGeometry, Domain, Error, Failure, Invalid, MAX_VISITS,
+    Moment, Motion, Point, ROUND, Result, Sum, SweptAperture, Triangle, Work, motion::harmonic,
     runs::aperture,
 };
 use crate::cut_cell::{MAX_CUT_BODIES, fragments::Patch};

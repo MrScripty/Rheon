@@ -109,7 +109,14 @@ impl MeshSweep {
             work.poll()?;
             let d = axis.index();
             let full = h[(d + 1) % 3] * h[(d + 2) % 3];
-            pieces.sort_unstable_by_key(|p| key(shape, d, p.coordinates()));
+            // Each column starts with the patches beyond its low end. Those
+            // of other axes do not matter here.
+            pieces.sort_unstable_by_key(|p| {
+                let at = key(shape, d, p.coordinates());
+                (!p.counts_along(d), at, p.beyond == 0, p.owner)
+            });
+            let count = pieces.partition_point(|p| p.counts_along(d));
+            let pieces = &pieces[..count];
             work.poll()?;
             let mut sums = [Sum::default(); 4];
             for (i, piece) in pieces.iter().enumerate() {
@@ -120,23 +127,30 @@ impl MeshSweep {
                 let mut moment = sums.map(Sum::value);
                 moment[0] += 1.;
                 let moment = aperture(moment)?;
-                let p = piece.coordinates();
-                let first = key(shape, d, p) + 1;
-                let Some(q) = pieces
-                    .get(i + 1)
-                    .filter(|r| r.owner == piece.owner)
-                    .map(Patch::coordinates)
-                    .filter(|q| key(shape, d, *q) / (shape[d] + 1) == first / (shape[d] + 1))
-                else {
-                    // An interior shell leaves both the intervening gap
-                    // and exterior faces open. Reset the signed prefix
-                    // before accumulating another independently moving body.
-                    if moment != OPEN {
+                // First and last face that this moment applies to.
+                let mut p = piece.coordinates();
+                p[d] += usize::from(piece.beyond == 0);
+                let first = key(shape, d, p);
+                let next_piece = pieces.get(i + 1).filter(|r| {
+                    key(shape, d, r.coordinates()) / (shape[d] + 1) == first / (shape[d] + 1)
+                });
+                let mut q = p;
+                if let Some(r) = next_piece.filter(|r| r.owner == piece.owner) {
+                    q = r.coordinates();
+                } else {
+                    sums = [Sum::default(); 4];
+                    if moment == OPEN {
+                        // An interior shell leaves both the intervening gap
+                        // and exterior faces open. Reset the signed prefix
+                        // before accumulating another independently moving body.
+                        continue;
+                    }
+                    // Only a solid that crosses the high end stays closed.
+                    if next_piece.is_some() || !old.crossed()[d][1] {
                         return Err(Invalid::InsufficientPrecision.into());
                     }
-                    sums = [Sum::default(); 4];
-                    continue;
-                };
+                    q[d] = shape[d];
+                }
                 self.transient_blocking |= inspect(
                     (old, next),
                     axis,
@@ -177,6 +191,7 @@ impl MeshSweep {
     ) -> Result<()> {
         let mut cells = pieces
             .iter()
+            .filter(|p| p.beyond == 0)
             .map(|p| {
                 (
                     self.grid.cell_unchecked(p.coordinates()),
@@ -244,7 +259,7 @@ fn inspect(
     let grid = old.geometry();
     let d = axis.index();
     let mut transient = false;
-    for k in p[d] + 1..=q[d] {
+    for k in p[d]..=q[d] {
         work.visit()?;
         p[d] = k;
         let i = grid.face_unchecked(axis, p);

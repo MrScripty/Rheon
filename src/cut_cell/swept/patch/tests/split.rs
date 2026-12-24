@@ -26,7 +26,7 @@ fn tip(angle: f64) -> Tip {
         // H[x]=2H[y]. Rotate physical distances about the moving tip.
         .map(|[x, y]| [tip + c * x - 0.5 * s * y, 4.5 + 2. * s * x + c * y]);
         let mesh = rings(&ring, &ring, |p| p, false);
-        CutCellGeometry::from_fragmented_shell(&grid, &mesh, LIMIT).unwrap()
+        CutCellGeometry::from_fragmented_shell(&grid, &mesh, Default::default(), LIMIT).unwrap()
     };
     let old = pose(5.90625, 0.);
     let new = pose(6.03125, angle);
@@ -169,8 +169,13 @@ fn one_link_closes_as_another_reopens_in_the_same_assembly() {
             .source_mesh()
             .rigid_copy(|[x, y, z]| [x, y, z + 6. * H[2]])
             .unwrap();
-        CutCellGeometry::from_fragmented_bodies(&grid, &[&top, &fixed, a.source_mesh()], LIMIT)
-            .unwrap()
+        CutCellGeometry::from_fragmented_bodies(
+            &grid,
+            &[&top, &fixed, a.source_mesh()],
+            Default::default(),
+            LIMIT,
+        )
+        .unwrap()
     };
     let first = assemble(&old, &new);
     let last = assemble(&new, &old);

@@ -1,7 +1,9 @@
 //! Bound the swept band using the midpoint and an acceleration bound
 //! for each vertex. Clip only the original moving triangle at a sample.
 use super::motion::{cross, harmonic, sub};
-use super::{Bounds, Cell, Invalid, Moments, Point, ROUND, Result, Triangle, Work};
+use super::{
+    Axis, Bounds, Cell, Domain, Invalid, Moments, OVERHANG, Point, ROUND, Result, Triangle, Work,
+};
 use std::array;
 
 pub(super) struct Envelope {
@@ -29,9 +31,30 @@ impl Envelope {
     }
 }
 
+/// A cell, or the space outside of the low end of one axis next to it.
+#[derive(Clone, Copy)]
+pub(super) struct Place {
+    pub cell: Cell,
+    pub beyond: Option<Axis>,
+}
+
+impl Place {
+    pub fn bounds(self) -> Bounds {
+        let mut bounds = Bounds {
+            lo: self.cell.map(|i| i as f64),
+            hi: self.cell.map(|i| i as f64 + 1.),
+        };
+        if let Some(axis) = self.beyond {
+            bounds.lo[axis.index()] = -(2. * OVERHANG as f64);
+            bounds.hi[axis.index()] = 0.;
+        }
+        bounds
+    }
+}
+
 struct Band {
     pad: Point,
-    shape: Cell,
+    domain: Domain,
     envelope: Envelope,
 }
 
@@ -48,26 +71,30 @@ impl Triangle<'_> {
 
     pub(super) fn visit_cells(
         &self,
-        shape: Cell,
+        domain: Domain,
         work: &mut Work<'_>,
-        mut emit: impl FnMut(Cell, &Envelope, &mut Work<'_>) -> Result<()>,
+        mut emit: impl FnMut(Place, &Envelope, &mut Work<'_>) -> Result<()>,
     ) -> Result<()> {
-        let (mid, band) = self.band(shape)?;
+        let (mid, band) = self.band(domain)?;
+        let place = Place {
+            cell: [0; 3],
+            beyond: None,
+        };
         // Convex combinations of the vertices satisfy the same per-axis
         // bounds. Clip the midpoint triangle against enlarged cells.
-        Polygon::triangle(mid).visit(0, [0; 3], &band, work, &mut emit)
+        Polygon::triangle(mid).visit(0, place, &band, work, &mut emit)
     }
 
-    pub(super) fn envelope(&self, shape: Cell) -> Result<Envelope> {
-        Ok(self.band(shape)?.1.envelope)
+    pub(super) fn envelope(&self, domain: Domain) -> Result<Envelope> {
+        Ok(self.band(domain)?.1.envelope)
     }
 
-    fn band(&self, shape: Cell) -> Result<([Point; 3], Band)> {
+    fn band(&self, domain: Domain) -> Result<([Point; 3], Band)> {
         let mid = self.at([0.; 3], 0.5);
         let angle = self.motion.angle;
         let (s, c) = (0.5 * angle).sin_cos();
         let mut band = Band {
-            shape,
+            domain,
             pad: [0.; 3],
             envelope: Envelope {
                 low: mid,
@@ -75,7 +102,7 @@ impl Triangle<'_> {
             },
         };
         for (i, v) in self.vertices.iter().enumerate() {
-            for (d, &count) in shape.iter().enumerate() {
+            for d in Axis::ALL.map(|axis| axis.index()) {
                 let speed = self.motion.shift[d] + angle * (c * v.sine[d] + s * v.versine[d]);
                 let acceleration = angle * angle * v.sine[d].hypot(v.versine[d]);
                 let pad = 0.5 * speed.abs() + 0.125 * acceleration + 4. * ROUND;
@@ -84,7 +111,7 @@ impl Triangle<'_> {
                 }
                 band.envelope.low[i][d] -= pad;
                 band.envelope.high[i][d] += pad;
-                if band.envelope.low[i][d] <= 0. || band.envelope.high[i][d] >= count as f64 {
+                if !domain.holds(d, band.envelope.low[i][d], band.envelope.high[i][d]) {
                     return Err(Invalid::ExteriorClearance.into());
                 }
                 band.pad[d] = band.pad[d].max(pad);
@@ -154,29 +181,48 @@ impl Polygon {
     fn visit(
         self,
         d: usize,
-        mut cell: Cell,
+        mut place: Place,
         band: &Band,
         work: &mut Work<'_>,
-        emit: &mut impl FnMut(Cell, &Envelope, &mut Work<'_>) -> Result<()>,
+        emit: &mut impl FnMut(Place, &Envelope, &mut Work<'_>) -> Result<()>,
     ) -> Result<()> {
         let pad = band.pad[d];
         let [low, high] = self.range(d);
+        if low - pad < 0. && band.domain.crossed[d][0] && place.beyond.is_none() {
+            work.visit()?;
+            let piece = self.slab(d, [low, high], f64::NEG_INFINITY, pad)?;
+            let place = Place {
+                beyond: Some(Axis::ALL[d]),
+                ..place
+            };
+            piece.descend(d, place, band, work, emit)?;
+        }
         let first = (low - pad).floor() as usize;
-        let last = ((high + pad).floor() as usize).min(band.shape[d] - 1);
-        for k in first..=last {
+        let end = (high + pad).floor() + 1.;
+        for k in first..(end.max(0.) as usize).min(band.domain.counts[d]) {
             work.visit()?;
             let piece = self.slab(d, [low, high], k as f64 - pad, (k + 1) as f64 + pad)?;
-            if piece.len < 3 {
-                continue;
-            }
-            cell[d] = k;
-            if d == 2 {
-                emit(cell, &band.envelope, work)?;
-            } else {
-                piece.visit(d + 1, cell, band, work, emit)?;
-            }
+            place.cell[d] = k;
+            piece.descend(d, place, band, work, emit)?;
         }
         Ok(())
+    }
+
+    fn descend(
+        self,
+        d: usize,
+        place: Place,
+        band: &Band,
+        work: &mut Work<'_>,
+        emit: &mut impl FnMut(Place, &Envelope, &mut Work<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if self.len < 3 {
+            Ok(())
+        } else if d == 2 {
+            emit(place, &band.envelope, work)
+        } else {
+            self.visit(d + 1, place, band, work, emit)
+        }
     }
 
     pub(super) fn points(&self) -> &[Point] {

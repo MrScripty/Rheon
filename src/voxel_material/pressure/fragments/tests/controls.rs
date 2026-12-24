@@ -33,7 +33,7 @@ fn shell(ring: &[[f64; 2]], tip: u64, dz: f64) -> CutCellGeometry {
         triangles.extend([[0, i + 1, i], [n, n + i, n + i + 1]]);
     }
     let mesh = CollisionMesh::new(vertices, triangles, MeshPolicy::TwoSidedSurface).unwrap();
-    CutCellGeometry::from_fragmented_shell(&grid, &mesh, LIMIT).unwrap()
+    CutCellGeometry::from_fragmented_shell(&grid, &mesh, Default::default(), LIMIT).unwrap()
 }
 
 #[test]

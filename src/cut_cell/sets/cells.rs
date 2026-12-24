@@ -6,9 +6,12 @@
 //! passage narrower than a cell counts as solid, which is safe. Cells are
 //! stored in blocks of 8³, so the memory follows the area of the surface.
 use super::{Bounds, Error, Point};
+use crate::cut_cell::OVERHANG;
 use std::array;
 
 const SIDE: usize = 8;
+/// Added to every position, so that a solid may cross the low outer walls.
+const SHIFT: usize = 2 * OVERHANG;
 /// Split triangles until they span at most this many cells per axis.
 const PIECE: f64 = 2.;
 /// Closed boxes touch when they share a plane.
@@ -109,6 +112,7 @@ impl Cells {
         drift: Bounds,
         limit: usize,
     ) -> Result<Self, Error> {
+        let triangles = triangles.map(|t| t.map(|p| p.map(|v| v + SHIFT as f64)));
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
         for p in triangles.clone().flatten() {
@@ -120,7 +124,7 @@ impl Cells {
         if lo.iter().chain(&hi).any(|v| !v.is_finite()) {
             return Err(Error::InsufficientPrecision);
         }
-        // The caller checks the path against the edge of the grid.
+        // The caller checks the path against the longest overhang.
         let block = |v: f64| v.max(0.) as usize / SIDE;
         let first = lo.map(block);
         let count = array::from_fn(|d| block(hi[d]) + 1 - first[d]);
@@ -208,7 +212,7 @@ impl Cells {
             for y in low[1]..=high[1] {
                 for x in low[0]..=high[0] {
                     let p = [x, y, z];
-                    if self.contains(p) {
+                    if self.marked(p) {
                         continue;
                     }
                     let center = p.map(|v| v as f64 + 0.5);
@@ -316,6 +320,10 @@ impl Cells {
     }
 
     pub fn contains(&self, p: [usize; 3]) -> bool {
+        self.marked(p.map(|v| v + SHIFT))
+    }
+
+    fn marked(&self, p: [usize; 3]) -> bool {
         match self.block(p).map(|b| self.blocks[b]) {
             None | Some(Block::Empty) => false,
             Some(Block::Full) => true,
@@ -354,7 +362,7 @@ impl Cells {
                     let i = word.trailing_zeros() as usize;
                     word &= word - 1;
                     let p = [origin[0] + i % SIDE, origin[1] + i / SIDE, origin[2] + z];
-                    if around(p, 1).any(|p| other.contains(p)) {
+                    if around(p, 1).any(|p| other.marked(p)) {
                         return false;
                     }
                 }

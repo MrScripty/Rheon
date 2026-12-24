@@ -70,7 +70,10 @@ initial cell averages without rounding to a binary mask. See the
 [dam break](../../docs/implementation/voxel-dam-break.md) compares a
 collapsing column of water with measurements. A
 [washing machine](../../docs/implementation/voxel-washer.md) stirs water
-with a rotor inside a tub and reports its torque and power.
+with a rotor inside a tub and reports its torque and power. A
+[wedge that hits water](../../docs/implementation/voxel-wedge-entry.md) checks
+slamming loads. It passes through two walls of the tank, as a shaft or a
+piston rod can.
 The default simulation and its recordings retain donor phase transport.
 
 In an empty tank with two free-slip ends, [exactly repeated planes](span.rs)
