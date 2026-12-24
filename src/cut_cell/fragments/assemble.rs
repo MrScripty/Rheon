@@ -165,6 +165,29 @@ impl FragmentGeometry {
         // Whole-cell quadrature fixes the sum. Apply roundoff only to
         // the largest part, retaining the direct integrals of thin wedges.
         let target = pose.cut.fluid_volumes()[cell];
+        if target > 0. && volumes.iter().all(|&v| v == 0.) {
+            // The whole voxel holds a sliver of the smallest volume. Give
+            // it to the part with the largest opening.
+            let mut widest = 0.;
+            for (index, &bounds) in partition.boxes[..partition.count].iter().enumerate() {
+                for axis in Axis::ALL {
+                    let d = axis.index();
+                    for at in [bounds.lo[d], bounds.hi[d]] {
+                        if at != 0. && at != 1. {
+                            continue;
+                        }
+                        let opening = column.aperture(bounds, axis, at)?;
+                        if opening.value > widest {
+                            widest = opening.value;
+                            let part = partition.part(index);
+                            volumes = [0.; MAX_PARTS];
+                            volumes[part] = target;
+                            centers[part] = opening.center();
+                        }
+                    }
+                }
+            }
+        }
         let large =
             (1..partition.parts).fold(0, |i, j| if volumes[j] > volumes[i] { j } else { i });
         volumes[large] = residual(target, volumes.iter().sum(), volumes[large], full)?;
@@ -180,10 +203,9 @@ impl FragmentGeometry {
                 let d = axis.index();
                 let through = column.aperture(bounds, axis, at)?;
                 let both = wet[low] && wet[high];
-                if (through.value > 0. && !both)
-                    || (split.single_strip()
-                        && ((is_split && !both) || (through.value > 0.) != (!is_split && both)))
-                {
+                // An opening into a part without volume is closed.
+                let open = through.value > 0. && both;
+                if split.single_strip() && ((is_split && !both) || open != (!is_split && both)) {
                     return Err(Error::UnresolvedCell { cell });
                 }
                 let mut distance_m = pose.scale.h[d]
@@ -213,7 +235,11 @@ impl FragmentGeometry {
                         boxes: [low as u8, high as u8],
                         axis,
                         distance_m,
-                        area_m2: physical_area(through, pose.scale.face[d])?,
+                        area_m2: if open {
+                            physical_area(through, pose.scale.face[d])?
+                        } else {
+                            0.
+                        },
                         centroid_m: pose.world(p, link_center),
                     },
                 )?;
@@ -257,6 +283,7 @@ impl FragmentGeometry {
                 owners[side] = (other, adjacent);
                 let start = self.faces.len();
                 let mut sum = 0.;
+                let mut closed = 0.;
                 let mut largest = start;
                 let [n, m] = owners.map(|(_, row)| row.map_or(1, |i| self.partitions[i].count));
                 for low in 0..n {
@@ -270,13 +297,17 @@ impl FragmentGeometry {
                         let parts = [(owners[0].1, low), (owners[1].1, high)]
                             .map(|(row, index)| row.map_or(0, |i| self.partitions[i].part(index)));
                         let patch = column.aperture(bounds, axis, side as f64)?;
-                        let area_m2 = physical_area(patch, pose.scale.face[d])?;
-                        if area_m2 > 0. {
-                            for ((_, row), part) in owners.into_iter().zip(parts) {
-                                if row.is_some_and(|i| self.cells[i].volume_m3[part] == 0.) {
-                                    return Err(Error::UnresolvedCell { cell });
-                                }
-                            }
+                        let mut area_m2 = physical_area(patch, pose.scale.face[d])?;
+                        // The volume of a sliver can round to zero before its
+                        // opening does. No step length changes this pose, so
+                        // close the opening. The pressure solution sends the
+                        // flow through the other openings.
+                        let mut ends = owners.into_iter().zip(parts);
+                        if ends.any(|((_, row), part)| {
+                            row.is_some_and(|i| self.cells[i].volume_m3[part] == 0.)
+                        }) {
+                            closed += area_m2;
+                            area_m2 = 0.;
                         }
                         let mut center = patch.center();
                         center[d] = side as f64;
@@ -309,7 +340,10 @@ impl FragmentGeometry {
                     .faces
                     .get_mut(largest)
                     .ok_or(Error::UnresolvedCell { cell })?;
-                patch.area_m2 = residual(target, sum, patch.area_m2, pose.scale.face[d])?;
+                let area = residual(target, sum + closed, patch.area_m2, pose.scale.face[d]);
+                if patch.area_m2 > 0. || closed == 0. {
+                    patch.area_m2 = area?;
+                }
             }
         }
         Ok(())

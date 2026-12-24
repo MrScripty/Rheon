@@ -150,7 +150,9 @@ too low up to 48 compared with 128 voxels/m, where it still changes.
   more pressure solve. In a survey of 128 small motions of a raft with
   walls on grid planes, 92 failed without the shift and none with it. Guided
   axes never shift, so a fully guided body can still fail there.
-  Prescribed motion with `step_bodies` has no such adjustment.
+  Prescribed motion with `step_bodies` has no such adjustment. This survey
+  predates the [rules for slivers](voxel-slivers.md), which resolve most of
+  these poses for both kinds of motion.
 - The pose is first order in time and drag acts explicitly. Use short steps
   for a very light body in a viscous fluid.
 - Body and water together do not keep their momentum exactly, as the table

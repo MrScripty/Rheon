@@ -479,6 +479,10 @@ fn grid_incident(q: f64) -> f64 {
 // Permit cancellation at the endpoints only, never pad a surviving aperture.
 const ROUND: f64 = 4096.0 * f64::EPSILON;
 
+/// Smallest volume of fluid or solid in a voxel that both share, as a
+/// fraction of the voxel. The checks of the total volume allow for it.
+pub(crate) const SLIVER: f64 = 2. * ROUND;
+
 fn aperture(raw: f64) -> Result<f64, CutCellError> {
     if raw.abs() <= ROUND {
         Ok(0.0)
@@ -566,7 +570,7 @@ impl Fields {
             // Apply the divergence theorem in the cross-section for an
             // extrusion. Its wet fraction also gives both span apertures,
             // including the two copies at the periodic seam.
-            let fraction = if let Some(axis) = self.spanning_axis {
+            let mut fraction = if let Some(axis) = self.spanning_axis {
                 let fraction = aperture(moment / 2.0)?;
                 let d = axis.index();
                 let lo = grid.face_unchecked(axis, p);
@@ -595,9 +599,23 @@ impl Fields {
                         })
                 };
                 if fraction == 0.0 || fraction == 1.0 {
-                    return Err(CutCellError::UnresolvedCell { cell: i });
-                }
-                if !connected {
+                    // A wall enters this voxel, but the fluid or the solid
+                    // on one side of it is too small to measure. While a
+                    // body turns slowly this can last for many steps. Keep
+                    // the smallest volume, provided the fluid has a way out.
+                    let open = Axis::ALL.into_iter().any(|axis| {
+                        let d = axis.index();
+                        let mut next = p;
+                        next[d] += 1;
+                        [p, next]
+                            .into_iter()
+                            .any(|q| self.areas[d][grid.face_unchecked(axis, q)] > 0.0)
+                    });
+                    if !open || self.spanning_axis.is_some() {
+                        return Err(CutCellError::UnresolvedCell { cell: i });
+                    }
+                    fraction = fraction.clamp(SLIVER, 1.0 - SLIVER);
+                } else if !connected {
                     self.fragment_source
                         .partition(i, p, &self.source, scale, budget)?;
                 }
@@ -1047,11 +1065,22 @@ mod witness_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_sliver_below_rounding_keeps_the_smallest_volume() {
+        // Each voxel next to this wall has 1e-13 of its volume in the fluid.
+        // Its neighbor sees an open face, so it cannot be dry.
         let (v, t) = box_shell([0.25 + 1e-14, 0.25, 0.25], [0.75; 3]);
-        assert!(matches!(
-            clip(v, t),
-            Err(CutCellError::UnresolvedCell { .. })
-        ));
+        let cut = clip(v, t).unwrap();
+        let cell = 2 + 3 * 8 + 3 * 64;
+        let full = 0.125_f64.powi(3);
+        assert_eq!(cut.fluid_volumes()[cell], SLIVER * full);
+        assert_eq!(cut.fluid_volumes()[cell - 1], full);
+        assert_eq!(cut.fluid_volumes()[cell + 1], 0.);
+        // The wall has sixteen of these voxels.
+        let error = cut.fluid_volumes().iter().sum::<f64>() - (1. - 0.125);
+        assert!(error.abs() < 17. * SLIVER * full, "{error:e}");
     }
 
     #[test]
