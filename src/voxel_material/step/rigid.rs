@@ -335,11 +335,13 @@ impl MovingCutTank {
 
     /// A thin solid can separate two regions inside of one voxel, which the
     /// cut itself does not notice. Reject a region without an opening here,
-    /// not at the first step.
+    /// not at the first step. Only solids that pass through a wall can
+    /// divide the fluid.
     fn check_regions(&self, limit: usize) -> Result<(), Error> {
         let state = self.state();
         let cut = state.cut_cell_geometry().ok_or(Error::GeometryMismatch)?;
-        if let Some(fragments) = self.fragments.as_ref().filter(|_| cut.has_split_cells()) {
+        let divides = cut.crossed() != <[[bool; 2]; 3]>::default() && cut.has_split_cells();
+        if let Some(fragments) = self.fragments.as_ref().filter(|_| divides) {
             let mut split = fragments
                 .geometry
                 .cells()

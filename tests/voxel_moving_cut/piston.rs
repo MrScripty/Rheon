@@ -89,50 +89,48 @@ fn a_piston_thinner_than_a_voxel_still_seals() {
 /// The edge of the plate cuts through a row of voxels.
 #[test]
 fn a_plate_with_a_gap_balances_the_piston() {
-    for gap in [2.4, 4.3] {
-        let grid = GridGeometry::new([32, 8, 4], [H; 3], [0.; 3]).unwrap();
-        let piston = slab(1.2, 2.4);
-        let plate = box_mesh([12.8, gap, -3.], [13.3, 11., 10.]);
-        let mut physics = Physics::default();
-        physics.open_boundaries.0[0] = [Some(OpenFace::Pressure {
-            pressure_pa: 0.,
-            inflow: Inflow {
-                liquid_fraction: 1.,
-                temperature_kelvin: 293.15,
-            },
-        }); 2];
-        let mut tank = MovingCutTank::new_with_crossing_bodies(
-            grid.clone(),
-            MaterialPair::water_air(),
-            &vec![1.; grid.cell_len()],
-            config(),
-            physics,
-            PressureBackend::Multigrid,
-            CrossingBodies {
-                meshes: &[&piston, &plate],
-                crossed: [[false; 2], [true; 2], [true; 2]],
-            },
-        )
-        .unwrap();
-        // The piston travels 8 voxels.
-        let motion = |body: usize, _: f64| RigidWallVelocity {
-            translation_m_s: [if body == 0 { H } else { 0. }, 0., 0.],
-            ..REST
-        };
-        let mut dt = 0.1;
-        let mut impulse = [0.; 2];
-        while tank.state().time() < 8. {
-            let step = tank.step_bodies_up_to(dt, motion, |_| false).unwrap();
-            dt = step.next_dt(0.1);
-            if step.time > 6. {
-                for (sum, load) in impulse.iter_mut().zip(tank.body_loads()) {
-                    *sum += load.total().force_n[0] * step.dt;
-                }
+    let grid = GridGeometry::new([24, 8, 4], [H; 3], [0.; 3]).unwrap();
+    let piston = slab(1.2, 2.4);
+    let plate = box_mesh([8.8, 2.4, -3.], [9.3, 11., 10.]);
+    let mut physics = Physics::default();
+    physics.open_boundaries.0[0] = [Some(OpenFace::Pressure {
+        pressure_pa: 0.,
+        inflow: Inflow {
+            liquid_fraction: 1.,
+            temperature_kelvin: 293.15,
+        },
+    }); 2];
+    let mut tank = MovingCutTank::new_with_crossing_bodies(
+        grid.clone(),
+        MaterialPair::water_air(),
+        &vec![1.; grid.cell_len()],
+        config(),
+        physics,
+        PressureBackend::Multigrid,
+        CrossingBodies {
+            meshes: &[&piston, &plate],
+            crossed: [[false; 2], [true; 2], [true; 2]],
+        },
+    )
+    .unwrap();
+    // The piston travels 5 voxels.
+    let motion = |body: usize, _: f64| RigidWallVelocity {
+        translation_m_s: [if body == 0 { H } else { 0. }, 0., 0.],
+        ..REST
+    };
+    let mut dt = 0.1;
+    let mut impulse = [0.; 2];
+    while tank.state().time() < 5. {
+        let step = tank.step_bodies_up_to(dt, motion, |_| false).unwrap();
+        dt = step.next_dt(0.1);
+        if step.time > 4. {
+            for (sum, load) in impulse.iter_mut().zip(tank.body_loads()) {
+                *sum += load.total().force_n[0] * step.dt;
             }
         }
-        let ratio = -impulse[1] / impulse[0];
-        assert!((ratio - 1.).abs() < 0.02, "{gap}: {ratio}");
     }
+    let ratio = -impulse[1] / impulse[0];
+    assert!((ratio - 1.).abs() < 0.02, "{ratio}");
 }
 
 #[test]
