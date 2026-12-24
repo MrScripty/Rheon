@@ -412,16 +412,25 @@ impl<'a> PressureOperator<'a> {
     where
         'a: 's,
     {
-        let [nx, ny, nz] = self.grid.counts();
-        for k in 0..nz {
-            for j in 0..ny {
-                for i in 0..nx {
-                    let p = [i, j, k];
-                    diagonal[self.grid.cell_unchecked(p)] = self.sum_diagonal(p, |axis, q| {
-                        weights[axis.index()][self.grid.face_unchecked(axis, q)]
-                    });
-                }
-            }
+        let counts = self.grid.counts();
+        let done: Result<(), std::convert::Infallible> = crate::parallel::try_for_each_chunk_mut(
+            diagonal,
+            crate::observation::CalculationStage::FieldUpdate,
+            2048,
+            |start, chunk| {
+                crate::parallel::for_each_row_mut(chunk, start, counts, |_, [x, y, z], row| {
+                    for (i, value) in row.iter_mut().enumerate() {
+                        *value = self.sum_diagonal([x + i, y, z], |axis, q| {
+                            weights[axis.index()][self.grid.face_unchecked(axis, q)]
+                        });
+                    }
+                    Ok(())
+                })
+            },
+        );
+        match done {
+            Ok(()) => (),
+            Err(never) => match never {},
         }
         self.for_each_dry(|i| diagonal[i] = 1.0);
         PressureOperator {
@@ -447,13 +456,50 @@ impl<'a> PressureOperator<'a> {
     }
 
     fn for_each_dry(&self, mut visit: impl FnMut(usize)) {
-        if let Some(solid) = self.solid {
-            solid.for_each_cell(|p| {
+        let dry = |i: &usize| self.sweep_end.is_none_or(|end| end[*i] == 0.);
+        match self.solid {
+            Some(SolidView::Cut(cut)) => {
+                let cells = cut.dry_indices().iter().map(|&i| i as usize);
+                cells.filter(dry).for_each(visit);
+            }
+            Some(solid) => solid.for_each_cell(|p| {
                 let i = self.grid.cell_unchecked(p);
-                if self.sweep_end.is_none_or(|end| end[i] == 0.) {
+                if dry(&i) {
                     visit(i);
                 }
-            });
+            }),
+            None => (),
+        }
+    }
+
+    /// Set the entries of all dry cells. Every application of the operator
+    /// needs this, and a casing can leave most of the grid dry.
+    fn set_dry(&self, values: &mut [f64], value: impl Fn(usize) -> f64 + Sync) {
+        let Some(SolidView::Cut(cut)) = self.solid else {
+            return self.for_each_dry(|i| values[i] = value(i));
+        };
+        let cells = cut.dry_indices();
+        let result: Result<(), std::convert::Infallible> = crate::parallel::try_for_each_chunk_mut(
+            values,
+            crate::observation::CalculationStage::FieldUpdate,
+            2048,
+            |start, values| {
+                let first = cells.partition_point(|&i| (i as usize) < start);
+                for &i in &cells[first..] {
+                    let i = i as usize;
+                    let Some(entry) = values.get_mut(i - start) else {
+                        break;
+                    };
+                    if self.sweep_end.is_none_or(|end| end[i] == 0.) {
+                        *entry = value(i);
+                    }
+                }
+                Ok(())
+            },
+        );
+        match result {
+            Ok(()) => (),
+            Err(never) => match never {},
         }
     }
 
@@ -498,7 +544,7 @@ impl<'a> PressureOperator<'a> {
     }
 
     pub(crate) fn clear_solid_pressure(&self, values: &mut [f64]) {
-        self.for_each_dry(|i| values[i] = 0.);
+        self.set_dry(values, |_| 0.);
     }
 
     /// Pack one weight per undirected edge. The kernel wraps all indices,
@@ -880,7 +926,7 @@ impl<'a> PressureOperator<'a> {
             if let Some(update) = prepared.elimination {
                 update.subtract(pressure, out)?;
             }
-            self.for_each_dry(|cell| out[cell] = pressure[cell]);
+            self.set_dry(out, |cell| pressure[cell]);
             self.add_periodic_edges(pressure, out)?;
             return self.add_open_diagonal(pressure, out);
         }
@@ -1050,7 +1096,8 @@ impl<'a> PressureOperator<'a> {
                 );
                 crate::parallel::for_each_row_mut(out, start, counts, |row_start, origin, out| {
                     let first_face = Axis::ALL.map(|axis| self.grid.face_unchecked(axis, origin));
-                    for (local, output) in out.iter_mut().enumerate() {
+                    let inside = (1..3).all(|d| origin[d] > 0 && origin[d] + 1 < counts[d]);
+                    let entry = |local: usize, output: &mut f64| {
                         let p = [origin[0] + local, origin[1], origin[2]];
                         let row = row_start + local;
                         let center = pressure[row];
@@ -1071,6 +1118,41 @@ impl<'a> PressureOperator<'a> {
                             return Err(OperatorError::ArithmeticFailure);
                         }
                         *output = value;
+                        Ok(())
+                    };
+                    if !inside {
+                        return (0..).zip(out).try_for_each(|(i, output)| entry(i, output));
+                    }
+                    // Only the ends of such a row lack a neighbour. Add the six
+                    // terms in the same order, without a branch per cell.
+                    let len = out.len();
+                    let low = usize::from(origin[0] == 0);
+                    let high = (len - usize::from(origin[0] + len == nx)).max(low);
+                    for i in (0..low).chain(high..len) {
+                        entry(i, &mut out[i])?;
+                    }
+                    let middle = &mut out[low..high];
+                    let n = middle.len();
+                    (0..n).for_each(|i| probe.visit([origin[0] + low + i, origin[1], origin[2]]));
+                    let row = row_start + low;
+                    let at = |i: usize| &pressure[i..i + n];
+                    let p = at(row);
+                    let below = normal_strides.map(|stride| at(row - stride));
+                    let above = normal_strides.map(|stride| at(row + stride));
+                    let face = |d: usize, i: usize| &weights[d][i + low..i + low + n];
+                    let lower: [_; 3] = std::array::from_fn(|d| face(d, first_face[d]));
+                    let upper: [_; 3] =
+                        std::array::from_fn(|d| face(d, first_face[d] + normal_strides[d]));
+                    for i in 0..n {
+                        let mut value = 0.0;
+                        for d in 0..3 {
+                            value += lower[d][i] * (p[i] - below[d][i]);
+                            value += upper[d][i] * (p[i] - above[d][i]);
+                        }
+                        middle[i] = value;
+                    }
+                    if !middle.iter().all(|v| v.is_finite()) {
+                        return Err(OperatorError::ArithmeticFailure);
                     }
                     Ok(())
                 })
@@ -1860,6 +1942,71 @@ mod fixed_box_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn prepared_rows_match_the_plain_operator_to_the_last_bit() {
+        use crate::{CollisionMesh, CutCellGeometry, MeshPolicy};
+        // Large enough for several threads, with rows split between chunks.
+        let grid = GridGeometry::new([41, 29, 17], [0.13, 0.27, 0.41], [0.; 3]).unwrap();
+        let corner = |i: usize| {
+            let at = |d: usize, lo: f64, hi: f64| {
+                grid.spacing()[d] * if i >> d & 1 == 0 { lo } else { hi }
+            };
+            [at(0, 3.3, 30.6), at(1, 5.25, 21.5), at(2, 2.75, 12.4)]
+        };
+        let faces = [
+            [0, 4, 6],
+            [0, 6, 2],
+            [1, 3, 7],
+            [1, 7, 5],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 6, 7],
+            [2, 7, 3],
+            [0, 2, 3],
+            [0, 3, 1],
+            [4, 5, 7],
+            [4, 7, 6],
+        ];
+        let mesh = CollisionMesh::new(
+            (0..8).map(corner).collect(),
+            faces.to_vec(),
+            MeshPolicy::TwoSidedSurface,
+        )
+        .unwrap();
+        let cut = CutCellGeometry::from_closed_mesh(&grid, &mesh, 1 << 26).unwrap();
+        assert!(cut.occupied_count() > 3000);
+        let density = Axis::ALL.map(|axis| {
+            (0..grid.face_len(axis))
+                .map(|i| 1. + (i % 13) as f64 * 2.25)
+                .collect::<Vec<_>>()
+        });
+        let op = PressureOperator::with_periodic_face_densities(
+            &grid,
+            density.each_ref().map(Vec::as_slice),
+            crate::periodic::PeriodicAxes([false, true, false]),
+        )
+        .unwrap()
+        .with_solid(Some(SolidView::Cut(&cut)));
+        let mut weights = Axis::ALL.map(|axis| vec![0.; grid.face_len(axis)]);
+        let mut diagonal = vec![0.; grid.cell_len()];
+        let prepared = op
+            .prepare_box(weights.each_mut().map(Vec::as_mut_slice), &mut diagonal)
+            .unwrap();
+        let mut pressure = (0..grid.cell_len())
+            .map(|i| ((i * 7919) % 1009) as f64 * 0.37 - 180.)
+            .collect::<Vec<_>>();
+        let [mut plain, mut fast] = [(); 2].map(|_| vec![f64::NAN; grid.cell_len()]);
+        op.apply_full(&pressure, &mut plain).unwrap();
+        prepared.apply_full(&pressure, &mut fast).unwrap();
+        for (a, b) in plain.iter().zip(&fast) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        prepared.clear_solid_pressure(&mut pressure);
+        for (p, &volume) in pressure.iter().zip(cut.fluid_volumes()) {
+            assert!(volume > 0. || *p == 0.);
         }
     }
 }

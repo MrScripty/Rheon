@@ -470,6 +470,10 @@ impl CutCellGeometry {
             .iter()
             .map(move |&i| coordinate(counts, i as usize))
     }
+    /// Indices of the fully dry cells in ascending order.
+    pub(crate) fn dry_indices(&self) -> &[u32] {
+        &self.0.dry
+    }
     /// Retained vector capacities. Count this payload once across clones.
     pub fn allocated_bytes(&self) -> usize {
         (self.0.volumes.capacity() + self.0.areas.iter().map(Vec::capacity).sum::<usize>())
