@@ -76,7 +76,9 @@ power of paddles with measurements. A
 [wedge that hits water](../../docs/implementation/voxel-wedge-entry.md) checks
 slamming loads. It passes through two walls of the tank, as a shaft or a
 piston rod can. A [piston](../../docs/implementation/voxel-piston.md) fills its
-duct and pushes water through a slit.
+duct and pushes water through a slit. A
+[cylinder that sheds vortices](../../docs/implementation/voxel-cylinder.md)
+compares the donor and limited momentum transport of moving solids.
 The default simulation and its recordings retain donor phase transport.
 
 In an empty tank with two free-slip ends, [exactly repeated planes](span.rs)

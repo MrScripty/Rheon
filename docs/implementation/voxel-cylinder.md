@@ -1,0 +1,86 @@
+# Vortices behind a cylinder
+
+The [example](../../examples/voxel_cylinder.rs) holds a round cylinder in a
+stream at a Reynolds number of 100. The flow is laminar and sheds vortices in
+turn from both sides. The cylinder passes through two walls of the tank and
+turns back and forth once during the first four seconds to start the vortices.
+
+```sh
+cargo run --release --features parallel --example voxel_cylinder -- 12 limited 60
+```
+
+The arguments are voxels per diameter (6 to 48), the momentum transport (`donor`
+or `limited`) and the simulated time. The diameter, speed and density are 1. An
+extra `cuda` moves the pressure iterations to the GPU.
+
+## Momentum transport
+
+`MovingCutTank` carries momentum with the speed of the voxel that the fluid
+leaves. This donor method is robust but acts like extra friction. It smears
+jets, wakes and vortices. `MovingCutTank::set_momentum_transport` offers
+`MomentumTransport::LimitedLinear` as an alternative. It adds half of a limited
+slope to the speed of the donor, less the part that the step itself uses up.
+
+- Whatever one voxel passes on, its neighbor receives. Momentum is conserved
+  as before.
+- The slope is zero at a local extreme, so the method adds no new ones along a
+  grid line.
+- The donor method remains in use next to walls, in voxels that lose more than
+  half of their mass in one step and wherever the mass of neighbors differs by
+  more than a factor of two. This includes a surface between water and air.
+- The default is still the donor method.
+
+A vortex that fills a frictionless box should keep its energy. On 24 × 24
+voxels it keeps 93% during one second with the limited method and 76% with the
+donor method.
+
+## Results
+
+At 12 voxels per diameter, over the whole periods in the last 30 of 60 seconds:
+
+| Quantity | Donor | Limited | Free stream, published |
+| --- | ---: | ---: | ---: |
+| Drag coefficient | 1.534 | 1.530 | 1.34 to 1.38 |
+| Lift coefficient, rms | 0.101 | 0.198 | 0.23 to 0.25 |
+| Strouhal number | 0.149 | 0.173 | 0.165 to 0.167 |
+
+The published values come from two papers, [1](https://arxiv.org/pdf/1609.04364)
+and [2](https://arxiv.org/pdf/1804.01274).
+
+- The donor method damps the wake. The lift is less than half of the published
+  value and the vortices shed 10% too slowly.
+- The limited method doubles the lift and brings the Strouhal number within 5%.
+  The lift is still 14% to 21% too low.
+- The drag hardly depends on the method. It is 11% to 14% too high in both.
+
+The setups differ. Here the stream is 12 diameters wide with slip walls and
+starts 5 diameters ahead of the cylinder. Both usually raise the drag and the
+Strouhal number. No run with a wider tank or a finer grid has confirmed how much
+of the difference this explains, so these numbers show the effect of the method
+and do not validate the drag.
+
+## Other cases
+
+The limited method is sharper, not always closer to a reference:
+
+| Case | Reference | Donor | Limited |
+| --- | ---: | ---: | ---: |
+| [Piston](voxel-piston.md), 160 voxels/m, open part 0.4 | 8.773 | 8.247 (-6%) | 8.415 (-4%) |
+| 0.5 | 4.434 | 4.345 (-2%) | 4.500 (+1%) |
+| 0.6 | 2.303 | 2.128 (-8%) | 2.210 (-4%) |
+| 0.7 | 1.165 | 1.043 (-10%) | 1.092 (-6%) |
+| Piston, 320 voxels/m, open part 0.4 | 8.773 | 8.478 (-3%) | 8.467 (-3%) |
+| 0.5 | 4.434 | 4.464 (+1%) | 4.489 (+1%) |
+| 0.6 | 2.303 | 2.189 (-5%) | 2.140 (-7%) |
+| 0.7 | 1.165 | 1.095 (-6%) | 1.016 (-13%) |
+| [Stirred tank](voxel-stirred-tank.md), A-5 at 247 rpm, 32 voxels | 6.18 | 5.96 | 5.80 |
+| 48 voxels | 6.18 | 6.07 | 6.04 |
+| 64 voxels | 6.18 | 6.70 | 6.94 |
+
+- The piston loses less pressure when the opening is wide. The loss depends
+  strongly on how far the jet contracts. A contraction that is 3% too weak
+  lowers the force at 0.7 by 13%.
+- The loads on the piston and the plate agree within 0.3% with the limited
+  method, so it does not lose momentum between them.
+- The power of the stirrer still jumps between 48 and 64 voxels. Smeared
+  momentum is not the cause.
