@@ -53,9 +53,11 @@ mixer, a piston rod or a gate. The rules are:
 The [tests](../../tests/voxel_moving_cut/through.rs) check the exact overlap of
 a box in three walls, the outflow caused by a rod in the lid and two shafts in
 different walls. A turning wedge between two end walls moves all layers of
-voxels alike to within 0.0004 m/s at a speed of 0.4 m/s. The remainder comes
+voxels alike to within 0.0004 m/s at a speed of 0.3 m/s. The remainder comes
 from the fit of the water surface and the samples of the wall friction next to
-the end walls, which have fewer neighbours.
+the end walls, which have fewer neighbours. At some speeds the fitted surface
+in the voxel at the tip switches between two orientations in one layer before
+the others. The water in that voxel then differs by about 10% between layers.
 
 ## Results
 
