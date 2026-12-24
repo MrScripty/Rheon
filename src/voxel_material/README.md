@@ -71,6 +71,8 @@ initial cell averages without rounding to a binary mask. See the
 collapsing column of water with measurements. A
 [washing machine](../../docs/implementation/voxel-washer.md) stirs water
 with a rotor inside a tub and reports its torque and power. A
+[stirred tank](../../docs/implementation/voxel-stirred-tank.md) compares the
+power of paddles with measurements. A
 [wedge that hits water](../../docs/implementation/voxel-wedge-entry.md) checks
 slamming loads. It passes through two walls of the tank, as a shaft or a
 piston rod can.
