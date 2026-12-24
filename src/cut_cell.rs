@@ -114,6 +114,17 @@ impl CutCellWall {
 /// The part of the solid outside of the grid has no effect on the fluid.
 pub(crate) type Crossed = [[bool; 2]; 3];
 
+/// What a cut needs to know about the outer walls of its tank.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Exterior {
+    /// Solids may pass through these walls.
+    pub crossed: Crossed,
+    /// Fluid can enter and leave here at a given pressure. With at least one
+    /// such wall solids may divide the fluid into regions, if each of them
+    /// reaches one.
+    pub outlets: Crossed,
+}
+
 /// Longest part of a solid outside of the grid, in cells.
 pub(crate) const OVERHANG: usize = 1024;
 
@@ -136,7 +147,7 @@ struct Fields {
     bodies: Vec<sets::Body>,
     fragment_source: fragments::Source,
     spanning_axis: Option<Axis>,
-    crossed: Crossed,
+    exterior: Exterior,
     construction_bytes: usize,
     grid: GridGeometry,
     volumes: Vec<f64>,
@@ -189,7 +200,7 @@ impl CutCellGeometry {
         mesh: &CollisionMesh,
         limit: usize,
     ) -> Result<Self, CutCellError> {
-        Self::build(grid, mesh, None, None, Crossed::default(), limit)
+        Self::build(grid, mesh, None, None, Exterior::default(), limit)
     }
 
     /// Clip a closed [convex solid](MeshPolicy::ConvexSolid) extruded through
@@ -207,7 +218,7 @@ impl CutCellGeometry {
         axis: Axis,
         limit: usize,
     ) -> Result<Self, CutCellError> {
-        Self::build(grid, mesh, Some(axis), None, Crossed::default(), limit)
+        Self::build(grid, mesh, Some(axis), None, Exterior::default(), limit)
     }
 
     fn build(
@@ -215,7 +226,7 @@ impl CutCellGeometry {
         mesh: &CollisionMesh,
         spanning_axis: Option<Axis>,
         fragmented: Option<fragments::Source>,
-        crossed: Crossed,
+        exterior: Exterior,
         limit: usize,
     ) -> Result<Self, CutCellError> {
         if !supports_counts(grid) {
@@ -230,7 +241,7 @@ impl CutCellGeometry {
         let b = scale.lattice(hi);
         let prism = fragmented.as_ref().is_some_and(fragments::Source::is_prism);
         let clear = if spanning_axis.is_none() && !prism {
-            clears(a, b, grid.counts(), crossed)
+            clears(a, b, grid.counts(), exterior.crossed)
         } else {
             (0..3).all(|d| {
                 let n = grid.counts()[d] as f64;
@@ -264,7 +275,7 @@ impl CutCellGeometry {
             Vec::new(),
             spanning_axis,
             fragmented,
-            crossed,
+            exterior,
             budget,
             validation_bytes,
         )
@@ -277,7 +288,7 @@ impl CutCellGeometry {
         bodies: Vec<sets::Body>,
         spanning_axis: Option<Axis>,
         fragmented: Option<fragments::Source>,
-        crossed: Crossed,
+        exterior: Exterior,
         mut budget: Budget,
         validation_bytes: usize,
     ) -> Result<Self, CutCellError> {
@@ -287,7 +298,7 @@ impl CutCellGeometry {
             bodies,
             fragment_source: fragmented.unwrap_or_else(fragments::Source::strict),
             spanning_axis,
-            crossed,
+            exterior,
             construction_bytes: 0,
             grid: grid.clone(),
             volumes: budget.zeros(grid.cell_len())?,
@@ -342,7 +353,7 @@ impl CutCellGeometry {
                 None => {
                     let domain = clipping::Domain {
                         counts: grid.counts(),
-                        crossed,
+                        crossed: exterior.crossed,
                     };
                     let (signed, center) = clipping::integrate(mesh, &scale, domain, visit)?;
                     fields.fragment_source.set_orientation(signed.signum());
@@ -352,7 +363,7 @@ impl CutCellGeometry {
         } else {
             let domain = clipping::Domain {
                 counts: grid.counts(),
-                crossed,
+                crossed: exterior.crossed,
             };
             sets::rasterize(&mut fields.bodies, &scale, domain, emit)?
         };
@@ -599,7 +610,7 @@ impl Fields {
                     areas[lo] = aperture(1.0 + areas[lo])?;
                 }
                 areas[hi] = aperture(areas[lo] + areas[hi])?;
-                if next[d] == grid.counts()[d] && areas[hi] != 1.0 && !self.crossed[d][1] {
+                if next[d] == grid.counts()[d] && areas[hi] != 1.0 && !self.exterior.crossed[d][1] {
                     return Err(CutCellError::InsufficientPrecision);
                 }
                 if cell.interior.is_some() && convex {
@@ -682,7 +693,7 @@ impl Fields {
             integral.add(1.0 - fraction);
         }
         // The mesh does not know how much of it lies inside the tank.
-        let whole = self.crossed == Crossed::default();
+        let whole = self.exterior.crossed == Crossed::default();
         if integral.value() < 0.0
             || whole
                 && (integral.value() == 0.0
@@ -718,11 +729,23 @@ impl Fields {
         let wet = cells.len() - self.dry.len();
         let mut queue = Vec::<u32>::new();
         budget.reserve(&mut queue, wet)?;
-        // Without a crossing solid the first cell is always open.
-        let first = self.volumes.iter().position(|&v| v > 0.0);
-        let first = first.ok_or(CutCellError::DisconnectedFluid)?;
-        queue.push(first as u32);
-        cells[first].visited = true;
+        // The fluid is one region, or every region reaches an outlet.
+        let outlets = self.exterior.outlets;
+        let divided = outlets != Crossed::default();
+        for (i, &volume) in self.volumes.iter().enumerate() {
+            let source = if divided {
+                let p = coordinate(counts, i);
+                (0..3).any(|d| {
+                    (outlets[d][0] && p[d] == 0) || (outlets[d][1] && p[d] + 1 == counts[d])
+                })
+            } else {
+                queue.is_empty()
+            };
+            if volume > 0.0 && source {
+                queue.push(i as u32);
+                cells[i].visited = true;
+            }
+        }
         let mut head = 0;
         while head < queue.len() {
             let p = coordinate(counts, queue[head] as usize);

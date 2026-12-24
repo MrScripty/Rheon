@@ -44,17 +44,20 @@ mixer, a piston rod or a gate. The rules are:
 - A crossed wall must be closed. It cannot be an opening.
 - Fluid is incompressible. A rod that moves further into the tank needs an
   opening somewhere else, or the step fails.
-- The fluid must stay in one connected region. A piston that seals a cylinder
-  splits it in two and is refused.
+- Solids can divide the fluid into separate regions, as a
+  [piston in a duct](voxel-piston.md) does. Each region needs a pressure
+  opening of its own.
 - In one row of voxels, only one solid can cut through the low wall partway
   across a voxel.
 
 The [tests](../../tests/voxel_moving_cut/through.rs) check the exact overlap of
 a box in three walls, the outflow caused by a rod in the lid and two shafts in
 different walls. A turning wedge between two end walls moves all layers of
-voxels alike to within 0.0004 m/s at a speed of 0.4 m/s. The remainder comes
+voxels alike to within 0.0004 m/s at a speed of 0.3 m/s. The remainder comes
 from the fit of the water surface and the samples of the wall friction next to
-the end walls, which have fewer neighbours.
+the end walls, which have fewer neighbours. At some speeds the fitted surface
+in the voxel at the tip switches between two orientations in one layer before
+the others. The water in that voxel then differs by about 10% between layers.
 
 ## Results
 
@@ -96,11 +99,16 @@ shares were not measured.
 With 8 CPU threads on a busy machine the runs with 98,000 voxels took 60 to
 290 seconds.
 
-## Edges on grid planes
+## Finer grid and edges on grid planes
 
-Keep long edges that move along a grid plane slightly off that plane. With the
-upper corner of this wedge exactly on a plane, the run at 30° and 64 voxels per
-metre rejected 383 trial steps instead of 17 and needed twice as many steps.
-The fluid above and below such an edge meets only in the next voxel, so the
-solver has to use very short steps. The forces were the same within 1%. Moving
-the origin of the grid by a third of a voxel is enough.
+With 256 voxels per metre at 30° the force is within 2% of the reference while
+the wetted part spans 7 to 30 voxels, and 5% too high at the end. At 128 it is
+also 5% too high at the end, so that part does not come from the grid. The
+finite tank is the likely cause.
+
+This run places the upper corner of the wedge exactly on a grid plane. The
+fluid above and below such an edge meets only in the next voxel. The solver
+used to reject most steps there, 383 trials at 64 voxels per metre, and the run
+at 256 stopped with an error. The [rules for edges](voxel-slivers.md) resolve
+this case. The example still keeps the corner off the grid planes, which gives
+forces within 1% of these.

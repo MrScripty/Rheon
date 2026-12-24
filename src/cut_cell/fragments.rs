@@ -16,7 +16,9 @@ mod time;
 
 pub(crate) use time::{ApertureSweep, SweptAperture};
 
-use super::{Budget, Crossed, CutCellError as Error, CutCellGeometry, MAX_PARTS, ROUND, Scale};
+use super::{
+    Budget, Crossed, CutCellError as Error, CutCellGeometry, Exterior, MAX_PARTS, ROUND, Scale,
+};
 use crate::{Axis, CollisionMesh, GridGeometry};
 use layout::{Partition, Separator};
 use polygon::{Polygon, horizontal};
@@ -255,7 +257,10 @@ impl CutCellGeometry {
     }
     /// Outer walls that the solid may cross.
     pub(crate) fn crossed(&self) -> Crossed {
-        self.0.crossed
+        self.0.exterior.crossed
+    }
+    pub(crate) fn exterior(&self) -> Exterior {
+        self.0.exterior
     }
     pub(crate) fn is_fragmented_shell(&self) -> bool {
         self.is_fragmented() && !self.fragments().is_prism()
@@ -283,16 +288,16 @@ impl CutCellGeometry {
             persistent: true,
             splits: Vec::new(),
         };
-        Self::build(grid, mesh, None, Some(source), Crossed::default(), limit)
+        Self::build(grid, mesh, None, Some(source), Exterior::default(), limit)
     }
     pub(crate) fn from_fragmented_shell(
         grid: &GridGeometry,
         mesh: &CollisionMesh,
-        crossed: Crossed,
+        exterior: Exterior,
         limit: usize,
     ) -> Result<Self> {
         let source = Source::outward_shell();
-        Self::build(grid, mesh, None, Some(source), crossed, limit)
+        Self::build(grid, mesh, None, Some(source), exterior, limit)
     }
 }
 

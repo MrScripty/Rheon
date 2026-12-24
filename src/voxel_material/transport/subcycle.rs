@@ -359,7 +359,7 @@ mod tests {
                 &grid,
                 state.solid().unwrap(),
                 grid.cell_len() - cut.occupied_count(),
-                None,
+                Default::default(),
                 LIMIT,
             )
             .unwrap(),
