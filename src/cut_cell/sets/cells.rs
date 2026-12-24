@@ -19,6 +19,9 @@ const TOUCH: f64 = 1e-9;
 
 type Mask = [u64; SIDE];
 
+/// Start of a point and its displacement during the motion, in cell units.
+pub(in crate::cut_cell) type Path = [Point; 2];
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Block {
     Empty,
@@ -104,21 +107,34 @@ fn across(m: Mask, axis: usize, high: bool) -> Mask {
     }
 }
 
+/// Bounds on the displacement of a triangle, starting from rest. Within a
+/// triangle the displacement is affine in the position.
+fn drift(t: &[Path; 3], extra: Bounds) -> Bounds {
+    let bound = |d: usize, pick: fn(f64, f64) -> f64| {
+        let ends = t.iter().map(|[_, step]| step[d]);
+        ends.fold(0., pick)
+    };
+    Bounds {
+        lo: array::from_fn(|d| bound(d, f64::min) + extra.lo[d]),
+        hi: array::from_fn(|d| bound(d, f64::max) + extra.hi[d]),
+    }
+}
+
 impl Cells {
-    /// `drift` bounds the displacement of every point from the given
-    /// position during the motion, and any rounding, in cell units.
+    /// Every point stays within `extra` of its straight path. This also
+    /// covers any rounding, in cell units.
     pub fn new(
-        triangles: impl Iterator<Item = [Point; 3]> + Clone,
-        drift: Bounds,
+        triangles: impl Iterator<Item = [Path; 3]> + Clone,
+        extra: Bounds,
         limit: usize,
     ) -> Result<Self, Error> {
-        let triangles = triangles.map(|t| t.map(|p| p.map(|v| v + SHIFT as f64)));
+        let triangles = triangles.map(|t| t.map(|[p, step]| [p.map(|v| v + SHIFT as f64), step]));
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
-        for p in triangles.clone().flatten() {
+        for [p, step] in triangles.clone().flatten() {
             for d in 0..3 {
-                lo[d] = lo[d].min(p[d] + drift.lo[d] - TOUCH);
-                hi[d] = hi[d].max(p[d] + drift.hi[d] + TOUCH);
+                lo[d] = lo[d].min(p[d] + step[d].min(0.) + extra.lo[d] - TOUCH);
+                hi[d] = hi[d].max(p[d] + step[d].max(0.) + extra.hi[d] + TOUCH);
             }
         }
         if lo.iter().chain(&hi).any(|v| !v.is_finite()) {
@@ -144,13 +160,11 @@ impl Cells {
             .try_reserve_exact(total)
             .map_err(|_| Error::AllocationFailed)?;
         cells.blocks.resize(total, Block::Empty);
-        let shift: Point = array::from_fn(|d| 0.5 * (drift.lo[d] + drift.hi[d]));
-        let half: Point = array::from_fn(|d| 0.5 + 0.5 * (drift.hi[d] - drift.lo[d]));
         let mut stack = Vec::new();
         for t in triangles {
-            stack.push(t.map(|p| array::from_fn(|d| p[d] + shift[d])));
+            stack.push(t);
             while let Some(t) = stack.pop() {
-                cells.surface(t, half, &mut stack, limit)?;
+                cells.surface(t, extra, &mut stack, limit)?;
             }
         }
         cells.fill()?;
@@ -172,13 +186,16 @@ impl Cells {
 
     fn surface(
         &mut self,
-        t: [Point; 3],
-        half: Point,
-        stack: &mut Vec<[Point; 3]>,
+        path: [Path; 3],
+        extra: Bounds,
+        stack: &mut Vec<[Path; 3]>,
         limit: usize,
     ) -> Result<(), Error> {
+        let drift = drift(&path, extra);
+        let half: Point = array::from_fn(|d| 0.5 + 0.5 * (drift.hi[d] - drift.lo[d]));
+        let t = path.map(|[p, _]| array::from_fn(|d| p[d] + 0.5 * (drift.lo[d] + drift.hi[d])));
         let bound = |d: usize| {
-            let v = t.map(|p| p[d]);
+            let v = t.map(|p: Point| p[d]);
             [
                 v.into_iter().fold(f64::INFINITY, f64::min),
                 v.into_iter().fold(f64::NEG_INFINITY, f64::max),
@@ -194,8 +211,8 @@ impl Cells {
             let i = (0..3)
                 .max_by(|&a, &b| length(a).total_cmp(&length(b)))
                 .unwrap_or(0);
-            let [a, b, c] = [t[i], t[(i + 1) % 3], t[(i + 2) % 3]];
-            let middle = array::from_fn(|d| 0.5 * a[d] + 0.5 * b[d]);
+            let [a, b, c] = [path[i], path[(i + 1) % 3], path[(i + 2) % 3]];
+            let middle = array::from_fn(|k| array::from_fn(|d| 0.5 * a[k][d] + 0.5 * b[k][d]));
             stack.extend([[a, middle, c], [middle, b, c]]);
             return Ok(());
         }
@@ -402,8 +419,12 @@ mod tests {
         .collect()
     }
 
-    fn cells(t: &[[Point; 3]], drift: Bounds) -> Cells {
-        Cells::new(t.iter().copied(), drift, 1 << 24).unwrap()
+    fn still(t: &[[Point; 3]]) -> impl Iterator<Item = [Path; 3]> + Clone {
+        t.iter().map(|t| t.map(|p| [p, [0.; 3]]))
+    }
+
+    fn cells(t: &[[Point; 3]], extra: Bounds) -> Cells {
+        Cells::new(still(t), extra, 1 << 24).unwrap()
     }
 
     #[test]
@@ -464,7 +485,7 @@ mod tests {
     #[test]
     fn slanted_triangles_mark_the_cells_that_samples_hit() {
         let t = [[1.3, 2.1, 3.7], [28.9, 11.2, 6.4], [9.6, 25.8, 21.3]];
-        let mut c = Cells::new([t].into_iter(), STILL, 1 << 24).unwrap();
+        let mut c = cells(&[t], STILL);
         let mut hit = std::collections::BTreeSet::new();
         for i in 0..=600 {
             for j in 0..=600 - i {
@@ -491,10 +512,10 @@ mod tests {
     #[test]
     fn storage_respects_its_limit() {
         let t = cuboid([1.5; 3], [90.5; 3]);
-        let full = Cells::new(t.iter().copied(), STILL, usize::MAX).unwrap();
+        let full = Cells::new(still(&t), STILL, usize::MAX).unwrap();
         assert!(full.allocated_bytes() < 91 * 91 * 91 / 8);
         assert!(matches!(
-            Cells::new(t.iter().copied(), STILL, full.allocated_bytes() / 2),
+            Cells::new(still(&t), STILL, full.allocated_bytes() / 2),
             Err(Error::BufferLimit { .. })
         ));
     }

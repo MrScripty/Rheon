@@ -21,8 +21,10 @@ pair the solver marks every voxel that each surface can touch during the step.
 The step is accepted if a layer of untouched voxels separates the two
 everywhere. Otherwise it fails with `CutCellError::BodyClearance`. Pairs with
 separate boxes skip this search. Any two closed solids can be nested, for
-example a rotor in a housing or a piston in a cylinder, as long as the gap
-stays wider than one or two voxels. Tight seals and contact are not modeled.
+example a rotor in a housing or a piston in a cylinder. The gap has to be two
+voxels wide between faces along the grid and up to 2.9 between round ones. Each
+part of a surface is followed along its own path, so a round rotor does not need
+more room when it turns. Tight seals and contact are not modeled.
 
 ## Results
 
