@@ -665,9 +665,14 @@ impl MaterialProjectionWorkspace {
             self.velocity.each_mut().map(Vec::as_mut_slice),
             &mut self.divergence,
         )?;
+        let target = if matches!(data, PressureData::Rigid { .. }) {
+            settings.with_margin()
+        } else {
+            settings
+        };
         let mut result =
             self.pressure
-                .solve_rhs(&prepared, state, &self.rhs, dt, settings, &mut cancelled);
+                .solve_rhs(&prepared, state, &self.rhs, dt, target, &mut cancelled);
         if matches!(
             result,
             Err(VoxelMaterialError::Pressure(
