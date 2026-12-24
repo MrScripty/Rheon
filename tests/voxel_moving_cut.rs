@@ -25,6 +25,8 @@ mod pipe_mouth;
 mod pockets;
 #[path = "voxel_moving_cut/shell.rs"]
 mod shell;
+#[path = "voxel_moving_cut/sliver.rs"]
+mod sliver;
 #[path = "voxel_moving_cut/tag.rs"]
 mod tag;
 #[path = "voxel_moving_cut/visibility.rs"]

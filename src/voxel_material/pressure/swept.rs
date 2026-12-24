@@ -6,6 +6,7 @@ use super::{
     RigidWallVelocity, SweepProjection, open_boundary, projection_error,
 };
 use crate::cut_cell::fragments::SweptAperture;
+use crate::cut_cell::{SLIVER as SMALLEST, swept::BRIEF};
 use crate::pressure::validate_pressure_settings;
 use crate::voxel_material::{
     Compensated, VoxelMaterialError as Error, VoxelMaterialState as State, checked, coordinate,
@@ -153,6 +154,7 @@ impl Sweep<'_> {
     // Endpoint clipping is done independently, while rigid motion preserves
     // total volume. Limit clipping noise in units of a cell volume, counting
     // only cells whose measured volumes differ, even in an open domain.
+    // Each of them can hold the smallest volume instead of its own.
     pub(super) fn assemble_rhs(
         &self,
         rates: &[Vec<f64>; 3],
@@ -173,7 +175,7 @@ impl Sweep<'_> {
             }
         }
         let residual = residual.total()?;
-        if residual.abs() > roundoff(256, grid.cell_volume() * changed as f64)? {
+        if residual.abs() > SMALLEST * grid.cell_volume() * changed as f64 {
             return Err(Error::InvalidSolidMotion);
         }
         Ok(residual)
@@ -407,7 +409,7 @@ impl Sweep<'_> {
             // is absent from the union graph. Split the time
             // interval so the opening has a real endpoint.
             if let Some(sweep) = crosses
-                && sweep.face(axis, i).map_err(Error::MovingGeometry)?.area_m2 > 0.
+                && sweep.face(axis, i).map_err(Error::MovingGeometry)?.area_m2 > BRIEF * full
             {
                 return Err(Error::MovingGeometry(crate::CutCellError::UnresolvedCell {
                     cell: left,
@@ -420,12 +422,12 @@ impl Sweep<'_> {
         if let Some(sweep) = crosses {
             let measure = sweep.face(axis, i).map_err(Error::MovingGeometry)?;
             area = checked(measure.area_m2)?;
-            if area <= 0. {
-                return Err(Error::MovingGeometry(
-                    crate::CutCellError::InsufficientPrecision,
-                ));
+            if area > 0. {
+                opening = Some(measure);
+            } else {
+                // The mean rounds to zero. Keep the link of the open end.
+                area = 0.5 * old[i] + 0.5 * next[i];
             }
-            opening = Some(measure);
         } else if let Some((delta, prefix)) = axial {
             // A_hi − A_lo = (V_old − V_next) / displacement
             // with a fully open low end. At precision loss keep
@@ -441,7 +443,11 @@ impl Sweep<'_> {
             let wall = self.wall.get(sweep.body(axis, i))?;
             self.opening_speed(d, measure, wall)?
         } else {
-            self.wall.single()?.speed(
+            let wall = match crosses {
+                Some(sweep) => self.wall.get(sweep.body(axis, i))?,
+                None => self.wall.single()?,
+            };
+            wall.speed(
                 d,
                 grid.face_position(axis, p).ok_or(Error::GeometryMismatch)?,
             )?

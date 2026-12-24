@@ -4,7 +4,7 @@ use super::{
     multiply,
 };
 use crate::cut_cell::fragments::FragmentOwner;
-use crate::cut_cell::swept::{BodyMotion, PatchSweep};
+use crate::cut_cell::swept::{BRIEF, BodyMotion, PatchSweep};
 use crate::voxel_material::{VoxelMaterialState, sum_checked};
 use crate::{Axis, CutCellGeometry};
 
@@ -250,11 +250,19 @@ impl Graph {
             if let Some(opening) = opening {
                 panel.area = checked(opening.area_m2)?;
                 if old == 0. && new == 0. {
-                    if panel.area > 0. {
+                    // A sliver next to a part without volume can stay open
+                    // between two poses that both close it. It is too small
+                    // to matter, and every shorter interval has it too.
+                    let axis = panel
+                        .cartesian
+                        .map_or_else(|| input.next.links()[i - count].axis, |(axis, _)| axis);
+                    let face = grid.cell_volume() / grid.spacing()[axis.index()];
+                    if panel.area > BRIEF * face {
                         return Err(Error::MovingGeometry(crate::CutCellError::UnresolvedCell {
                             cell: owners[0].cell,
                         }));
                     }
+                    panel.area = 0.;
                     continue;
                 }
                 if old == 0. {
@@ -273,7 +281,16 @@ impl Graph {
                     let axis = panel
                         .cartesian
                         .map_or_else(|| input.next.links()[i - count].axis, |(axis, _)| axis);
-                    panel.speed = sweep.opening_speed(axis.index(), opening, w)?;
+                    panel.speed = if panel.area > 0. {
+                        sweep.opening_speed(axis.index(), opening, w)?
+                    } else {
+                        let center = if i < count {
+                            input.next.faces()[i].centroid_m
+                        } else {
+                            input.next.links()[i - count].centroid_m
+                        };
+                        w.speed(axis.index(), center)?
+                    };
                 }
             } else {
                 // An instantaneous projection uses a single pose.
@@ -286,11 +303,9 @@ impl Graph {
                 panel.area = old;
             }
             if panel.area <= 0. {
-                // Open at one end only, with a mean opening below rounding.
-                // Another interval or pose can resolve it.
-                return Err(Error::MovingGeometry(crate::CutCellError::UnresolvedCell {
-                    cell: owners[0].cell,
-                }));
+                // Open at one end only, with a mean opening that rounds to
+                // zero. Keep the link of the open end.
+                panel.area = 0.5 * old + 0.5 * new;
             }
             if distance <= 0. {
                 return Err(Error::ArithmeticFailure);

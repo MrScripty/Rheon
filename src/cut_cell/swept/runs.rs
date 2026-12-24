@@ -256,9 +256,10 @@ fn inspect(
         {
             return Err(Invalid::BodyClearance.into());
         }
-        if (a == 0. && b == 0.) != (area == 0.) {
+        if a == 0. && b == 0. && area > super::BRIEF {
             // The pressure and transport graphs are built on the union
             // of endpoint links. A link missed by both needs a substep.
+            // A sliver open at one end can have a mean that rounds to zero.
             return Err(Invalid::UnresolvedCell {
                 cell: grid.cell_unchecked(p),
             }

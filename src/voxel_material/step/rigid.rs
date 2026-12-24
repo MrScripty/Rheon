@@ -67,6 +67,13 @@ pub struct MovingCutStep {
     pub cumulative_phase_errors_m3: [f64; 2],
 }
 
+/// Trial durations, as fractions of an interval, for a cut that cannot be
+/// resolved at some end poses.
+const POSES: [f64; 6] = [1., 0.5, 0.8, 0.35, 0.65, 0.25];
+/// The next, shorter interval for those trials.
+const SHORTER: f64 = 0.2;
+const MAX_RETRIES: usize = 24;
+
 impl MovingCutTank {
     /// Adopt a fresh isothermal cut-cell simulation configured with
     /// [SolidMotion::Fixed] on the world grid. Requires donor momentum
@@ -462,11 +469,16 @@ impl MovingCutTank {
 
     /// As [Self::step_up_to] for all bodies in constructor order. The
     /// callback receives the body index and trial duration in seconds.
-    /// Retry with half the duration for a stability limit, excessive
-    /// divergence, or a moving cut that is unresolved or degenerate at
-    /// that pose. All bodies and fields
+    /// Retry with half the duration for a stability limit or excessive
+    /// divergence. A moving cut can also be unresolved or degenerate at
+    /// the end pose. Then try other durations down to a quarter of the
+    /// interval, and a shorter interval after those. All bodies and fields
     /// advance together. A failed attempt leaves the accepted state
-    /// unchanged. At most sixteen halvings are tried.
+    /// unchanged. There are at most 24 retries.
+    ///
+    /// Do not pass the accepted duration of a retried step as the next
+    /// `max_dt`. The steps would become shorter with every pose that
+    /// fails. Ask for the usual duration again.
     pub fn step_bodies_up_to(
         &mut self,
         max_dt: f64,
@@ -501,35 +513,48 @@ impl MovingCutTank {
         if !max_dt.is_normal() || max_dt < 0. {
             return Err(Error::InvalidTimeStep);
         }
+        let mut top = max_dt;
         let mut dt = max_dt;
         let mut retries = 0;
+        let mut poses = 0;
         loop {
-            match advance(self, dt) {
+            let err = match advance(self, dt) {
                 Ok((mut step, extra)) => {
                     step.retries = retries;
                     self.report = Some(step);
                     return Ok((step, extra));
                 }
-                Err(
-                    Error::Courant { .. }
-                    | Error::ViscousStability { .. }
-                    | Error::Divergence { .. }
-                    | Error::MovingGeometry(
-                        crate::CutCellError::UnresolvedCell { .. }
-                        | crate::CutCellError::BodyClearance
-                        // A mesh edge can graze a grid plane at one pose
-                        // only. Another end pose usually resolves it.
-                        | crate::CutCellError::InsufficientPrecision,
-                    ),
-                ) if retries < 16
-                    && (dt * 0.5).is_normal()
-                    && self.state().time() + dt * 0.5 > self.state().time() =>
-                {
-                    retries += 1;
-                    dt *= 0.5;
+                Err(err) => err,
+            };
+            match err {
+                Error::Courant { .. }
+                | Error::ViscousStability { .. }
+                | Error::Divergence { .. } => {
+                    top = 0.5 * dt;
+                    poses = 0;
                 }
-                Err(err) => return Err(err),
+                // A cut can be unresolved or degenerate at one pose. Poses
+                // close to it often fail as well, so spread the next trials
+                // over the interval before trying a shorter one.
+                Error::MovingGeometry(
+                    crate::CutCellError::UnresolvedCell { .. }
+                    | crate::CutCellError::BodyClearance
+                    | crate::CutCellError::InsufficientPrecision,
+                ) => {
+                    poses += 1;
+                    if poses == POSES.len() {
+                        top *= SHORTER;
+                        poses = 0;
+                    }
+                }
+                _ => return Err(err),
             }
+            dt = top * POSES[poses];
+            let time = self.state().time();
+            if retries == MAX_RETRIES || !dt.is_normal() || time + dt <= time {
+                return Err(err);
+            }
+            retries += 1;
         }
     }
 

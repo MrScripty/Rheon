@@ -167,6 +167,9 @@ impl From<Failure> for Error {
 // The swept rasterizer counts candidate slabs, root isolation, and sample
 // evaluations separately from constructing either endpoint cut geometry.
 const MAX_VISITS: usize = 32_000_000;
+/// Mean opening, as a fraction of a voxel face, that stays closed if the
+/// face is closed at both ends of the interval.
+pub(crate) const BRIEF: f64 = 1e-6;
 
 struct Work<'a> {
     remaining: usize,
