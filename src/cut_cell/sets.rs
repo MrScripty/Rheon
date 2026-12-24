@@ -102,14 +102,14 @@ pub(super) fn allocated(parts: &Vec<Body>) -> usize {
             .sum::<usize>()
 }
 
-/// Cells that a solid can touch within `drift` of its position.
+/// Cells that a solid at rest can touch within `drift` of its position.
 pub(super) fn touched(
     mesh: &CollisionMesh,
     scale: &Scale,
     drift: Bounds,
     limit: usize,
 ) -> Result<Cells> {
-    let corner = |i: usize| scale.lattice(mesh.vertices()[i]);
+    let corner = |i: usize| [scale.lattice(mesh.vertices()[i]), [0.; 3]];
     Cells::new(mesh.triangles().iter().map(|t| t.map(corner)), drift, limit)
 }
 
@@ -127,7 +127,8 @@ impl CutCellGeometry {
     /// a certified gap wider than one grid cell. One solid may surround
     /// another, like a housing and its rotor. If simple bounds overlap,
     /// at least one cell that neither solid touches must lie between them.
-    /// A gap of two cells always passes. Contact is rejected.
+    /// Two cells are enough between faces along the grid. A round gap needs
+    /// up to 2.9, and any gap of 3.5 cells passes. Contact is rejected.
     ///
     /// The aggregate is limited to 100,000 vertices and 100,000 triangles.
     /// The byte limit covers managed capacities, including the combined

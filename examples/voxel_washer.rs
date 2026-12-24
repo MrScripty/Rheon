@@ -212,9 +212,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     let start = Instant::now();
     let mut steps = 0;
+    let longest = 0.25 / f64::from(n);
+    let mut request = longest;
     while seconds - tank.state().time() > 1e-9 {
         let t = tank.state().time();
-        let limit = (0.25 / f64::from(n)).min(seconds - t);
+        let limit = request.min(seconds - t);
         let r = tank.step_bodies_up_to(
             limit,
             |body, dt| {
@@ -229,6 +231,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             },
             |_| false,
         )?;
+        request = r.next_dt(longest);
         steps += 1;
         let water = measure(tank.state());
         // Load of the water on the agitator, and the power that drives it.

@@ -3,13 +3,17 @@
 //! integrated residuals. In PᵀAP internal edges cancel and every crossing
 //! edge retains its original conductance, including periodic seam edges.
 //! Full cells inside a solid have no transfer and no incident edges.
+//!
+//! The finest level uses damped Jacobi sweeps, since cut cells can add links
+//! between any two cells. Coarser levels relax the cells of a checkerboard,
+//! one color after the other, and in reverse order on the way back.
 use super::{PressureError, PressureOperator, allocate, block_sum};
 
-const DAMPING: f64 = 2.0 / 3.0;
+const DAMPING: f64 = 0.9;
 const COARSE_SWEEPS: usize = 16;
 // Piecewise constant prolongation concentrates the gradient on one face
 // in two. A positive correction scale preserves symmetry and definiteness.
-const CORRECTION: f64 = 1.6;
+const CORRECTION: f64 = 1.7;
 // Visits of each coarser level. With one visit, the error of the piecewise
 // constant transfers grows with the number of levels. A second visit adds
 // little work, because a level has an eighth of the cells of the one above.
@@ -26,7 +30,8 @@ const VISITS: usize = 2;
 struct Row {
     lower: [f64; 3],
     boundary: f64,
-    relax: f64,
+    /// Inverse of the diagonal, or zero without any edge.
+    inverse: f64,
 }
 
 struct Level {
@@ -71,15 +76,26 @@ fn update_cells(
     values: &mut [f64],
     update: impl Fn([usize; 3], usize, &mut f64) + Sync,
 ) {
+    update_rows(counts, values, |first, p, row| {
+        for (i, value) in row.iter_mut().enumerate() {
+            update([p[0] + i, p[1], p[2]], first + i, value);
+        }
+    });
+}
+
+/// As [update_cells] for a row or a part of it, from its first cell on.
+fn update_rows(
+    counts: [usize; 3],
+    values: &mut [f64],
+    update: impl Fn(usize, [usize; 3], &mut [f64]) + Sync,
+) {
     let result: Result<(), std::convert::Infallible> = crate::parallel::try_for_each_chunk_mut(
         values,
         crate::observation::CalculationStage::Jacobi,
         2048,
         |start, values| {
             crate::parallel::for_each_row_mut(values, start, counts, |first, p, row| {
-                for (i, value) in row.iter_mut().enumerate() {
-                    update([p[0] + i, p[1], p[2]], first + i, value);
-                }
+                update(first, p, row);
                 Ok(())
             })
         },
@@ -259,49 +275,133 @@ impl Level {
             if !d.is_finite() || d < 0.0 {
                 return Err(PressureError::Breakdown { iteration: 0 });
             }
-            row.relax = if d > 0.0 { DAMPING / d } else { 0.0 };
+            row.inverse = if d > 0.0 { 1.0 / d } else { 0.0 };
         }
         Ok(())
     }
 
+    /// Set `work` from the values of `x`, one row or part of a row at a time.
+    fn gather(&mut self, fill: impl Fn(&Self, [usize; 3], usize, &mut [f64]) + Sync) {
+        let mut work = std::mem::take(&mut self.work);
+        update_rows(self.counts, &mut work, |first, p, row| {
+            fill(self, p, first, row);
+        });
+        self.work = work;
+    }
+
+    /// Integrated divergence of the pressure gradient.
     fn multiply(&mut self) {
-        let (n, rows, x) = (self.counts, &self.rows, &self.x);
-        let stride = [1, n[0], n[0] * n[1]];
-        // Gather the fluxes in the order in which a serial loop over the
-        // cells would add each edge to both of its ends.
-        update_cells(n, &mut self.work, |p, i, out| {
-            let mut value = rows[i].boundary * x[i];
-            for d in [2, 1, 0] {
-                if p[d] + 1 == n[d] {
-                    let seam = i - p[d] * stride[d];
-                    value -= rows[seam].lower[d] * (x[seam] - x[i]);
-                }
+        self.gather(|level, p, first, out| {
+            let row = level.row(p, first);
+            for (k, v) in out.iter_mut().enumerate() {
+                *v = row.product(p[0] + k);
             }
-            for d in 0..3 {
-                let below = if p[d] == 0 {
-                    i + (n[d] - 1) * stride[d]
-                } else {
-                    i - stride[d]
-                };
-                value += rows[i].lower[d] * (x[i] - x[below]);
-            }
-            for d in 0..3 {
-                if p[d] + 1 < n[d] {
-                    let above = i + stride[d];
-                    value -= rows[above].lower[d] * (x[above] - x[i]);
-                }
-            }
-            *out = value;
         });
     }
 
-    fn smooth(&mut self) {
-        self.multiply();
-        let (rhs, work, rows) = (&self.rhs, &self.work, &self.rows);
-        update_cells(self.counts, &mut self.x, |_, i, v| {
-            *v += rows[i].relax * (rhs[i] - work[i]);
+    /// Add the damped defect, divided by the diagonal, to all cells.
+    fn relax(&mut self) {
+        self.gather(|level, p, first, out| {
+            let row = level.row(p, first);
+            for (k, v) in out.iter_mut().enumerate() {
+                *v = row.relaxed(p[0] + k, level.rhs[first + k], DAMPING);
+            }
         });
+        std::mem::swap(&mut self.x, &mut self.work);
     }
+
+    /// Solve each equation of one color for its own pressure. All of them
+    /// use old values, so an odd periodic axis may link two of these cells.
+    fn relax_color(&mut self, color: usize) {
+        self.gather(|level, p, first, out| {
+            out.copy_from_slice(&level.x[first..first + out.len()]);
+            let row = level.row(p, first);
+            let skip = usize::from(self::color(p) != color);
+            for (k, v) in out.iter_mut().enumerate().skip(skip).step_by(2) {
+                *v = row.relaxed(p[0] + k, level.rhs[first + k], 1.0);
+            }
+        });
+        std::mem::swap(&mut self.x, &mut self.work);
+    }
+
+    /// The row through a cell at position `p` with index `i`.
+    fn row(&self, p: [usize; 3], i: usize) -> Line<'_> {
+        let [nx, ny, nz] = self.counts;
+        let [_, j, k] = p;
+        let start = |j: usize, k: usize| nx * (j + ny * k);
+        debug_assert_eq!(start(j, k) + p[0], i);
+        let x = |j, k| &self.x[start(j, k)..][..nx];
+        let rows = |j, k| &self.rows[start(j, k)..][..nx];
+        let [up_y, up_z] = [(j + 1) % ny, (k + 1) % nz];
+        Line {
+            last: [j + 1 == ny, k + 1 == nz],
+            x: x(j, k),
+            below: [x((j + ny - 1) % ny, k), x(j, (k + nz - 1) % nz)],
+            above: [x(up_y, k), x(j, up_z)],
+            rows: rows(j, k),
+            rows_above: [rows(up_y, k), rows(j, up_z)],
+        }
+    }
+}
+
+/// One row along x with its neighbors on both sides in y and z.
+struct Line<'a> {
+    /// Whether the neighbors above lie across a seam.
+    last: [bool; 2],
+    x: &'a [f64],
+    below: [&'a [f64]; 2],
+    above: [&'a [f64]; 2],
+    rows: &'a [Row],
+    rows_above: [&'a [Row]; 2],
+}
+
+impl Line<'_> {
+    /// Gather the fluxes in the order in which a serial loop over the cells
+    /// would add each edge to both of its ends.
+    #[inline(always)]
+    fn product(&self, i: usize) -> f64 {
+        let n = self.x.len();
+        let x = self.x[i];
+        let row = &self.rows[i];
+        let end = i + 1 == n;
+        let next = if end { 0 } else { i + 1 };
+        let previous = if i == 0 { n - 1 } else { i - 1 };
+        let along = self.rows[next].lower[0] * (self.x[next] - x);
+        let [y, z] = [0, 1].map(|d| self.rows_above[d][i].lower[d + 1] * (self.above[d][i] - x));
+        let mut value = row.boundary * x;
+        if self.last[1] {
+            value -= z;
+        }
+        if self.last[0] {
+            value -= y;
+        }
+        if end {
+            value -= along;
+        }
+        value += row.lower[0] * (x - self.x[previous]);
+        value += row.lower[1] * (x - self.below[0][i]);
+        value += row.lower[2] * (x - self.below[1][i]);
+        if !end {
+            value -= along;
+        }
+        if !self.last[0] {
+            value -= y;
+        }
+        if !self.last[1] {
+            value -= z;
+        }
+        value
+    }
+
+    #[inline(always)]
+    fn relaxed(&self, i: usize, rhs: f64, damping: f64) -> f64 {
+        self.x[i] + damping * self.rows[i].inverse * (rhs - self.product(i))
+    }
+}
+
+/// Color of a cell on a checkerboard.
+fn color(p: [usize; 3]) -> usize {
+    (p[0] + p[1] + p[2]) % 2
 }
 
 fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &mut [Level]) {
@@ -322,22 +422,30 @@ fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &
         }
         *out = value;
     });
+    // The first sweep starts from zero.
+    let coarsest = rest.is_empty();
     let (coarse, rows) = (&level.rhs, &level.rows);
-    update_cells(level.counts, &mut level.x, |_, i, v| {
-        *v = rows[i].relax * coarse[i];
+    update_cells(level.counts, &mut level.x, |p, i, v| {
+        *v = match (coarsest, color(p)) {
+            (true, _) => DAMPING * rows[i].inverse * coarse[i],
+            (false, 0) => rows[i].inverse * coarse[i],
+            (false, _) => 0.0,
+        };
     });
-    if rest.is_empty() {
+    if coarsest {
         // A fixed count keeps the preconditioner linear even for a singular
         // sealed box. The incoming residual lies in its compatible subspace.
         for _ in 1..COARSE_SWEEPS {
-            level.smooth();
+            level.relax();
         }
     } else {
+        level.relax_color(1);
         for _ in 0..VISITS {
             level.multiply();
             correct(level.counts, &level.rhs, &level.work, &mut level.x, rest);
         }
-        level.smooth();
+        level.relax_color(1);
+        level.relax_color(0);
     }
     let (coarse, values) = (level.counts, &level.x);
     update_cells(counts, x, |p, _, v| {

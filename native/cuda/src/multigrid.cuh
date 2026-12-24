@@ -1,10 +1,11 @@
 // Aggregation multigrid for the integrated voxel operator. See
-// src/pressure/multigrid.rs for the matching CPU transfer and smoothing rules.
+// src/pressure/multigrid.rs for the matching CPU transfer. All levels here use
+// damped Jacobi sweeps, while the CPU relaxes coarse levels in two colors.
 #pragma once
 
 namespace mg {
-constexpr double damping = 2.0 / 3.0;
-constexpr double correction = 1.6;
+constexpr double damping = 0.9;
+constexpr double correction = 1.7;
 constexpr int coarse_sweeps = 16;
 // Every level costs a few kernel launches, and a W-cycle doubles their number
 // from each level to the next. It pays off from about this many cells of the

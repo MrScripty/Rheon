@@ -381,3 +381,99 @@ fn separated_endpoints_cannot_hide_crossings_or_rotation_into_a_stationary_objec
         );
     }
 }
+
+/// Round tube about the middle of a grid of 32 cells. A disc has no bore.
+fn tube(bore: Option<f64>, radius: f64, z: [f64; 2]) -> Body {
+    const N: usize = 48;
+    let mut vertices = vec![[16., 16., z[0]], [16., 16., z[1]]];
+    for (r, z) in [bore.unwrap_or(0.5 * radius), radius]
+        .into_iter()
+        .flat_map(|r| z.map(|z| (r, z)))
+    {
+        vertices.extend((0..N).map(|k| {
+            let (sin, cos) = (std::f64::consts::TAU * (k as f64 + 0.3) / N as f64).sin_cos();
+            [16. + r * cos, 16. + r * sin, z]
+        }));
+    }
+    let mut faces = Vec::new();
+    for k in 0..N {
+        let [a, b, c, d] = [0, 1, 2, 3].map(|ring| 2 + ring * N + k);
+        let next = |i: usize| i - k + (k + 1) % N;
+        // Lower and upper ring, outer wall, then the bore or the middle.
+        faces.extend([[a, next(c), c], [a, next(a), next(c)]]);
+        faces.extend([[b, d, next(d)], [b, next(d), next(b)]]);
+        faces.extend([[c, next(c), next(d)], [c, next(d), d]]);
+        if bore.is_some() {
+            faces.extend([[a, next(b), next(a)], [a, b, next(b)]]);
+        } else {
+            faces.extend([[0, next(a), a], [1, b, next(b)]]);
+        }
+    }
+    if bore.is_some() {
+        vertices.drain(..2);
+        faces.iter_mut().flatten().for_each(|i| *i -= 2);
+    }
+    Body {
+        vertices,
+        faces,
+        policy: MeshPolicy::TwoSidedSurface,
+    }
+}
+
+#[test]
+fn a_rotor_marks_only_cells_on_its_path_and_fits_into_a_close_housing() {
+    const R: f64 = 9.3;
+    const Z: [f64; 2] = [8.25, 14.75];
+    let g = grid(32, [0.0625; 3]);
+    let angle = [0., 0., 0.045];
+    let rotor = || Case::new(&g, &tube(None, R, Z), ZERO, angle);
+    let housing = |gap: f64| {
+        let ring = tube(Some(R + gap), R + gap + 2.5, [5.5, 17.5]);
+        Case::new(&g, &ring, ZERO, ZERO)
+    };
+    let sweep = |cases: [Case; 2]| {
+        let old = join(&g, &cases, false, LIMIT)?;
+        let next = join(&g, &cases, true, LIMIT)?;
+        MeshSweep::from_bodies(&old, &next, &motions(&cases), LIMIT, || false).map_err(|e| {
+            let Error::MovingGeometry(e) = e else {
+                panic!("{e:?}")
+            };
+            e
+        })
+    };
+    // Cells that meet at a corner reach 2.83 cells across the diagonal.
+    assert!(sweep([housing(3.), rotor()]).is_ok());
+    assert_eq!(
+        sweep([housing(1.9), rotor()]).err(),
+        Some(Invalid::BodyClearance)
+    );
+    let cases = [housing(3.), rotor()];
+    let old = join(&g, &cases, false, LIMIT).unwrap();
+    let next = join(&g, &cases, true, LIMIT).unwrap();
+    let mut never = || false;
+    let mut work = super::super::Work {
+        remaining: 1 << 20,
+        cancelled: &mut never,
+    };
+    let path = Motion::new(&old, &next, 1, motions(&cases)[1], &mut work).unwrap();
+    let cells = path.touched(&old, LIMIT).unwrap();
+    for (x, k) in tube(None, R, Z)
+        .vertices
+        .into_iter()
+        .flat_map(|x| (0..=50).map(move |k| (x, k)))
+    {
+        let r = rotate(array::from_fn(|d| x[d] - 16.), angle, f64::from(k) / 50.);
+        assert!(cells.contains(r.map(|v| (v + 16.) as usize)));
+    }
+    for p in (0..32_usize.pow(3)).map(|i| [i % 32, i / 32 % 32, i / 1024]) {
+        // Nearest point of the closed cell to the axis.
+        let near = [p[0], p[1]].map(|v| (v as f64 - 16.).max(15. - v as f64).max(0.));
+        let distance = near[0].hypot(near[1]);
+        let level = (8..=14).contains(&p[2]);
+        if cells.contains(p) {
+            assert!(level && distance < R + 0.08, "{p:?} {distance}");
+        } else {
+            assert!(!level || distance > R - 0.03, "{p:?} {distance}");
+        }
+    }
+}

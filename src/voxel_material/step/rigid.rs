@@ -71,8 +71,15 @@ pub struct MovingCutStep {
 impl MovingCutStep {
     /// Duration to ask for next, at most `max_dt`. Keeps the flow of this
     /// step 10% below both Courant limits, so that few trials are rejected.
-    /// The motion of the bodies has a limit of its own.
+    /// The limit of the friction only depends on the geometry, so 2% are
+    /// enough. The motion of the bodies has a limit of its own.
     pub fn next_dt(&self, max_dt: f64) -> f64 {
+        let friction = self.viscosity.spectral_bound;
+        let max_dt = if friction * max_dt > 0.98 {
+            0.98 / friction
+        } else {
+            max_dt
+        };
         let used = (self.transport.volume_courant / 0.5).max(self.endpoint_courant);
         // Also holds for a fluid at rest.
         if used * max_dt <= 0.9 * self.dt {
@@ -143,6 +150,20 @@ impl MovingCutTank {
             fragments: None,
             loads: Vec::new(),
         })
+    }
+
+    /// Choose how momentum is carried through the fluid.
+    /// [MomentumTransport::LimitedLinear] keeps jets, wakes and vortices much
+    /// sharper than the default [MomentumTransport::DonorCell]. It falls back
+    /// to the latter at extrema, next to walls and at a water surface. Other
+    /// methods are not available for moving solids.
+    pub fn set_momentum_transport(&mut self, method: MomentumTransport) -> Result<(), Error> {
+        self.sim.transport.limited_sweep = match method {
+            MomentumTransport::DonorCell => false,
+            MomentumTransport::LimitedLinear => true,
+            _ => return Err(Error::InvalidSettings),
+        };
+        Ok(())
     }
 
     /// Assemble the bulk viscosity on the first visible GPU. The host adds
@@ -335,11 +356,13 @@ impl MovingCutTank {
 
     /// A thin solid can separate two regions inside of one voxel, which the
     /// cut itself does not notice. Reject a region without an opening here,
-    /// not at the first step.
+    /// not at the first step. Only solids that pass through a wall can
+    /// divide the fluid.
     fn check_regions(&self, limit: usize) -> Result<(), Error> {
         let state = self.state();
         let cut = state.cut_cell_geometry().ok_or(Error::GeometryMismatch)?;
-        if let Some(fragments) = self.fragments.as_ref().filter(|_| cut.has_split_cells()) {
+        let divides = cut.crossed() != <[[bool; 2]; 3]>::default() && cut.has_split_cells();
+        if let Some(fragments) = self.fragments.as_ref().filter(|_| divides) {
             let mut split = fragments
                 .geometry
                 .cells()

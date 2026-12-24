@@ -51,9 +51,9 @@ times its area.
 | Open part | Theory | 160 voxels/m | 320 voxels/m |
 | ---: | ---: | ---: | ---: |
 | 0.4 | 8.773 | 8.247 (-6%) | 8.478 (-3%) |
-| 0.5 | 4.434 | CELL50 | 4.464 (+1%) |
+| 0.5 | 4.434 | 4.345 (-2%) | 4.464 (+1%) |
 | 0.6 | 2.303 | 2.128 (-8%) | 2.189 (-5%) |
-| 0.7 | 1.165 | - | 1.095 (-6%) |
+| 0.7 | 1.165 | 1.043 (-10%) | 1.095 (-6%) |
 
 The half duct is 8 voxels high at 160 voxels per metre and 16 at 320. The
 plate of 2 mm is thinner than a voxel in both.

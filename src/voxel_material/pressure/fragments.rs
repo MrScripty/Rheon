@@ -305,9 +305,14 @@ impl MaterialProjectionWorkspace {
                 Ok(())
             })?;
         }
-        let mut result = self
-            .pressure
-            .solve_rhs(&op, state, &self.rhs, dt, settings, &mut cancel);
+        let mut result = self.pressure.solve_rhs(
+            &op,
+            state,
+            &self.rhs,
+            dt,
+            settings.with_margin(),
+            &mut cancel,
+        );
         if let Err(Error::Pressure(PressureError::IncompatibleRhs {
             sum,
             rounding_budget,
@@ -322,9 +327,14 @@ impl MaterialProjectionWorkspace {
                 rounding_budget,
                 &mut cancel,
             )?;
-            result = self
-                .pressure
-                .solve_rhs(&op, state, &self.rhs, dt, settings, &mut cancel);
+            result = self.pressure.solve_rhs(
+                &op,
+                state,
+                &self.rhs,
+                dt,
+                settings.with_margin(),
+                &mut cancel,
+            );
         }
         let report = result.map_err(projection_error)?;
         let solved = self.pressure.pressure();

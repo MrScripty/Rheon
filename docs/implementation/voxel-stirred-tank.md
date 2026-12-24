@@ -45,11 +45,16 @@ averaged from turn 1 to turn 1.5:
 | Voxels across the tank | 32 | 48 | 64 | 96 |
 | --- | ---: | ---: | ---: | ---: |
 | Voxels per blade thickness | 0.4 | 0.6 | 0.8 | 1.2 |
-| Power number | 5.69 | 5.91 | 6.62 | 6.75 |
-| Against the measurement | -8% | -4% | +7% | +9% |
+| Power number, before the fix | 5.69 | 5.91 | 6.61 | 6.75 |
+| Power number | 5.96 | 6.07 | 6.70 | - |
+| Against the measurement | -4% | -2% | +8% | - |
 
-The close match at 48 voxels is therefore partly luck. Expect errors of 10 to
-15% in the power of a thin paddle at these resolutions.
+The fix lets a blade that covers part of a voxel [keep the momentum of the
+flow](voxel-piston.md#momentum-in-partly-covered-voxels). The first table and
+the run at 96 voxels predate it. The power still rises by 10% from 48 to 64
+voxels, for a reason that is not known. The close match at 48 voxels is
+therefore partly luck. Expect errors of 10 to 15% in the power of a thin paddle
+at these resolutions.
 
 - At 48 voxels the power number of A-5 stays between 5.84 and 5.96 per turn
   from the second to the fourth turn. The oil still gains swirl by then, so
