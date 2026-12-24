@@ -3,30 +3,38 @@
 //! integrated residuals. In PᵀAP internal edges cancel and every crossing
 //! edge retains its original conductance, including periodic seam edges.
 //! Full cells inside a solid have no transfer and no incident edges.
+//!
+//! The finest level uses damped Jacobi sweeps, since cut cells can add links
+//! between any two cells. Coarser levels relax the cells of a checkerboard,
+//! one color after the other, and in reverse order on the way back.
 use super::{PressureError, PressureOperator, allocate, block_sum};
 
-const DAMPING: f64 = 2.0 / 3.0;
+const DAMPING: f64 = 0.9;
 const COARSE_SWEEPS: usize = 16;
 // Piecewise constant prolongation concentrates the gradient on one face
 // in two. A positive correction scale preserves symmetry and definiteness.
-const CORRECTION: f64 = 1.6;
+const CORRECTION: f64 = 1.7;
 // Visits of each coarser level. With one visit, the error of the piecewise
-// constant transfers grows with the number of levels. A second visit adds
-// little work, because a level has an eighth of the cells of the one above.
+// constant transfers grows with the number of levels. More visits add little
+// work, because a level has an eighth of the cells of the one above. On small
+// levels the visits multiply faster than the cells shrink, so make only two.
 //
-// Two equal visits keep the cycle symmetric. It also stays positive definite
-// if every level below the first is visited twice. Let the preconditioned
+// Equal visits keep the cycle symmetric. It also stays positive definite
+// if every level below the first is visited an even number of times. Let the preconditioned
 // spectrum of a level reach at most 1, which holds for the coarsest one. The
 // scaled correction raises it to at most CORRECTION on the next level. The
-// second visit maps each value v to 1 - (1 - v)^2, which lies in (0, 1] for
-// v < 2. With single visits in between, the factors multiply beyond 2.
-const VISITS: usize = 2;
+// n visits map each value v to 1 - (1 - v)^n, which lies in (0, 1] for v < 2
+// and even n. With single visits in between, the factors multiply beyond 2.
+fn visits(cells: usize) -> usize {
+    if cells < 1000 { 2 } else { 4 }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Row {
     lower: [f64; 3],
     boundary: f64,
-    relax: f64,
+    /// Inverse of the diagonal, or zero without any edge.
+    inverse: f64,
 }
 
 struct Level {
@@ -259,49 +267,71 @@ impl Level {
             if !d.is_finite() || d < 0.0 {
                 return Err(PressureError::Breakdown { iteration: 0 });
             }
-            row.relax = if d > 0.0 { DAMPING / d } else { 0.0 };
+            row.inverse = if d > 0.0 { 1.0 / d } else { 0.0 };
         }
         Ok(())
     }
 
-    fn multiply(&mut self) {
+    /// Integrated divergence of the pressure gradient in one cell.
+    fn product(&self, p: [usize; 3], i: usize) -> f64 {
         let (n, rows, x) = (self.counts, &self.rows, &self.x);
         let stride = [1, n[0], n[0] * n[1]];
         // Gather the fluxes in the order in which a serial loop over the
         // cells would add each edge to both of its ends.
-        update_cells(n, &mut self.work, |p, i, out| {
-            let mut value = rows[i].boundary * x[i];
-            for d in [2, 1, 0] {
-                if p[d] + 1 == n[d] {
-                    let seam = i - p[d] * stride[d];
-                    value -= rows[seam].lower[d] * (x[seam] - x[i]);
-                }
+        let mut value = rows[i].boundary * x[i];
+        for d in [2, 1, 0] {
+            if p[d] + 1 == n[d] {
+                let seam = i - p[d] * stride[d];
+                value -= rows[seam].lower[d] * (x[seam] - x[i]);
             }
-            for d in 0..3 {
-                let below = if p[d] == 0 {
-                    i + (n[d] - 1) * stride[d]
-                } else {
-                    i - stride[d]
-                };
-                value += rows[i].lower[d] * (x[i] - x[below]);
+        }
+        for d in 0..3 {
+            let below = if p[d] == 0 {
+                i + (n[d] - 1) * stride[d]
+            } else {
+                i - stride[d]
+            };
+            value += rows[i].lower[d] * (x[i] - x[below]);
+        }
+        for d in 0..3 {
+            if p[d] + 1 < n[d] {
+                let above = i + stride[d];
+                value -= rows[above].lower[d] * (x[above] - x[i]);
             }
-            for d in 0..3 {
-                if p[d] + 1 < n[d] {
-                    let above = i + stride[d];
-                    value -= rows[above].lower[d] * (x[above] - x[i]);
-                }
-            }
-            *out = value;
-        });
+        }
+        value
     }
 
-    fn smooth(&mut self) {
-        self.multiply();
-        let (rhs, work, rows) = (&self.rhs, &self.work, &self.rows);
-        update_cells(self.counts, &mut self.x, |_, i, v| {
-            *v += rows[i].relax * (rhs[i] - work[i]);
-        });
+    /// Set `work` from each cell, using the values of `x`.
+    fn gather(&mut self, value: impl Fn(&Self, [usize; 3], usize) -> f64 + Sync) {
+        let mut work = std::mem::take(&mut self.work);
+        update_cells(self.counts, &mut work, |p, i, out| *out = value(self, p, i));
+        self.work = work;
     }
+
+    fn multiply(&mut self) {
+        self.gather(Self::product);
+    }
+
+    /// Add the damped defect, divided by the diagonal, to some of the cells.
+    /// All of them use old values, so an odd periodic axis may link two
+    /// cells of one color.
+    fn relax(&mut self, damping: f64, selected: impl Fn([usize; 3]) -> bool + Sync) {
+        self.gather(|level, p, i| {
+            let x = level.x[i];
+            if selected(p) {
+                x + damping * level.rows[i].inverse * (level.rhs[i] - level.product(p, i))
+            } else {
+                x
+            }
+        });
+        std::mem::swap(&mut self.x, &mut self.work);
+    }
+}
+
+/// Color of a cell on a checkerboard.
+fn odd(p: [usize; 3]) -> bool {
+    (p[0] + p[1] + p[2]) % 2 == 1
 }
 
 fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &mut [Level]) {
@@ -322,22 +352,30 @@ fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &
         }
         *out = value;
     });
+    // The first sweep starts from zero.
+    let coarsest = rest.is_empty();
     let (coarse, rows) = (&level.rhs, &level.rows);
-    update_cells(level.counts, &mut level.x, |_, i, v| {
-        *v = rows[i].relax * coarse[i];
+    update_cells(level.counts, &mut level.x, |p, i, v| {
+        *v = match (coarsest, odd(p)) {
+            (true, _) => DAMPING * rows[i].inverse * coarse[i],
+            (false, false) => rows[i].inverse * coarse[i],
+            (false, true) => 0.0,
+        };
     });
-    if rest.is_empty() {
+    if coarsest {
         // A fixed count keeps the preconditioner linear even for a singular
         // sealed box. The incoming residual lies in its compatible subspace.
         for _ in 1..COARSE_SWEEPS {
-            level.smooth();
+            level.relax(DAMPING, |_| true);
         }
     } else {
-        for _ in 0..VISITS {
+        level.relax(1.0, odd);
+        for _ in 0..visits(level.x.len()) {
             level.multiply();
             correct(level.counts, &level.rhs, &level.work, &mut level.x, rest);
         }
-        level.smooth();
+        level.relax(1.0, odd);
+        level.relax(1.0, |p| !odd(p));
     }
     let (coarse, values) = (level.counts, &level.x);
     update_cells(counts, x, |p, _, v| {
@@ -439,6 +477,48 @@ mod tests {
             assert!(dot(&r, &x) > 0.0 && dot(&s, &y) > 0.0);
             assert!((dot(&r, &y) - dot(&s, &x)).abs() < 1e-12 * dot(&r, &x));
         }
+    }
+
+    #[test]
+    fn a_cycle_with_four_visits_is_symmetric_and_positive() {
+        // An odd periodic axis links cells of one color across its seam.
+        let grid = GridGeometry::new([25, 24, 23], [0.1; 3], [0.0; 3]).unwrap();
+        let n = grid.cell_len();
+        let density = Axis::ALL.map(|axis| {
+            (0..grid.face_len(axis))
+                .map(|i| if i % 11 < 5 { 1.2 } else { 1000. })
+                .collect::<Vec<_>>()
+        });
+        let op = PressureOperator::with_periodic_face_densities(
+            &grid,
+            density.each_ref().map(Vec::as_slice),
+            PeriodicAxes([true, false, false]),
+        )
+        .unwrap();
+        let mut weights = Axis::ALL.map(|axis| vec![0.0; grid.face_len(axis)]);
+        let mut diagonal = vec![0.0; n];
+        let prepared = op
+            .prepare_box(weights.each_mut().map(Vec::as_mut_slice), &mut diagonal)
+            .unwrap();
+        let mut mg = Multigrid::new(grid.counts()).unwrap();
+        mg.prepare(&prepared).unwrap();
+        assert_eq!(visits(mg.levels[0].x.len()), 4);
+        assert_eq!(visits(mg.levels[1].x.len()), 2);
+        let mut cycle = |seed: usize| {
+            let mut r = (0..n)
+                .map(|i| ((i * seed) % 23) as f64 - 11.0)
+                .collect::<Vec<_>>();
+            r[mg.reference] = 0.0;
+            let mut x = vec![0.0; n];
+            mg.apply(&prepared, &mut r, &mut x, &mut vec![0.0; n])
+                .unwrap();
+            (r, x)
+        };
+        let (r, x) = cycle(5);
+        let (s, y) = cycle(13);
+        let dot = |a: &[f64], b: &[f64]| compensated_sum(a.iter().zip(b).map(|(a, b)| a * b));
+        assert!(dot(&r, &x) > 0.0 && dot(&s, &y) > 0.0);
+        assert!((dot(&r, &y) - dot(&s, &x)).abs() < 1e-11 * dot(&r, &x));
     }
 
     #[cfg(feature = "parallel")]
