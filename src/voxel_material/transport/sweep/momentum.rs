@@ -64,9 +64,50 @@ struct Dual<'a> {
     state: &'a State,
     dt: f64,
     axis: Axis,
+    limited: bool,
 }
 
 impl Dual<'_> {
+    /// Correction of the speed that `donor` passes to its neighbour
+    /// `receiver` on side `high` of axis `a`, together with `mass` in kg.
+    /// Half of the monotonized central slope, less the part that the donor
+    /// loses during the step. Both controls and the one upstream need an
+    /// explicit update and at least half of the mass of each other. This
+    /// leaves out walls, slivers and the surface between water and air.
+    fn correction(
+        &self,
+        [donor, receiver]: [Point; 2],
+        (a, high): (Axis, bool),
+        mass: f64,
+        initial: &[f64],
+        weights: &[f64],
+    ) -> f64 {
+        if !self.limited {
+            return 0.;
+        }
+        let grid = self.state.geometry();
+        let upstream = self
+            .flux
+            .momentum_neighbor(self.state, self.axis, donor, a, !high);
+        let Some(upstream) = upstream else {
+            return 0.;
+        };
+        let [q, d, r] = [upstream, donor, receiver].map(|p| grid.face_unchecked(self.axis, p));
+        let own = -weights[d];
+        let similar = |i: usize| -weights[i] > 0.5 * own && -weights[i] < 2. * own;
+        if own <= 0. || !similar(q) || !similar(r) {
+            return 0.;
+        }
+        let [behind, ahead] = [initial[d] - initial[q], initial[r] - initial[d]];
+        if behind * ahead <= 0. {
+            return 0.;
+        }
+        let slope = (0.25 * (behind + ahead).abs())
+            .min(behind.abs())
+            .min(ahead.abs());
+        (slope * (1. - mass / own).max(0.)).copysign(ahead)
+    }
+
     fn visit(&self, p: Point, mut callback: impl FnMut(Axis, bool, f64)) -> Result<(), Error> {
         for a in Axis::ALL {
             for upper in [false, true] {
@@ -162,6 +203,12 @@ impl Dual<'_> {
         let mut incoming = 0.;
         self.visit(p, |a, upper, mass| {
             if mass <= 0. {
+                let to = self
+                    .flux
+                    .momentum_neighbor(self.state, self.axis, p, a, upper);
+                if let Some(q) = to.filter(|_| weights[i] < 0.) {
+                    delta += mass * self.correction([p, q], (a, upper), -mass, initial, weights);
+                }
                 return;
             }
             let speed = if let Some(q) = self
@@ -172,7 +219,8 @@ impl Dual<'_> {
                 if weights[index] > 0. {
                     values[index]
                 } else {
-                    initial[index]
+                    let own = self.correction([q, p], (a, !upper), mass, initial, weights);
+                    initial[index] + own
                 }
             } else if self.axis == a
                 || self.state.open.0[a.index()][usize::from(upper)]
@@ -306,6 +354,7 @@ impl TransportWorkspace {
                 state,
                 dt: sweep.dt,
                 axis: a,
+                limited: self.limited_sweep,
             };
             // The corrected volume and phase rates in q and h remain
             // live until the exchange ledger is complete. Reuse the
