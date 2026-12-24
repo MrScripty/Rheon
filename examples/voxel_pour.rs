@@ -224,12 +224,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             },
             |_| false,
         )?;
-        // Shorten the request only if every pose near its end failed.
-        request = if r.dt < 0.25 * limit {
-            0.5 * request
-        } else {
-            (1.1 * request).min(0.5 * h)
-        };
+        request = r.next_dt(0.5 * h);
         steps += 1;
         let angle = tilt(r.time, end);
         let [jug, cup, spilled, air] = measure(tank.state(), angle).map(|v| 1e6 * v);
