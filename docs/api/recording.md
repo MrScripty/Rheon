@@ -204,7 +204,7 @@ performance, power-loss-on-faulty-storage or hostile-file parsing cap is claimed
 
 ## Runnable CPU example and separate-process reload
 
-Use the pinned Rust 1.92 toolchain, a fresh owned directory, and actual source identity:
+Use the pinned Rust 1.99.1 toolchain, a fresh owned directory, and actual source identity:
 
 ```sh
 mkdir -p .generated/recording-demo

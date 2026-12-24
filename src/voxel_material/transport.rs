@@ -2151,7 +2151,7 @@ mod tests {
                     .abs()
                     < 1e-13
             );
-            for plane in s.liquid_fraction.chunks_exact(16) {
+            for plane in s.liquid_fraction.as_chunks::<16>().0 {
                 assert_eq!(plane, &s.liquid_fraction[..16]);
             }
         }

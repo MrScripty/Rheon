@@ -131,7 +131,7 @@ fn periodic_slab_crosses_the_seam_in_both_directions_with_less_spreading_than_do
             assert!((report.transport.phase_volumes[0] - water).abs() < 1e-13);
             assert!((report.transport.phase_volumes[1] - 3. * water).abs() < 1e-13);
             let u = geometric.state().velocity(Axis::X);
-            for line in u.chunks_exact(17) {
+            for line in u.as_chunks::<17>().0 {
                 assert_eq!(line[0], line[16]);
             }
         }

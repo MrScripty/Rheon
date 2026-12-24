@@ -200,7 +200,13 @@ fn polygonal_sleeve_preserves_the_open_bore_and_annular_area() {
     let cut = CutCellGeometry::from_closed_mesh(&g, &make(vertices, triangles), LIMIT).unwrap();
     let annulus = 0.5 * n as f64 * angle.sin() * (0.30_f64.powi(2) - 0.16_f64.powi(2));
     near(cut.solid_volume_m3(), 0.5 * annulus, 2e-15);
-    for (k, plane) in cut.open_areas(Axis::Z).chunks_exact(256).enumerate() {
+    for (k, plane) in cut
+        .open_areas(Axis::Z)
+        .as_chunks::<256>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let area = if (4..=12).contains(&k) {
             1. - annulus
         } else {

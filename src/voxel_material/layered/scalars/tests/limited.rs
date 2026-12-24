@@ -104,7 +104,7 @@ fn transverse_losses_limit_the_reconstruction_and_do_not_change_the_courant_gate
         let mut f = row(4, u);
         f.velocity[2].fill(1.75);
         for (a, field) in f.old.iter_mut().enumerate() {
-            for r in field.chunks_exact_mut(4) {
+            for r in field.as_chunks_mut::<4>().0 {
                 r.copy_from_slice(&[0., 1., 3., 3.]);
                 for q in &mut *r {
                     *q += a as f64;
@@ -119,7 +119,7 @@ fn transverse_losses_limit_the_reconstruction_and_do_not_change_the_courant_gate
             15. / 16.,
         );
         for (a, field) in f.next.iter().enumerate() {
-            for r in field.chunks_exact(4) {
+            for r in field.as_chunks::<4>().0 {
                 for (x, q) in [0., 0.5 - 1. / 32., 2. + 1. / 32., 3.]
                     .into_iter()
                     .enumerate()

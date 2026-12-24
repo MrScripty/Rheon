@@ -194,8 +194,8 @@ cp docs/education/package.json docs/education/package-lock.json "$RHEON_ASSETS/"
 npm ci --prefix "$RHEON_ASSETS" --ignore-scripts --no-audit --no-fund
 python3 -m pip install -r docs/research-book/expansion/requirements.txt -r docs/research-book/companion/requirements.txt -r docs/education/requirements.txt
 python3 docs/education/generate_references.py
-rustup target add --toolchain 1.92.0 wasm32-unknown-unknown
-cargo +1.92.0 install wasm-bindgen-cli --version 0.2.105 --locked
+rustup target add --toolchain 1.99.1 wasm32-unknown-unknown
+cargo +1.99.1 install wasm-bindgen-cli --version 0.2.105 --locked
 python3 docs/education/build_solver.py --output-dir "$RHEON_SOLVER"
 python3 docs/education/build.py --output-dir "$RHEON_EDITION" --asset-dir "$RHEON_ASSETS/node_modules" --solver-dir "$RHEON_SOLVER"
 python3 docs/education/verify_browser.py --render-pdf --output-dir "$RHEON_EDITION"

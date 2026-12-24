@@ -15,7 +15,7 @@ import subprocess
 import tomllib
 
 VERSION = 1
-TOOLCHAIN = "1.92.0"
+TOOLCHAIN = "1.99.1"
 BINARIES = ("rheon-desktop", "rheon-ai-compare")
 MAX_FILES = 20_000
 MAX_FILE_BYTES = 64 * 1024 * 1024

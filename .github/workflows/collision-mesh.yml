@@ -27,7 +27,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Pinned toolchain
-        run: rustup toolchain install 1.92.0 --profile minimal
+        run: rustup toolchain install 1.99.1 --profile minimal
       - name: Analytical and import contracts
         run: |
           cargo test --locked --release --no-default-features --test mesh_import_contract --test mesh_collision_contract

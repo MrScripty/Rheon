@@ -201,14 +201,14 @@ jobs:
       - name: Construct and qualify only static geometry controls
         run: |
           mkdir -p "$RHEON_OBSTACLE"
-          cargo +1.92.0 build --locked --no-default-features --example static_obstacle
+          cargo +1.99.1 build --locked --no-default-features --example static_obstacle
           "$CARGO_TARGET_DIR/debug/examples/static_obstacle" "$RHEON_OBSTACLE/records.json"
           python3 docs/education/static_obstacle.py --records "$RHEON_OBSTACLE/records.json" --executable "$CARGO_TARGET_DIR/debug/examples/static_obstacle" --receipt "$RHEON_OBSTACLE/qualification.json"
       - name: Qualify bounded obstacle pressure and reduced shear controls
         run: |
           mkdir -p "$RHEON_FLOW"
-          cargo +1.92.0 test --locked --no-default-features --test obstacle_flow_contract
-          cargo +1.92.0 build --locked --no-default-features --example obstacle_flow
+          cargo +1.99.1 test --locked --no-default-features --test obstacle_flow_contract
+          cargo +1.99.1 build --locked --no-default-features --example obstacle_flow
           "$CARGO_TARGET_DIR/debug/examples/obstacle_flow" "$RHEON_FLOW/records.json"
           python3 docs/education/obstacle_flow.py --records "$RHEON_FLOW/records.json" --executable "$CARGO_TARGET_DIR/debug/examples/obstacle_flow" --receipt "$RHEON_FLOW/qualification.json"
           python3 -m unittest discover -s docs/education -p test_obstacle_flow.py
@@ -222,7 +222,7 @@ jobs:
           RHEON_ALIGNED_PACKET="$RHEON_STRAIN" python3 -O -m unittest discover -s docs/education -p test_aligned_strain_packet.py
       - name: Build the bounded native browser fixtures
         run: |
-          rustup target add --toolchain 1.92.0 wasm32-unknown-unknown
+          rustup target add --toolchain 1.99.1 wasm32-unknown-unknown
           curl --fail --location --retry 3 --proto '=https' --tlsv1.2 \
             https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.105/wasm-bindgen-0.2.105-x86_64-unknown-linux-musl.tar.gz \
             -o "$RUNNER_TEMP/wasm-bindgen.tar.gz"
@@ -230,7 +230,7 @@ jobs:
           printf '%s  %s\n' b391448c4926ac4b11425a6752484d85164e72489d97804461d5e868c643b88a "$RUNNER_TEMP/wasm-bindgen.tar.gz" | sha256sum --check --strict
           tar -xzf "$RUNNER_TEMP/wasm-bindgen.tar.gz" -C "$RUNNER_TEMP"
           export PATH="$RUNNER_TEMP/wasm-bindgen-0.2.105-x86_64-unknown-linux-musl:$PATH"
-          cargo +1.92.0 test --locked --no-default-features --test forces_contract --test simulation_contract
+          cargo +1.99.1 test --locked --no-default-features --test forces_contract --test simulation_contract
           python3 docs/education/build_solver.py --output-dir "$RHEON_SOLVER"
           python3 -m unittest discover -s docs/education -p test_build_solver.py
           python3 -O -m unittest discover -s docs/education -p test_build_solver.py

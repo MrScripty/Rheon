@@ -494,7 +494,7 @@ class Validation(unittest.TestCase):
             env = run.build_environment(Path("/tmp/test-only"))
         for key in ["RUSTFLAGS", "RUSTC_WRAPPER", "GH_TOKEN", "CARGO_PROFILE_RELEASE_OPT_LEVEL"]:
             self.assertNotIn(key, env)
-        self.assertEqual(env["RUSTUP_TOOLCHAIN"], "1.92.0")
+        self.assertEqual(env["RUSTUP_TOOLCHAIN"], "1.99.1")
 
     def test_origin_pins_actual_source_archive_binary_fixture_and_case(self):
         repo = Path(__file__).resolve().parents[2]

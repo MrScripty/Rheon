@@ -81,7 +81,7 @@ class Fixture:
                  '[[bin]]\nname="rheon-desktop"\npath="src/main.rs"\n'
                  '[[bin]]\nname="rheon-ai-compare"\npath="src/compare.rs"\n')
         self.put("Cargo.lock", 'version = 4\n')
-        self.put("rust-toolchain.toml", '[toolchain]\nchannel="1.92.0"\n')
+        self.put("rust-toolchain.toml", '[toolchain]\nchannel="1.99.1"\n')
         self.put("src/main.rs", 'fn main() {} // $Format:%H$\n')
         self.put("src/compare.rs", 'fn main() {}\n')
         self.put("fixture-behavior", behavior)

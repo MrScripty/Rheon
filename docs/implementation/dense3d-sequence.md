@@ -8,7 +8,7 @@ The reviewed design and its lifecycle decisions are in
 
 ## Produce and validate one pilot
 
-With Rust/Cargo 1.92.0 on PATH, from the candidate checkout:
+With Rust/Cargo 1.99.1 on PATH, from the candidate checkout:
 
 ```sh
 python3 tools/export_dense3d_sequence.py /absolute/path/to/FRESH_DIRECTORY

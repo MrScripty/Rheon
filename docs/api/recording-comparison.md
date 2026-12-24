@@ -153,7 +153,7 @@ analysis of selected accepted-v1 source bytes, never diagnostic-step acceptance.
 No speed, accuracy, GUI, CPU model runtime or completed run-set workflow claim is
 made by these tests.
 
-Verification commands (Rust 1.92.0):
+Verification commands (Rust 1.99.1):
 
 ```sh
 cargo test --locked --no-default-features --test recording_comparison_contract

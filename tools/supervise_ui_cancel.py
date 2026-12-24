@@ -136,7 +136,7 @@ def output_volume(path):
 def seal_inputs(repo, seal_path):
     require(seal_path.stat().st_size <= 65536, "seal too large")
     seal = json.loads(seal_path.read_text())
-    require(seal["test"] == TEST and seal["toolchain"] == "1.92.0", "wrong test/toolchain seal")
+    require(seal["test"] == TEST and seal["toolchain"] == "1.99.1", "wrong test/toolchain seal")
     require(hashlib.sha256(Path(__file__).read_bytes()).hexdigest() == seal["supervisor_sha256"],
             "supervisor source seal mismatch")
     require(not git(repo, "status", "--porcelain", "--untracked-files=all"), "source must be clean")

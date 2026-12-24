@@ -110,8 +110,13 @@ impl LoopError for CutCellError {
 // Requiring one cycle at each vertex rejects pinches, including bow ties.
 fn topology(mesh: &CollisionMesh, queue: &mut [usize], budget: &mut Budget) -> Result<()> {
     let mut links = budget.zeros::<[usize; 3]>(3 * mesh.triangles().len())?;
-    for (edges, &[a, b, c]) in links.chunks_exact_mut(3).zip(mesh.triangles()) {
-        edges.copy_from_slice(&[[a, b, c], [b, c, a], [c, a, b]]);
+    for (edges, &[a, b, c]) in links
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(mesh.triangles())
+    {
+        *edges = [[a, b, c], [b, c, a], [c, a, b]];
     }
     links.sort_unstable();
     if links.windows(2).any(|e| e[0][..2] == e[1][..2]) {

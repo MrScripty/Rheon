@@ -521,7 +521,7 @@ def capture(source, commit, output, study=ORIGINAL_STUDY):
     with tarfile.open(archive) as snapshot:
         snapshot.extractall(source_export, filter="data")
     build_environment = capture_build_environment(source_export)
-    build = ["cargo", "+1.92.0", "build", "--locked", "--release", "--no-default-features",
+    build = ["cargo", "+1.99.1", "build", "--locked", "--release", "--no-default-features",
              "--example", "compressible_reference", "--target-dir", str(output/"build"),
              "--message-format=json"]
     tracked = git(source, "ls-tree", "-r", "--name-only", commit).splitlines()
@@ -561,7 +561,7 @@ def capture(source, commit, output, study=ORIGINAL_STUDY):
               "source_export": "tracked-only-git-archive", "source_archive_sha256": sha256(archive),
               "build_environment": build_environment, "study_id": study,
               "executable_sha256": executable_hash, "build_command": build, "run_command": invocation,
-              "rustc": subprocess.check_output(["rustc", "+1.92.0", "--version", "--verbose"], text=True),
+              "rustc": subprocess.check_output(["rustc", "+1.99.1", "--version", "--verbose"], text=True),
               "artifacts": artifacts, "origin_limit": "external manifest pin required; not a cryptographic signature or physical-correctness proof"}
     (output/"origin.json").write_text(json.dumps(origin, indent=2, allow_nan=False)+"\n")
     return sha256(output/"origin.json")

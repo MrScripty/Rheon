@@ -69,7 +69,7 @@ class ContractTests(unittest.TestCase):
         binary = self.root / "binary"
         raw = b"\x7fELFexplicit inert bytes; never executed"
         binary.write_bytes(raw)
-        seal = {"test": s.TEST, "toolchain": "1.92.0", "commit": "a"*40, "tree": "b"*40,
+        seal = {"test": s.TEST, "toolchain": "1.99.1", "commit": "a"*40, "tree": "b"*40,
                 "cargo_lock_sha256": hashlib.sha256(b"locked fixture").hexdigest(),
                 "binary": str(binary), "binary_sha256": hashlib.sha256(raw).hexdigest(), "binary_bytes": len(raw)}
         seal["supervisor_sha256"] = hashlib.sha256(Path(s.__file__).read_bytes()).hexdigest()
