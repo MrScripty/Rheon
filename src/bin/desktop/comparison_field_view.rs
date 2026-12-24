@@ -814,7 +814,7 @@ fn canvas(
     ui.painter().circle_stroke(
         center,
         cell.x.min(cell.y).max(3.0) * 0.35,
-        Stroke::new(1.5, Color32::WHITE),
+        Stroke::new(1.5_f32, Color32::WHITE),
     );
     let clicked = if response.clicked() {
         response

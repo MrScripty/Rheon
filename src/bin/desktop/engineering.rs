@@ -457,9 +457,9 @@ impl EngineeringView {
                 self.selected = Some(i);
             }
             let stroke = if self.selected == Some(i) {
-                Stroke::new(2.0, Color32::WHITE)
+                Stroke::new(2.0_f32, Color32::WHITE)
             } else {
-                Stroke::new(0.5, Color32::from_black_alpha(80))
+                Stroke::new(0.5_f32, Color32::from_black_alpha(80))
             };
             painter.add(egui::Shape::convex_polygon(points, fill, stroke));
             if self.arrows && s.valid[i] {
@@ -474,7 +474,7 @@ impl EngineeringView {
         }
         // Glyphs are an explicit overlay: opaque tiles must not erase arrow heads.
         for (p, q) in arrows {
-            painter.arrow(p, q - p, Stroke::new(1.3, Color32::WHITE));
+            painter.arrow(p, q - p, Stroke::new(1.3_f32, Color32::WHITE));
         }
         // Geometric context is explicitly a wire overlay, not opaque CAD shading.
         let mut boxes = vec![(
@@ -497,7 +497,7 @@ impl EngineeringView {
                             camera.project(s.display(vertex(i)), rect),
                             camera.project(s.display(vertex(j)), rect),
                         ) {
-                            painter.line_segment([p, q], Stroke::new(1.2, col));
+                            painter.line_segment([p, q], Stroke::new(1.2_f32, col));
                         }
                     }
                 }

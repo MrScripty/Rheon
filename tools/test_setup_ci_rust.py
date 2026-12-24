@@ -49,9 +49,9 @@ elif name == "rustup":
     else:
         sys.exit(19)
 elif name == "rustc":
-    print("rustc fixture\nrelease: " + ("1.91.0" if FAIL_STAGE == "version" else "1.92.0"))
+    print("rustc fixture\nrelease: " + ("1.91.0" if FAIL_STAGE == "version" else "1.99.1"))
 elif name == "cargo":
-    print("cargo 1.92.0 (explicit fake distribution fixture)")
+    print("cargo 1.99.1 (explicit fake distribution fixture)")
 else:
     print(name + " explicit fake distribution fixture")
 '''
@@ -64,7 +64,7 @@ class SetupCiRustContract(unittest.TestCase):
         self.repository = self.root / "repository"
         self.repository.mkdir()
         (self.repository / "rust-toolchain.toml").write_text(
-            '[toolchain]\nchannel = "1.92.0"\ncomponents = ["rustfmt", "clippy"]\nprofile = "minimal"\n'
+            '[toolchain]\nchannel = "1.99.1"\ncomponents = ["rustfmt", "clippy"]\nprofile = "minimal"\n'
         )
         self.runner = self.root / "runner"
         self.runner.mkdir()
@@ -121,7 +121,7 @@ class SetupCiRustContract(unittest.TestCase):
         ])
         install = json.loads((cargo.parent / "install-argv.json").read_text())
         self.assertEqual(install, [
-            "toolchain", "install", "1.92.0-" + ci.HOST, "--profile", "minimal",
+            "toolchain", "install", "1.99.1-" + ci.HOST, "--profile", "minimal",
             "--component", "rustfmt", "--component", "clippy", "--no-self-update",
         ])
         self.assertEqual((polluted / "cargo-clippy").read_text(), "runner partial-install sentinel")
@@ -165,7 +165,7 @@ class SetupCiRustContract(unittest.TestCase):
     def test_unpinned_or_changed_component_contract_refuses_before_download(self):
         for fragment in [
             'channel = "stable"\ncomponents = ["rustfmt", "clippy"]\nprofile = "minimal"',
-            'channel = "1.92.0"\ncomponents = ["rustfmt"]\nprofile = "minimal"',
+            'channel = "1.99.1"\ncomponents = ["rustfmt"]\nprofile = "minimal"',
         ]:
             (self.repository / "rust-toolchain.toml").write_text("[toolchain]\n" + fragment)
             with self.assertRaisesRegex(ValueError, "pinned minimal"), patch.object(ci, "download_bootstrap") as download:
@@ -187,7 +187,7 @@ class SetupCiRustContract(unittest.TestCase):
         lessons, build = book.split("\n  build:\n", 1)
         build, _ = build.split("\n  deploy:\n", 1)
         self.assertNotIn("run: python3 tools/setup_ci_rust.py", lessons)
-        self.assertLess(build.index("run: python3 tools/setup_ci_rust.py"), build.index("cargo +1.92.0 build"))
+        self.assertLess(build.index("run: python3 tools/setup_ci_rust.py"), build.index("cargo +1.99.1 build"))
         for workflow in [rust, book]:
             self.assertNotIn("rustup toolchain install", workflow)
             self.assertEqual(workflow.count("'tools/setup_ci_rust.py'"), 2)
@@ -195,7 +195,7 @@ class SetupCiRustContract(unittest.TestCase):
         self.assertIn("cargo clippy --locked ${{ matrix.flags }} --all-targets -- -D warnings", rust)
         self.assertIn("cargo test --locked ${{ matrix.flags }}", rust)
         self.assertIn("cargo fmt --all --check", rust)
-        self.assertIn("rustup target add --toolchain 1.92.0 wasm32-unknown-unknown", book)
+        self.assertIn("rustup target add --toolchain 1.99.1 wasm32-unknown-unknown", book)
         self.assertIn("python3 tools/qualify_aligned_strain.py", book)
         self.assertNotIn("check_native_admission", book)
 

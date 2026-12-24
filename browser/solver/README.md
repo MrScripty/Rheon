@@ -74,7 +74,7 @@ Three release-mode contracts check initialization, rollback/retry and both compl
 trajectories. The two trajectory tests are skipped in debug mode to keep ordinary
 adapter checks bounded; the packet builder runs all tests in release mode.
 
-Build outside the repository with Rust 1.92.0, the wasm32-unknown-unknown target,
+Build outside the repository with Rust 1.99.1, the wasm32-unknown-unknown target,
 and `wasm-bindgen-cli` **0.2.105** installed:
 
 ```sh

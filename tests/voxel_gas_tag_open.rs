@@ -175,7 +175,7 @@ fn periodic_tag_crosses_once_without_changing_the_flow() {
     let mut flow = tank(&f, physics);
     let mut plain = tank(&f, physics);
     let mut initial = [0.; 512];
-    for row in initial.chunks_exact_mut(8) {
+    for row in initial.as_chunks_mut::<8>().0 {
         row[7] = 0.375 * 0.75;
     }
     flow.enable_gas_tag(&initial, [[0.; 2]; 3]).unwrap();
@@ -201,7 +201,7 @@ fn periodic_tag_crosses_once_without_changing_the_flow() {
         assert_eq!(tag.volume_out_m3, [[0.; 2]; 3]);
     }
     // A gas-only eighth of station 7 crosses the seam on step two.
-    for row in flow.tagged_gas_fraction().unwrap().chunks_exact(8) {
+    for row in flow.tagged_gas_fraction().unwrap().as_chunks::<8>().0 {
         close(row[0], 0.125 * 0.75);
         close(row[7], 0.25 * 0.75);
         assert_eq!(&row[1..7], &[0.; 6]);

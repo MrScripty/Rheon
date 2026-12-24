@@ -35,7 +35,7 @@ FLOW_PARAMETERS = {
     "pressure_max_iterations": 2000, "actual_divergence_limit": 1e-5, "max_courant": 1.,
 }
 WASM_BINDGEN = "0.2.105"
-RUST_VERSION = "1.92.0"
+RUST_VERSION = "1.99.1"
 PUBLIC_ARTIFACTS = (
     "rheon_solver.js", "rheon_solver_bg.wasm", "rheon_solver.d.ts",
     "rheon_solver_bg.wasm.d.ts", "native-reference.json",

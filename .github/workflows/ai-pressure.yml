@@ -32,7 +32,7 @@ jobs:
         persist-credentials: false
     - name: Prepare pinned runtime and real checkpoint
       run: |
-        rustup toolchain install 1.92.0 --profile minimal --component rustfmt --component clippy
+        rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
         python3 -m venv "$RUNNER_TEMP/ai-python"
         "$RUNNER_TEMP/ai-python/bin/pip" install --only-binary=:all: numpy==2.3.5
         mkdir -p .generated/ai-provider

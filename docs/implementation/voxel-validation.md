@@ -9,7 +9,7 @@ engineering accuracy for CAD, turbulent boundary layers or compressible gas.
 
 ## Run the studies
 
-Run these CPU commands from the repository root with Rust 1.92. The first
+Run these CPU commands from the repository root with Rust 1.99.1. The first
 includes the larger grids and can take tens of minutes. The second isolates
 local cut-wall stresses.
 

@@ -569,10 +569,10 @@ impl ProjectionAttempt {
                                 return Err("projection mixed failure observations absent");
                             }
                         }
-                        ProjectionFailureCode::HostQualification => {
-                            if self.qualification.is_some() {
-                                return Err("projection failed qualification has completed result");
-                            }
+                        ProjectionFailureCode::HostQualification
+                            if self.qualification.is_some() =>
+                        {
+                            return Err("projection failed qualification has completed result");
                         }
                         _ => {}
                     }

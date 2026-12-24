@@ -36,8 +36,8 @@ impl LabModalPressure {
             values
                 .try_reserve_exact(bytes.len() / 8)
                 .map_err(|_| ProviderRejection::Execution("model allocation"))?;
-            for v in bytes.chunks_exact(8) {
-                values.push(f64::from_le_bytes(v.try_into().unwrap()));
+            for v in bytes.as_chunks::<8>().0 {
+                values.push(f64::from_le_bytes(*v));
             }
             Ok(values)
         };

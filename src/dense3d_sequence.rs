@@ -275,13 +275,12 @@ impl<W: Write> Dense3dSequence<W> {
                 return Err(Dense3dError::Step(e));
             }
         };
-        if self.controls.is_some() {
+        if let Some(capture) = &mut self.controls {
             let after = self.simulation.state();
             let dt = report.carrier.step.dt;
             // Physics has committed. Retain its actual interval before any
             // late fixed-case metadata refusal, including a clipped dt. Such
             // refusal poisons output but must not erase accepted ownership.
-            let capture = self.controls.as_mut().expect("enabled capture");
             capture.intervals[capture.len] = Some(AcceptedControls {
                 start_frame: self.frames - 1,
                 start_time,

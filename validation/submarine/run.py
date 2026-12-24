@@ -109,7 +109,7 @@ def build_environment(out):
     # Remove ambient compiler/wrapper/feature overrides and credentials.
     allowed = ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "SYSTEMROOT")
     env = {key: os.environ[key] for key in allowed if key in os.environ}
-    env.update({"CARGO_TARGET_DIR": str(out / "target"), "CARGO_BUILD_JOBS": "1", "RUSTUP_TOOLCHAIN": "1.92.0"})
+    env.update({"CARGO_TARGET_DIR": str(out / "target"), "CARGO_BUILD_JOBS": "1", "RUSTUP_TOOLCHAIN": "1.99.1"})
     return env
 
 
@@ -153,7 +153,7 @@ def execute(args, repo, fixture_data, fixture_sha):
             c = command(argv, snapshot, out, label, env); manifest["commands"].append(c)
             oracle.require(c["returncode"] == 0, "native-build", label+" command failed; streams retained", "unavailable")
             if label == "rustc":
-                oracle.require(Path(c["stdout"]["path"]).read_text().startswith("rustc 1.92.0 "), "toolchain", "actual compiler is not pinned Rust 1.92.0", "unsupported")
+                oracle.require(Path(c["stdout"]["path"]).read_text().startswith("rustc 1.99.1 "), "toolchain", "actual compiler is not pinned Rust 1.99.1", "unsupported")
         executable = out / "target/release/examples/submarine_stokes"
         oracle.require(executable.is_file(), "native-build", "native executable missing", "unavailable")
         manifest["executable"] = {"path": str(executable), "sha256": oracle.digest(executable), "bytes": executable.stat().st_size}

@@ -327,8 +327,10 @@ fn mixed_domain_wraps_nonuniform_flow_and_publishes_only_accepted_exchange() {
         for (row, other) in s
             .view()
             .conservative
-            .chunks_exact(5)
-            .zip(shifted.view().conservative.chunks_exact(5))
+            .as_chunks::<5>()
+            .0
+            .iter()
+            .zip(shifted.view().conservative.as_chunks::<5>().0.iter())
         {
             for (x, state) in other.iter().enumerate() {
                 for (a, b) in state.iter().zip(row[(x + 2) % 5]) {

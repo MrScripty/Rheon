@@ -13,7 +13,7 @@ hardware qualification. The word “qualified” names this bounded build recipe
 ## Invocation
 
 Python 3.11 or later, Git, and the already provisioned trusted native Rust
-1.92.0 toolchain are required. Run after committing the intended source:
+1.99.1 toolchain are required. Run after committing the intended source:
 
 ```sh
 python3 tools/build_qualified_desktop.py \
@@ -71,7 +71,7 @@ Rustup home remain external state and can be updated by their owning tools.
 All other inherited environment variables are discarded. In particular,
 inherited Rust flags, encoded flags, compiler/linker wrappers, Cargo profile or
 target overrides, target directory, loader injection and preexisting Rheon stamps
-are not build inputs. The controlled environment selects Rust 1.92.0, desktop
+are not build inputs. The controlled environment selects Rust 1.99.1, desktop
 features, release profile, disabled default features, `--locked`, one Cargo job
 and no incremental compilation. HOME, TMPDIR and CARGO_TARGET_DIR point to fresh
 directories in the output. Neither binary is executed by the wrapper.

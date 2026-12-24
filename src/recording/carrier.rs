@@ -303,8 +303,10 @@ impl RecordedCarrier {
                 .map_err(|_| RecordingError::Limit("allocation"))?;
             values.extend(
                 p.data
-                    .chunks_exact(8)
-                    .map(|b| f64::from_le_bytes(b.try_into().unwrap())),
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|b| f64::from_le_bytes(*b)),
             );
             if values[0] != 0.0 {
                 return Err(RecordingError::Invalid("carrier pressure gauge"));
@@ -387,8 +389,10 @@ fn f32_values(field: &RecordedField) -> Result<Vec<f32>, RecordingError> {
     values.extend(
         field
             .data
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap())),
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b)),
     );
     Ok(values)
 }
