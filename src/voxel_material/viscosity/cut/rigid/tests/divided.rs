@@ -6,7 +6,8 @@ use crate::voxel_material::moving::fragments::Budget;
 fn plate(liquid_above: bool) -> (State, Fragments) {
     let grid = GridGeometry::new([8; 3], [H; 3], [0.; 3]).unwrap();
     let mesh = cuboid([0.25, 3.375 * H, 0.25], [0.75, 3.625 * H, 0.75]);
-    let cut = CutCellGeometry::from_fragmented_shell(&grid, &mesh, LIMIT).unwrap();
+    let cut =
+        CutCellGeometry::from_fragmented_shell(&grid, &mesh, Default::default(), LIMIT).unwrap();
     assert_eq!(cut.split_count(), 16);
     let fraction: [f64; 512] =
         std::array::from_fn(|i| if cut.has_split_cell(i) { 0.5 } else { 0. });

@@ -198,6 +198,33 @@ fn joined(section: &Section<'_>, bounds: Bounds) -> Result<bool> {
     Ok(false)
 }
 
+// How far beyond a face of the voxel a solid edge may end, in voxels.
+const REACH: f64 = 1. / 8.;
+
+/// Whether all fluid of a voxel meets a short way outside of one face.
+/// The fluid on both sides of a solid edge does so if the edge ends at that
+/// face or just beyond it. Look only through faces to `inner` voxels.
+pub(super) fn meets_outside(section: &Section<'_>, inner: [[bool; 2]; 3]) -> Result<bool> {
+    for (d, sides) in inner.into_iter().enumerate() {
+        for (side, inner) in sides.into_iter().enumerate() {
+            if !inner {
+                continue;
+            }
+            let mut bounds = Bounds::CELL;
+            if side == 0 {
+                bounds.lo[d] = -REACH;
+            } else {
+                bounds.hi[d] = 1. + REACH;
+            }
+            if Walls::collect(section, bounds)?.connected(bounds) || visible_edge(section, bounds)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// A common layout may also divide a cell that was connected at this
 /// pose. Each retained control must be connected in its own right.
 pub(super) fn check_part(section: &Section<'_>, bounds: Bounds, cell: usize) -> Result<()> {

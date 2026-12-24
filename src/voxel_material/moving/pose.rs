@@ -117,7 +117,7 @@ pub(super) fn advance(
     match span {
         Some(axis) => CutCellGeometry::from_periodic_prism(grid, &mesh, axis, remaining),
         None if cut.is_fragmented_shell() => {
-            CutCellGeometry::from_fragmented_shell(grid, &mesh, remaining)
+            CutCellGeometry::from_fragmented_shell(grid, &mesh, cut.crossed(), remaining)
         }
         None if cut.is_fragmented() => {
             CutCellGeometry::from_fragmented_prism(grid, &mesh, remaining)

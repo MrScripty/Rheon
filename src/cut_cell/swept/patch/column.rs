@@ -1,5 +1,6 @@
 use super::{Bounds, Invalid, Moment, Patch, Point, Result, SweptAperture, aperture};
 use crate::GridGeometry;
+use crate::cut_cell::OVERHANG;
 use std::array;
 
 pub(super) struct Column {
@@ -37,7 +38,8 @@ impl Column {
             hi: array::from_fn(|j| p[j] as f64 + hi[j]),
         };
         bounds.lo[d] = p[d] as f64 + at;
-        bounds.hi[d] = grid.counts()[d] as f64;
+        // Far enough to contain a solid that crosses the high end.
+        bounds.hi[d] = (grid.counts()[d] + 2 * OVERHANG) as f64;
         let mut center = array::from_fn(|j| 0.5 * (bounds.lo[j] + bounds.hi[j]));
         center[d] = bounds.lo[d];
         let width: Point = array::from_fn(|j| bounds.hi[j] - bounds.lo[j]);

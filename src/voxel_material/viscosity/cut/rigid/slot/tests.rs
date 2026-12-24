@@ -56,7 +56,8 @@ fn extruded<const N: usize>(ring: [[f64; 2]; N], cap: &[[usize; 3]]) -> State {
     }
     let mesh = CollisionMesh::new(vertices, triangles, MeshPolicy::TwoSidedSurface).unwrap();
     let grid = GridGeometry::new([8; 3], [H; 3], [0.; 3]).unwrap();
-    let cut = CutCellGeometry::from_fragmented_shell(&grid, &mesh, LIMIT).unwrap();
+    let cut =
+        CutCellGeometry::from_fragmented_shell(&grid, &mesh, Default::default(), LIMIT).unwrap();
     let material = MaterialProperties::new(2., MU).unwrap();
     State::new_with_solid(
         grid,

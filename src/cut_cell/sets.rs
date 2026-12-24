@@ -6,7 +6,7 @@
 mod cells;
 mod cover;
 use super::{
-    Axis, Budget, CollisionMesh, CutCellError as Error, CutCellGeometry, GridGeometry,
+    Axis, Budget, CollisionMesh, Crossed, CutCellError as Error, CutCellGeometry, GridGeometry,
     MAX_CUT_BODIES, MeshPolicy, ROUND, Scale, Sum, clipping, closed, coordinate, supports_counts,
 };
 use crate::mesh_collision::MeshCollisionError;
@@ -59,10 +59,19 @@ pub(super) struct Body {
 }
 
 impl Body {
+    fn crosses(&self, grid: &GridGeometry) -> bool {
+        let Bounds { lo, hi } = self.cover.outer;
+        (0..3).any(|d| lo[d] < 0. || hi[d] > grid.counts()[d] as f64)
+    }
+
     // Check each body against its own signed tetrahedral volume. A small
     // missing component must not hide in the tolerance of a larger body.
     // The coarse boxes can overlap. Only count a cell for its owner.
+    // Nothing is known about the part of a body inside the tank.
     pub(super) fn check_volume(&self, grid: &GridGeometry, volumes: &[f64]) -> Result<()> {
+        if self.crosses(grid) {
+            return Ok(());
+        }
         let lo = self.cover.outer.lo.map(|x| x.floor() as usize);
         let hi = self.cover.outer.hi.map(|x| x.ceil() as usize);
         let mut integral = Sum::default();
@@ -128,22 +137,23 @@ impl CutCellGeometry {
         meshes: &[&CollisionMesh],
         limit: usize,
     ) -> Result<Self> {
-        Self::body_set(grid, meshes, limit, false)
+        Self::body_set(grid, meshes, None, limit)
     }
 
     pub(crate) fn from_fragmented_bodies(
         grid: &GridGeometry,
         meshes: &[&CollisionMesh],
+        crossed: Crossed,
         limit: usize,
     ) -> Result<Self> {
-        Self::body_set(grid, meshes, limit, true)
+        Self::body_set(grid, meshes, Some(crossed), limit)
     }
 
     fn body_set(
         grid: &GridGeometry,
         meshes: &[&CollisionMesh],
+        split: Option<Crossed>,
         limit: usize,
-        split: bool,
     ) -> Result<Self> {
         if !supports_counts(grid) {
             return Err(Error::UnsupportedGrid);
@@ -155,12 +165,12 @@ impl CutCellGeometry {
             return Err(Error::InvalidShell);
         }
         if let [mesh] = meshes {
-            if split {
-                return Self::from_fragmented_shell(grid, mesh, limit);
+            if let Some(crossed) = split {
+                return Self::from_fragmented_shell(grid, mesh, crossed, limit);
             }
             return Self::from_closed_mesh(grid, mesh, limit);
         }
-        Self::assemble(grid, meshes, limit, split, |_| None::<fn(Point) -> Point>)
+        Self::assemble(grid, meshes, split, limit, |_| None::<fn(Point) -> Point>)
     }
 
     /// Rebuild a collection from prescribed rigid transforms. Fixed sources
@@ -183,8 +193,8 @@ impl CutCellGeometry {
         Self::assemble(
             self.geometry(),
             &sources[..self.body_count()],
+            self.is_fragmented_shell().then(|| self.crossed()),
             limit,
-            self.is_fragmented_shell(),
             transform,
         )
     }
@@ -192,14 +202,15 @@ impl CutCellGeometry {
     fn assemble<F>(
         grid: &GridGeometry,
         meshes: &[&CollisionMesh],
+        split: Option<Crossed>,
         limit: usize,
-        split: bool,
         mut transform: impl FnMut(usize) -> Option<F>,
     ) -> Result<Self>
     where
         F: Fn(Point) -> Point,
     {
         let scale = Scale::new(grid)?;
+        let crossed = split.unwrap_or_default();
         let nv = meshes.iter().map(|m| m.vertices().len()).sum::<usize>();
         let nt = meshes.iter().map(|m| m.triangles().len()).sum::<usize>();
         let size = CollisionMesh::surface_bytes(nv, nt).map_err(mapped)?;
@@ -228,7 +239,7 @@ impl CutCellGeometry {
                 lo: scale.lattice(lo),
                 hi: scale.lattice(hi),
             };
-            if (0..3).any(|d| bounds.lo[d] < 1. || bounds.hi[d] > (grid.counts()[d] - 1) as f64) {
+            if !super::clears(bounds.lo, bounds.hi, grid.counts(), crossed) {
                 return Err(Error::ExteriorClearance);
             }
             let mut cover = Cover::new(&mesh, &scale, bounds);
@@ -274,8 +285,8 @@ impl CutCellGeometry {
             base.checked_add(source.allocated_bytes())
                 .ok_or(Error::CapacityOverflow)?,
         )?;
-        let fragments = split.then(super::fragments::Source::outward_shell);
-        Self::rasterize(grid, source, bodies, None, fragments, budget, peak)
+        let fragments = split.map(|_| super::fragments::Source::outward_shell());
+        Self::rasterize(grid, source, bodies, None, fragments, crossed, budget, peak)
     }
 
     /// Number of independently admitted solids. Ordinary single-shell and
@@ -378,6 +389,7 @@ fn combined_source(bodies: &[Body], nv: usize, nt: usize) -> Result<CollisionMes
 pub(super) fn rasterize(
     bodies: &mut [Body],
     scale: &Scale,
+    domain: clipping::Domain,
     mut emit: impl FnMut(MeshPolicy, [usize; 3], clipping::Patch<'_>) -> Result<()>,
 ) -> Result<(f64, Point)> {
     let mut work = clipping::MAX_CLIPPED_PARTS;
@@ -390,8 +402,9 @@ pub(super) fn rasterize(
         for (m, q) in center.iter_mut().zip(body.center) {
             m.add(vol * q);
         }
-        clipping::rasterize(&body.mesh, scale, body.signed < 0., &mut work, |p, v| {
-            end += 1;
+        let reversed = body.signed < 0.;
+        clipping::rasterize(&body.mesh, scale, domain, reversed, &mut work, |p, v| {
+            end += usize::from(v.beyond.is_none());
             emit(body.mesh.policy(), p, v)
         })?;
         body.wall_end = end;

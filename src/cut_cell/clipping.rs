@@ -1,7 +1,7 @@
 //! Convex polygon clipping in lattice units. Every triangle is split into X
 //! slabs, Y strips, then Z cells. Only intersected ranges are visited.
-use super::{CutCellError, Scale, Sum, grid_incident};
-use crate::CollisionMesh;
+use super::{Crossed, CutCellError, Scale, Sum, grid_incident};
+use crate::{Axis, CollisionMesh};
 use std::array;
 
 type Point = [f64; 3];
@@ -18,6 +18,15 @@ pub(super) struct Patch<'a> {
     pub area: Point,
     pub covariance: [f64; 6],
     pub aligned: bool,
+    /// Set if the patch lies outside of the low end of this axis. The cell
+    /// is then the first one of the column that the patch projects on.
+    pub beyond: Option<Axis>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Domain {
+    pub counts: [usize; 3],
+    pub crossed: Crossed,
 }
 
 fn sub(a: Point, b: Point) -> Point {
@@ -37,11 +46,12 @@ fn dot(a: Point, b: Point) -> f64 {
 pub(super) fn integrate(
     mesh: &CollisionMesh,
     scale: &Scale,
+    domain: Domain,
     emit: impl FnMut([usize; 3], Patch<'_>) -> Result<()>,
 ) -> Result<(f64, Point)> {
     let (signed, center) = measure(mesh, scale)?;
     let mut work = MAX_CLIPPED_PARTS;
-    rasterize(mesh, scale, signed < 0., &mut work, emit)?;
+    rasterize(mesh, scale, domain, signed < 0., &mut work, emit)?;
     // The caller also needs the winding to clip temporary fluid controls.
     Ok((signed, center))
 }
@@ -80,6 +90,7 @@ pub(super) fn measure(mesh: &CollisionMesh, scale: &Scale) -> Result<(f64, Point
 pub(super) fn rasterize(
     mesh: &CollisionMesh,
     scale: &Scale,
+    domain: Domain,
     reversed: bool,
     work: &mut usize,
     mut emit: impl FnMut([usize; 3], Patch<'_>) -> Result<()>,
@@ -96,9 +107,19 @@ pub(super) fn rasterize(
             poly.push(p)?;
         }
         let normal = if reversed { n.map(|v| -v) } else { n };
-        poly.split(0, [0; 3], normal, work, &mut emit)?;
+        let place = Place {
+            cell: [0; 3],
+            beyond: None,
+        };
+        poly.split(0, place, normal, &domain, work, &mut emit)?;
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Place {
+    cell: [usize; 3],
+    beyond: Option<Axis>,
 }
 
 #[derive(Clone, Copy)]
@@ -163,8 +184,9 @@ impl Polygon {
     fn split(
         &self,
         d: usize,
-        mut cell: [usize; 3],
+        mut place: Place,
         normal: Point,
+        domain: &Domain,
         work: &mut usize,
         emit: &mut impl FnMut([usize; 3], Patch<'_>) -> Result<()>,
     ) -> Result<()> {
@@ -174,8 +196,8 @@ impl Polygon {
             low = low.min(p[d]);
             high = high.max(p[d]);
         }
-        let mut begin = low.floor() as usize;
-        let mut end = high.ceil() as usize;
+        let mut begin = low.floor() as i64;
+        let mut end = high.ceil() as i64;
         if begin == end {
             // Nonzero area on an integer plane belongs to the wet side.
             if normal[d] < 0.0 {
@@ -184,7 +206,21 @@ impl Polygon {
                 end += 1;
             }
         }
-        for k in begin..end {
+        if begin < 0 && domain.crossed[d][0] && place.beyond.is_none() {
+            *work = work
+                .checked_sub(1)
+                .ok_or(CutCellError::RasterizationLimit)?;
+            let mut piece = *self;
+            if high > 0. {
+                piece = piece.clip(d, 0., false)?;
+            }
+            let place = Place {
+                beyond: Some(Axis::ALL[d]),
+                ..place
+            };
+            piece.descend(d, place, normal, domain, work, emit)?;
+        }
+        for k in begin.max(0) as usize..end.clamp(0, domain.counts[d] as i64) as usize {
             *work = work
                 .checked_sub(1)
                 .ok_or(CutCellError::RasterizationLimit)?;
@@ -195,15 +231,30 @@ impl Polygon {
             if piece.len >= 3 && high > (k + 1) as f64 {
                 piece = piece.clip(d, (k + 1) as f64, false)?;
             }
-            if piece.len < 3 {
-                continue;
-            }
-            cell[d] = k;
-            if d < 2 {
-                piece.split(d + 1, cell, normal, work, emit)?;
-            } else if let Some(patch) = piece.measure(normal)? {
-                emit(cell, patch)?;
-            }
+            place.cell[d] = k;
+            piece.descend(d, place, normal, domain, work, emit)?;
+        }
+        Ok(())
+    }
+
+    fn descend(
+        &self,
+        d: usize,
+        place: Place,
+        normal: Point,
+        domain: &Domain,
+        work: &mut usize,
+        emit: &mut impl FnMut([usize; 3], Patch<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if self.len < 3 {
+            return Ok(());
+        }
+        if d < 2 {
+            return self.split(d + 1, place, normal, domain, work, emit);
+        }
+        if let Some(mut patch) = self.measure(normal)? {
+            patch.beyond = place.beyond;
+            emit(place.cell, patch)?;
         }
         Ok(())
     }
@@ -259,6 +310,7 @@ impl Polygon {
             area,
             covariance,
             aligned,
+            beyond: None,
         }))
     }
 }
