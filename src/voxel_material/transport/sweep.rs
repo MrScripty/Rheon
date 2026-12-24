@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     Axis, CutCellGeometry,
+    cut_cell::SLIVER,
     voxel_material::{
         MovingTransportReport,
         moving::{Walls, fragments::Budget},
@@ -34,6 +35,7 @@ pub(in crate::voxel_material) struct Sweep<'a> {
 /// Volume errors of a block of cells.
 #[derive(Default)]
 struct Closure {
+    changed: usize,
     scale: f64,
     absolute: f64,
     largest: f64,
@@ -153,6 +155,7 @@ impl TransportWorkspace {
         }
         let mut scale = 0.;
         let mut absolute = 0.;
+        let mut changed = 0;
         let mut residual = std::mem::take(&mut self.residual);
         let wet = [start, end].map(CutCellGeometry::fluid_volumes);
         let result = in_blocks(
@@ -170,6 +173,7 @@ impl TransportWorkspace {
                 let [before, after] = wet.map(|volumes| volumes[i] > 0.);
                 part.new_fluid += usize::from(!before && after);
                 part.new_dry += usize::from(before && !after);
+                part.changed += usize::from(change(i) != 0.);
                 Ok(())
             },
             |part| {
@@ -178,15 +182,18 @@ impl TransportWorkspace {
                 report.max_volume_error_m3 = report.max_volume_error_m3.max(part.largest);
                 report.new_fluid_cells += part.new_fluid;
                 report.new_dry_cells += part.new_dry;
+                changed += part.changed;
                 Ok(())
             },
         );
         self.residual = residual;
         result?;
         // The sealed root inherits the clipping error of the two poses.
-        // Volume errors are checked again against each transported phase.
+        // A voxel in either of them can hold the smallest volume instead of
+        // its own. The transport of each phase checks its volume again.
         let geometry = start.solid_volume_m3() + end.solid_volume_m3();
-        let budget = roundoff(256, scale + geometry)?;
+        let smallest = SLIVER * self.grid.cell_volume() * changed as f64;
+        let budget = roundoff(256, scale + geometry)? + smallest;
         if absolute > budget {
             return Err(Error::Balance {
                 stage: "swept volume closure",

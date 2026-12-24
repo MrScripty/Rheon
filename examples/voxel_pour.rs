@@ -224,10 +224,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             },
             |_| false,
         )?;
-        // Adjust the request and not the accepted step. After a halved step
-        // the next one then ends beyond the pose that failed. Repeating the
-        // halved step would end there again.
-        request = (request * if r.retries == 0 { 1.1 } else { 0.8 }).min(0.5 * h);
+        // Shorten the request only if every pose near its end failed.
+        request = if r.dt < 0.25 * limit {
+            0.5 * request
+        } else {
+            (1.1 * request).min(0.5 * h)
+        };
         steps += 1;
         let angle = tilt(r.time, end);
         let [jug, cup, spilled, air] = measure(tank.state(), angle).map(|v| 1e6 * v);

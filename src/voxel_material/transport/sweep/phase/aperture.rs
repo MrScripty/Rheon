@@ -116,6 +116,10 @@ impl<'a> Openings<'a> {
                     .phase(patch, front, cancel)?
             }
         };
+        if wet == 0. {
+            // The mean opening of a sliver can round to zero.
+            return Ok(None);
+        }
         if wet <= 0.
             || !wet.is_finite()
             || !minority.is_finite()

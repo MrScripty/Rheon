@@ -29,10 +29,12 @@ pub(in crate::voxel_material) fn distribute(
     })
 }
 
+/// Compare two measures of the same region. A sliver can round to zero in
+/// one of them only.
 fn closure(a: f64, b: f64, scale: f64) -> Result<()> {
     let actual = checked(a - b)?.abs();
     let budget = roundoff(65536, scale)?;
-    if actual > budget || (a == 0.) != (b == 0.) {
+    if actual > budget {
         return Err(Error::Balance {
             stage: "overlap geometry",
             actual,
@@ -154,7 +156,12 @@ impl Fragments {
         for k in 0..dest.parts {
             closure(sum[k], dest.volume_m3[k], scale)?;
             result[k] = if homogeneous[k] {
-                first[k].unwrap_or(0.)
+                // A sliver may have no overlap that is above rounding.
+                first[k].unwrap_or(if dest.volume_m3[k] > 0. {
+                    state.liquid_fraction()[cell]
+                } else {
+                    0.
+                })
             } else {
                 finite(water[k] / (water[k] + gas[k]))?
             };
@@ -205,10 +212,11 @@ impl Fragments {
             }
             let mut rate = 0.;
             let mut area = 0.;
+            let mut closed = 0.;
             let ids = [self.id(f.low), self.id(f.high)];
             for j in prior.geometry.face_candidates(f) {
                 let g = &prior.geometry.faces()[j];
-                if f.axis != g.axis || f.face != g.face || g.area_m2 == 0. {
+                if f.axis != g.axis || f.face != g.face {
                     continue;
                 }
                 let common = if self.geometry.is_shell() {
@@ -220,17 +228,27 @@ impl Fragments {
                 } else {
                     continue;
                 };
-                rate += common * prior.velocity[j];
-                area += common;
-            }
-            if area <= 0. {
-                return Err(Error::GeometryMismatch);
+                // Another partition may have closed a sliver of this opening.
+                if g.area_m2 == 0. {
+                    closed += common;
+                } else {
+                    rate += common * prior.velocity[j];
+                    area += common;
+                }
             }
             if self.geometry.is_shell() {
                 let h = self.geometry.geometry().spacing()[f.axis.index()];
-                closure(f.area_m2, area, self.geometry.geometry().cell_volume() / h)?;
+                closure(
+                    f.area_m2,
+                    area + closed,
+                    self.geometry.geometry().cell_volume() / h,
+                )?;
+            } else if area <= 0. {
+                return Err(Error::GeometryMismatch);
             }
-            self.velocity[i] = checked(rate / area)?;
+            if area > 0. {
+                self.velocity[i] = checked(rate / area)?;
+            }
         }
         Ok(())
     }
