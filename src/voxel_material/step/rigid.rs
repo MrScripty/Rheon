@@ -71,8 +71,15 @@ pub struct MovingCutStep {
 impl MovingCutStep {
     /// Duration to ask for next, at most `max_dt`. Keeps the flow of this
     /// step 10% below both Courant limits, so that few trials are rejected.
-    /// The motion of the bodies has a limit of its own.
+    /// The limit of the friction only depends on the geometry, so 2% are
+    /// enough. The motion of the bodies has a limit of its own.
     pub fn next_dt(&self, max_dt: f64) -> f64 {
+        let friction = self.viscosity.spectral_bound;
+        let max_dt = if friction * max_dt > 0.98 {
+            0.98 / friction
+        } else {
+            max_dt
+        };
         let used = (self.transport.volume_courant / 0.5).max(self.endpoint_courant);
         // Also holds for a fluid at rest.
         if used * max_dt <= 0.9 * self.dt {

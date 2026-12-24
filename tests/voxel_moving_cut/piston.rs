@@ -1,6 +1,7 @@
 //! Solids that divide the fluid into regions, each with an opening.
 use super::*;
 use rheon::voxel_material::CrossingBodies;
+use rheon::voxel_material::MaterialProperties;
 
 /// A slab across the whole duct, in cells along x.
 fn slab(lo: f64, hi: f64) -> CollisionMesh {
@@ -164,4 +165,30 @@ fn a_region_without_an_opening_is_refused() {
         let error = duct(open, meshes, [1.; 2]).err().unwrap();
         assert_eq!(error, Error::DisconnectedFluid);
     }
+}
+
+#[test]
+fn the_next_step_respects_the_friction_of_thick_oil() {
+    let mesh = box_mesh([3.2, 3.3, 3.4], [4.7, 4.6, 4.5]);
+    let oil = MaterialProperties::new(900., 50.).unwrap();
+    let mut tank = MovingCutTank::new_with_fragmented_bodies(
+        grid(),
+        MaterialPair::new(oil, oil),
+        &[1.; 512],
+        config(),
+        Physics::default(),
+        PressureBackend::Multigrid,
+        &[&mesh],
+    )
+    .unwrap();
+    let motion = |_| RigidWallVelocity {
+        translation_m_s: [0.01, 0., 0.],
+        ..REST
+    };
+    let first = tank.step_up_to(0.5, motion, |_| false).unwrap();
+    assert!(first.retries > 0, "friction does not limit this step");
+    let next = first.next_dt(0.5);
+    assert!(next > 0.9 * first.dt && next < 0.5);
+    let second = tank.step_up_to(next, motion, |_| false).unwrap();
+    assert_eq!((second.retries, second.dt), (0, next));
 }

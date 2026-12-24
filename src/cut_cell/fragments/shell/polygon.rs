@@ -53,6 +53,20 @@ impl Polygon {
         if self.empty() {
             return Ok(out);
         }
+        // Most boxes keep or drop the whole polygon. Repeated points still
+        // take the general path, which joins them.
+        let points = self.points();
+        if points.iter().all(|&p| (f64::MIN..0.).contains(&side(p))) {
+            return Ok(out);
+        }
+        let repeated = (0..self.len).any(|i| points[i] == points[(i + 1) % self.len]);
+        if !repeated
+            && points
+                .iter()
+                .all(|&p| (0. ..f64::INFINITY).contains(&side(p)))
+        {
+            return Ok(self);
+        }
         let mut a = self.vertices[self.len - 1];
         let mut sa = side(a);
         for &b in self.points() {

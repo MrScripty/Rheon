@@ -352,3 +352,83 @@ fn disjoint_shells_on_a_line_have_independent_local_measures() {
         );
     }
 }
+
+/// A bumpy ball with many facets in and around the voxel.
+fn bumpy(center: Point, radius: f64) -> CollisionMesh {
+    const N: usize = 12;
+    let turn = std::f64::consts::PI / N as f64;
+    let mut vertices = Vec::new();
+    for i in 1..N {
+        for j in 0..2 * N {
+            let (s, c) = (i as f64 * turn).sin_cos();
+            let (t, u) = (j as f64 * turn).sin_cos();
+            let r = radius * (1. + 0.05 * ((3 * i + 5 * j) % 7) as f64 / 7.);
+            vertices.push([
+                center[0] + r * s * u,
+                center[1] + r * s * t,
+                center[2] + r * c,
+            ]);
+        }
+    }
+    let [top, bottom] = [vertices.len(), vertices.len() + 1];
+    vertices.push([center[0], center[1], center[2] + radius]);
+    vertices.push([center[0], center[1], center[2] - radius]);
+    let at = |i: usize, j: usize| (i - 1) * 2 * N + j % (2 * N);
+    let mut faces = Vec::new();
+    for j in 0..2 * N {
+        faces.push([top, at(1, j), at(1, j + 1)]);
+        faces.push([bottom, at(N - 1, j + 1), at(N - 1, j)]);
+        for i in 1..N - 1 {
+            faces.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+            faces.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    mesh(&vertices, faces, MeshPolicy::TwoSidedSurface, false)
+}
+
+#[test]
+fn gathered_facets_measure_exactly_as_a_search_of_the_mesh() {
+    let mut patches = 0;
+    for (center, radius) in [([0.4, 0.5, 0.45], 0.4), ([0.1, -0.3, 0.7], 0.8)] {
+        let ball = bumpy(center, radius);
+        let gathered = section(&ball);
+        let mut searched = section(&ball);
+        searched.near = array::from_fn(|_| OnceCell::from(None));
+        for n in 0..216 {
+            let index = [n % 6, n / 6 % 6, n / 36];
+            let lo = index.map(|i| i as f64 / 8.);
+            let bounds = Bounds {
+                lo,
+                hi: array::from_fn(|d| (lo[d] + [0.125, 0.25, 0.375][(n + d) % 3]).min(1.)),
+            };
+            let both = [&gathered, &searched].map(|s| {
+                let mut measured = vec![s.volume(bounds).unwrap()];
+                for axis in Axis::ALL {
+                    let d = axis.index();
+                    for at in [bounds.lo[d], bounds.hi[d]] {
+                        measured.push(s.aperture(bounds, axis, at).unwrap());
+                    }
+                }
+                s.walls(bounds, |_, patch| {
+                    measured.push(patch);
+                    Ok(())
+                })
+                .unwrap();
+                measured
+                    .iter()
+                    .flat_map(|m| [m.value, m.moment[0], m.moment[1], m.moment[2]])
+                    .map(f64::to_bits)
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(both[0], both[1], "{bounds:?}");
+            patches += both[0].len() / 4 - 7;
+        }
+        assert!(
+            gathered
+                .near
+                .iter()
+                .all(|n| matches!(n.get(), Some(Some(_))))
+        );
+    }
+    assert!(patches > 500, "{patches}");
+}
