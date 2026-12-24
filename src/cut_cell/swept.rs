@@ -20,7 +20,7 @@ use super::{
 use super::{
     coordinate,
     fragments::SweptAperture,
-    sets::{Bounds, Cells, Cover, touched},
+    sets::{Bounds, Cells, Cover},
 };
 use crate::voxel_material::VoxelMaterialError as Error;
 use crate::voxel_material::ordered::{LoopError, in_order_by};
