@@ -197,32 +197,30 @@ impl FluxTree {
             // A solid that passes through a wall can cover the corner.
             let wet = |i: usize| connections.wet(i);
             let corner = grid.cell_unchecked(root);
-            let mut start = Some((corner, at)).filter(|_| wet(corner) && !visited[corner]);
-            if start.is_none() && sink.is_none() {
-                start = (0..grid.cell_len())
-                    .find(|&i| wet(i) && !visited[i])
-                    .map(|i| (i, at));
-            }
-            let mut any = false;
-            loop {
-                let Some((cell, at)) =
-                    start.or_else(|| outlets(grid, open).find(|&(i, _)| wet(i) && !visited[i]))
-                else {
+            let mut start = if wet(corner) && !visited[corner] {
+                Some((corner, at))
+            } else if sink.is_none() {
+                let mut all = 0..grid.cell_len();
+                all.find(|&i| wet(i) && !visited[i]).map(|i| (i, at))
+            } else {
+                None
+            };
+            while cells.len() < fluid_count {
+                // A closed tank has one region.
+                let next = start
+                    .take()
+                    .or_else(|| outlets(grid, open).find(|&(i, _)| wet(i) && !visited[i]));
+                let Some((cell, at)) = next else {
                     break;
                 };
                 let point = coordinate(grid, cell);
-                if !any {
+                if cells.is_empty() {
                     root = point;
-                    any = true;
                 }
-                start = None;
                 visited[cell] = true;
+                let first = cells.len();
                 cells.push(node(point, at));
-                let last = cells.len() - 1;
-                grow(&mut cells, &mut visited, last);
-                if cells.len() == fluid_count {
-                    break;
-                }
+                grow(&mut cells, &mut visited, first);
             }
         }
         if cells.len() != fluid_count {
