@@ -90,12 +90,12 @@ pub fn decode_voxel_cut_mesh(bytes: &[u8]) -> Result<CollisionMesh, RecordingErr
         .try_reserve_exact(m)
         .map_err(|_| RecordingError::Limit("cut mesh triangles"))?;
     let (xyz, indices) = bytes[MESH_HEADER..].split_at(n * 24);
-    for p in xyz.chunks_exact(24) {
+    for p in xyz.as_chunks::<24>().0 {
         vertices.push(std::array::from_fn(|d| {
             f64::from_le_bytes(p[8 * d..8 * d + 8].try_into().unwrap())
         }));
     }
-    for p in indices.chunks_exact(12) {
+    for p in indices.as_chunks::<12>().0 {
         triangles.push(std::array::from_fn(|d| {
             u32::from_le_bytes(p[4 * d..4 * d + 4].try_into().unwrap()) as usize
         }));

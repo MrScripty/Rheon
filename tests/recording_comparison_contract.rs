@@ -868,14 +868,18 @@ fn native_bits(s: &Selection, name: &str) -> Vec<u64> {
     if field.scalar_type == "f64" {
         field
             .data
-            .chunks_exact(8)
-            .map(|b| f64::from_le_bytes(b.try_into().unwrap()).to_bits())
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| f64::from_le_bytes(*b).to_bits())
             .collect()
     } else {
         field
             .data
-            .chunks_exact(4)
-            .map(|b| (f32::from_le_bytes(b.try_into().unwrap()) as f64).to_bits())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| (f32::from_le_bytes(*b) as f64).to_bits())
             .collect()
     }
 }

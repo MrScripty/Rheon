@@ -16,7 +16,7 @@ bounded first solver milestone, not the complete Rheon project.
 
 ## Build and run
 
-Rust 1.92.0 and the committed Cargo.lock are required. The numerical kernels use
+Rust 1.99.1 and the committed Cargo.lock are required. The numerical kernels use
 the standard library. PNG encoding uses image-rs `png` pinned to 0.18.1 with
 locked transitive dependencies (https://docs.rs/png/0.18.1/png/). The default
 `png-export` feature owns both image export and the CLI. Library consumers can

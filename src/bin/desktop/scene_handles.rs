@@ -514,7 +514,7 @@ impl SceneHandles {
                 Color32::from_rgb(140, 175, 255),
             ][h.axis];
             for l in h.lines {
-                painter.line_segment([l.a.pos, l.b.pos], Stroke::new(2.0, color));
+                painter.line_segment([l.a.pos, l.b.pos], Stroke::new(2.0_f32, color));
             }
             if let Some(p) = h.endpoint {
                 painter.circle_filled(p, 4.0, color);

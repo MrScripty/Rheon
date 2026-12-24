@@ -36,7 +36,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Install pinned Rust
-        run: rustup toolchain install 1.92.0 --profile minimal --no-self-update
+        run: rustup toolchain install 1.99.1 --profile minimal --no-self-update
       - name: Qualify fresh external records
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/aligned-strain-target

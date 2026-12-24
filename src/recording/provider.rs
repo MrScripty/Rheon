@@ -1359,7 +1359,7 @@ impl Decoder {
             return Err(RecordingError::Invalid("configured encoding"));
         }
         let mut data = Vec::with_capacity(text.len() / 2);
-        for pair in text.as_bytes().chunks_exact(2) {
+        for pair in text.as_bytes().as_chunks::<2>().0 {
             let digit = |v: u8| match v {
                 b'0'..=b'9' => Some(v - b'0'),
                 b'a'..=b'f' => Some(v - b'a' + 10),
@@ -1520,8 +1520,10 @@ fn f32_values(f: &RecordedField) -> Result<Vec<f32>, RecordingError> {
         .map_err(|_| RecordingError::Limit("allocation"))?;
     values.extend(
         f.data
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap())),
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b)),
     );
     Ok(values)
 }
@@ -1533,8 +1535,10 @@ fn f64_values(f: &RecordedField) -> Result<Vec<f64>, RecordingError> {
         .map_err(|_| RecordingError::Limit("allocation"))?;
     values.extend(
         f.data
-            .chunks_exact(8)
-            .map(|b| f64::from_le_bytes(b.try_into().unwrap())),
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| f64::from_le_bytes(*b)),
     );
     Ok(values)
 }

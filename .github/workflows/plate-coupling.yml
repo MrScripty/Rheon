@@ -32,7 +32,7 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Install pinned Rust
-        run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt --component clippy --no-self-update
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy --no-self-update
       - name: Build and verify real coupling
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/plate-target

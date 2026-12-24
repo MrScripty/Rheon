@@ -38,7 +38,7 @@ on larger dam grids. The piston and paddle use approximate motion on a fixed gri
 
 ## Run the desktop
 
-Install Rust through rustup; the repository selects Rust 1.92.0. From the repository root, with a working desktop graphics environment:
+Install Rust through rustup; the repository selects Rust 1.99.1. From the repository root, with a working desktop graphics environment:
 
 ```sh
 cargo run --locked --release --features desktop --bin rheon-desktop

@@ -430,7 +430,7 @@ impl Viewport {
                     rect,
                     lo,
                     hi,
-                    Stroke::new(1.6, Color32::from_rgb(245, 180, 65)),
+                    Stroke::new(1.6_f32, Color32::from_rgb(245, 180, 65)),
                 );
             }
             if inspecting {
@@ -439,7 +439,7 @@ impl Viewport {
                     rect,
                     [0.; 3],
                     [1.; 3],
-                    Stroke::new(1., Color32::from_rgb(48, 69, 91)),
+                    Stroke::new(1_f32, Color32::from_rgb(48, 69, 91)),
                 );
                 painter.text(
                     rect.left_top() + egui::vec2(12., 12.),
@@ -517,14 +517,14 @@ impl Viewport {
                 rect,
                 [p, 0.0, 0.0],
                 [p, 0.0, 1.0],
-                Stroke::new(1.0, Color32::from_rgb(39, 50, 64)),
+                Stroke::new(1.0_f32, Color32::from_rgb(39, 50, 64)),
             );
             self.line(
                 &painter,
                 rect,
                 [0.0, 0.0, p],
                 [1.0, 0.0, p],
-                Stroke::new(1.0, Color32::from_rgb(39, 50, 64)),
+                Stroke::new(1.0_f32, Color32::from_rgb(39, 50, 64)),
             );
         }
         let time = frame.as_ref().map_or(0.0, |f| f.time);
@@ -615,7 +615,7 @@ impl Viewport {
                         self.camera.project(center, rect),
                         self.camera.project(end, rect),
                     ) {
-                        painter.arrow(a, b - a, Stroke::new(2.0, color));
+                        painter.arrow(a, b - a, Stroke::new(2.0_f32, color));
                         painter.text(
                             b,
                             egui::Align2::LEFT_BOTTOM,
@@ -652,7 +652,7 @@ impl Viewport {
                             rect,
                             [x0, y0, z0],
                             [x1, y1, z1],
-                            Stroke::new(1.6, Color32::from_rgb(245, 180, 65)),
+                            Stroke::new(1.6_f32, Color32::from_rgb(245, 180, 65)),
                         );
                     }
                 }
@@ -684,7 +684,7 @@ impl Viewport {
                         rect,
                         a,
                         b,
-                        Stroke::new(1.0, Color32::from_rgb(245, 180, 65)),
+                        Stroke::new(1.0_f32, Color32::from_rgb(245, 180, 65)),
                     );
                 }
             }
@@ -711,14 +711,14 @@ impl Viewport {
             rect,
             [0.0; 3],
             [1.0; 3],
-            Stroke::new(1.2, Color32::from_rgb(83, 106, 130)),
+            Stroke::new(1.2_f32, Color32::from_rgb(83, 106, 130)),
         );
         for (end, color, label) in [
             ([1.15, 0.0, 0.0], Color32::from_rgb(239, 93, 99), "X"),
             ([0.0, 1.15, 0.0], Color32::from_rgb(105, 208, 131), "Y"),
             ([0.0, 0.0, 1.15], Color32::from_rgb(97, 159, 249), "Z"),
         ] {
-            self.line(&painter, rect, [0.0; 3], end, Stroke::new(2.0, color));
+            self.line(&painter, rect, [0.0; 3], end, Stroke::new(2.0_f32, color));
             if let Some((p, _)) = self.camera.project(end, rect) {
                 painter.text(
                     p,
@@ -756,7 +756,7 @@ impl Viewport {
                 rect,
                 lower,
                 upper,
-                Stroke::new(if worker.active { 2.3 } else { 1.0 }, color),
+                Stroke::new(if worker.active { 2.3 } else { 1.0_f32 }, color),
             );
             if let Some((pos, _)) = self.camera.project(upper, rect) {
                 painter.text(
@@ -932,11 +932,11 @@ impl Viewport {
         let size = text.size() + egui::vec2(14., 8.);
         let label = Rect::from_center_size(anchor + egui::vec2(side * size.x * 0.5, 0.), size);
         if rect.contains_rect(label) {
-            painter.line_segment([center, anchor], Stroke::new(1.5, accent));
+            painter.line_segment([center, anchor], Stroke::new(1.5_f32, accent));
             painter.rect_filled(label, 4., dark);
             painter.galley(label.min + egui::vec2(7., 4.), text, accent);
         }
-        painter.circle(center, 6., dark, Stroke::new(1.5, accent));
+        painter.circle(center, 6., dark, Stroke::new(1.5_f32, accent));
         painter.circle_filled(center, 2.5, accent);
     }
 
@@ -948,7 +948,7 @@ impl Viewport {
         offset: V3,
         tint: bool,
     ) {
-        let stroke = Stroke::new(1.0, Color32::from_rgb(245, 180, 65));
+        let stroke = Stroke::new(1.0_f32, Color32::from_rgb(245, 180, 65));
         if let Some(cut) = cut {
             let mesh = cut.source_mesh();
             let grid = cut.geometry();

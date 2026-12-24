@@ -58,13 +58,12 @@ pub(super) fn links(cut: &CutCellGeometry, mut visit: impl FnMut(usize, usize, u
         let areas = cut.open_areas(axis);
         let slab = n * stride;
         for row in 0..n.pow(3) / slab {
-            let mut hi = row * slab + stride;
-            let first = hi + row * stride;
+            let low = row * slab;
+            let first = low + stride + row * stride;
             for (j, &area) in areas[first..first + slab - stride].iter().enumerate() {
                 if area > 0. {
-                    visit(d, first + j, hi - stride, hi, area);
+                    visit(d, first + j, low + j, low + j + stride, area);
                 }
-                hi += 1;
             }
         }
         stride = slab;

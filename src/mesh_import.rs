@@ -576,7 +576,7 @@ fn gltf_mesh(path: &Path, bytes: &[u8]) -> Result<Geometry> {
                 if triangles.len() + indices.len() / 3 > MAX_TRIANGLES {
                     return Err(MeshImportError::Limit("expanded triangles"));
                 }
-                for t in indices.chunks_exact(3) {
+                for t in indices.as_chunks::<3>().0 {
                     if t.iter().any(|i| *i >= count) {
                         return Err(invalid("primitive index out of range"));
                     }

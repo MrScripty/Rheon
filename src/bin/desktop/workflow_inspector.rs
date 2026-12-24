@@ -568,9 +568,9 @@ impl WorkflowInspector {
                 let end = a - egui::vec2(0.0, NODE_SIZE.y * 0.5) * self.zoom;
                 painter.add(egui::Shape::line(
                     vec![start, outer, top, inner],
-                    egui::Stroke::new(1.0, color),
+                    egui::Stroke::new(1.0_f32, color),
                 ));
-                painter.arrow(inner, end - inner, egui::Stroke::new(1.0, color));
+                painter.arrow(inner, end - inner, egui::Stroke::new(1.0_f32, color));
                 painter.text(
                     outer + egui::vec2(4.0, -20.0),
                     egui::Align2::LEFT_CENTER,
@@ -579,7 +579,7 @@ impl WorkflowInspector {
                     color,
                 );
             } else {
-                painter.arrow(a, b - a, egui::Stroke::new(1.0, color));
+                painter.arrow(a, b - a, egui::Stroke::new(1.0_f32, color));
             }
             painter.circle_filled(a, 2.5, color);
             painter.circle_filled(b, 2.5, color);
@@ -639,7 +639,7 @@ impl WorkflowInspector {
                 painter.rect_stroke(
                     node_rect.expand(3.0),
                     3.0,
-                    egui::Stroke::new(2.0, ui.visuals().text_color()),
+                    egui::Stroke::new(2.0_f32, ui.visuals().text_color()),
                     egui::StrokeKind::Inside,
                 );
             }

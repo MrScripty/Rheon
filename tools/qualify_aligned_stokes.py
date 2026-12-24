@@ -58,8 +58,8 @@ def run(command, output, name, cwd=ROOT, env=None):
 def qualify(args):
     output = external_new_directory(args.output)
     rust_version = subprocess.check_output(['rustc', '--version'], text=True).strip()
-    if not rust_version.startswith('rustc 1.92.0 '):
-        raise ValueError('qualification requires pinned Rust 1.92.0')
+    if not rust_version.startswith('rustc 1.99.1 '):
+        raise ValueError('qualification requires pinned Rust 1.99.1')
     source = source_snapshot()
     if source['status'] and not args.allow_dirty:
         raise ValueError('qualification requires clean committed source')

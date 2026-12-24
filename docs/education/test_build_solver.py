@@ -150,7 +150,7 @@ class SolverPacket(unittest.TestCase):
         flow_native.chmod(0o755)
         self.receipt = {"schema": 1, "fixture": solver.FIXTURE, "wasm_bindgen_version": solver.WASM_BINDGEN,
                         "flow_fixture": solver.FLOW_FIXTURE, "contract_tests": 1,
-                        "rustc": "rustc 1.92.0 (fixture)", "target": "wasm32-unknown-unknown", "profile": "release",
+                        "rustc": "rustc 1.99.1 (fixture)", "target": "wasm32-unknown-unknown", "profile": "release",
                         "source_git_sha": "f"*40, "source_git_dirty": False,
                         "source_sha256": solver.source_hashes(self.repo),
                         "artifact_sha256": {n: solver.digest(self.packet/n) for n in solver.PUBLIC_ARTIFACTS},

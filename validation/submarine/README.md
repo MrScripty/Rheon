@@ -35,7 +35,7 @@ python3 validation/submarine/run.py --suite stokes --source FULL_40_DIGIT_COMMIT
   --native-contract-sha256 AGREED_FIXTURES_SHA256 --output /tmp/FRESH_SUBMARINE_RUN
 ```
 
-The runner archives the exact tracked source, builds with Rust 1.92.0,
+The runner archives the exact tracked source, builds with Rust 1.99.1,
 `cargo build --verbose --locked --release --no-default-features --example submarine_stokes`,
 then invokes the actual built executable for every selected fixture:
 
@@ -258,7 +258,7 @@ fixture copy, validator identities, exact case argv and actual output hashes.
 The origin envelope remains `rheon-submarine-i1-origin-v1` and now explicitly
 binds `record_schema` and `operator_profile`; an older envelope lacking these
 members cannot be relabeled as a capture of this revised contract.
-Ambient compiler flags/wrappers and credentials are removed; Rust 1.92.0 and one
+Ambient compiler flags/wrappers and credentials are removed; Rust 1.99.1 and one
 build job are selected explicitly. Native output is parsed only after successful
 execution; accepted data are never generated from expectations.
 

@@ -44,7 +44,7 @@ fn rows<const N: usize>(state: &State, col: &Column<N>) -> Vec<Row> {
     visit_terms(state, cut, wall, area, |dofs, stiffness, terms| {
         if terms[0].0 == Axis::X {
             let mut weights = [0.; 3];
-            for pair in dofs.chunks_exact(2) {
+            for pair in dofs.as_chunks::<2>().0 {
                 let i = col.faces.iter().position(|&f| f == pair[1].index).unwrap();
                 weights[i] += pair[0].coefficient + pair[1].coefficient;
             }

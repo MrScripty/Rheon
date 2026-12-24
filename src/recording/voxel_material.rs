@@ -348,7 +348,7 @@ impl VoxelMaterialMetadata {
             c.pressure.divergence_limit,
         ];
         let mut bytes = [0u8; CUT_BYTES];
-        for (chunk, value) in bytes[..80].chunks_exact_mut(8).zip(values) {
+        for (chunk, value) in bytes[..80].as_chunks_mut::<8>().0.iter_mut().zip(values) {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         bytes[80..88].copy_from_slice(&(c.pressure.max_iterations as u64).to_le_bytes());
@@ -363,7 +363,9 @@ impl VoxelMaterialMetadata {
         bytes[PERIODIC_BYTES..CAPILLARY_BYTES]
             .copy_from_slice(&self.surface_tension_n_m.to_le_bytes());
         for (chunk, angle) in bytes[CAPILLARY_BYTES..WETTING_BYTES]
-            .chunks_exact_mut(8)
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
             .zip(self.wall_contact_angles.0.into_iter().flatten())
         {
             chunk.copy_from_slice(&angle.unwrap_or(0.0).to_le_bytes());
@@ -381,7 +383,9 @@ impl VoxelMaterialMetadata {
                         .map(|t| t.unwrap_or(0.0)),
                 );
             for (chunk, value) in bytes[WETTING_BYTES..THERMAL_BYTES]
-                .chunks_exact_mut(8)
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
                 .zip(values)
             {
                 chunk.copy_from_slice(&value.to_le_bytes());
@@ -406,7 +410,9 @@ impl VoxelMaterialMetadata {
         }
         if !self.open_boundaries.is_empty() {
             for (slot, face) in bytes[SOLID_BYTES..OPEN_BYTES]
-                .chunks_exact_mut(OPEN_FACE_BYTES)
+                .as_chunks_mut::<OPEN_FACE_BYTES>()
+                .0
+                .iter_mut()
                 .zip(self.open_boundaries.0.into_iter().flatten())
             {
                 let Some(face) = face else {
@@ -420,7 +426,7 @@ impl VoxelMaterialMetadata {
                     } => (2, pressure_pa, inflow),
                 };
                 slot[0] = kind;
-                for (chunk, value) in slot[1..].chunks_exact_mut(8).zip([
+                for (chunk, value) in slot[1..].as_chunks_mut::<8>().0.iter_mut().zip([
                     value,
                     inflow.liquid_fraction,
                     inflow.temperature_kelvin,
@@ -609,7 +615,7 @@ impl VoxelMaterialMetadata {
         for (out, chunk) in bytes[..length]
             .iter_mut()
             .chain(&mut high)
-            .zip(text.as_bytes().chunks_exact(2))
+            .zip(text.as_bytes().as_chunks::<2>().0.iter())
         {
             let digit = |c| match c {
                 b'0'..=b'9' => Some(c - b'0'),
@@ -802,7 +808,9 @@ impl VoxelMaterialMetadata {
         let mut open_boundaries = OpenBoundaries::default();
         if length == OPEN_BYTES || length >= TWO_LIQUID_BYTES {
             for (slot, face) in bytes[SOLID_BYTES..OPEN_BYTES]
-                .chunks_exact(OPEN_FACE_BYTES)
+                .as_chunks::<OPEN_FACE_BYTES>()
+                .0
+                .iter()
                 .zip(open_boundaries.0.iter_mut().flatten())
             {
                 if slot[0] == 0 && slot.iter().all(|&byte| byte == 0) {
@@ -944,7 +952,7 @@ fn encode_motion(bytes: &mut [u8], motion: SolidMotion) {
         .into_iter()
         .enumerate()
         .fold(0, |bits, (d, active)| bits | (u8::from(active) << d));
-    for (chunk, value) in bytes[2..].chunks_exact_mut(8).zip(
+    for (chunk, value) in bytes[2..].as_chunks_mut::<8>().0.iter_mut().zip(
         motion
             .initial_velocity()
             .into_iter()
@@ -2337,8 +2345,10 @@ fn values(
         .map_err(|_| RecordingError::Limit("voxel decode allocation"))?;
     out.extend(
         f.data
-            .chunks_exact(8)
-            .map(|b| f64::from_le_bytes(b.try_into().unwrap())),
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| f64::from_le_bytes(*b)),
     );
     Ok(out)
 }

@@ -497,7 +497,7 @@ fn decode_sha256(value: &str) -> Result<[u8; 32], String> {
         return Err("Invalid package manifest SHA-256".into());
     }
     let mut bytes = [0; 32];
-    for (output, pair) in bytes.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+    for (output, pair) in bytes.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
         fn nibble(value: u8) -> Option<u8> {
             match value {
                 b'0'..=b'9' => Some(value - b'0'),

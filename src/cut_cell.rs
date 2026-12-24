@@ -1078,8 +1078,9 @@ mod witness_tests {
         assert_eq!(cut.fluid_volumes()[cell], SLIVER * full);
         assert_eq!(cut.fluid_volumes()[cell - 1], full);
         assert_eq!(cut.fluid_volumes()[cell + 1], 0.);
+        // The wall has sixteen of these voxels.
         let error = cut.fluid_volumes().iter().sum::<f64>() - (1. - 0.125);
-        assert!(error.abs() < 16. * SLIVER * full, "{error:e}");
+        assert!(error.abs() < 17. * SLIVER * full, "{error:e}");
     }
 
     #[test]

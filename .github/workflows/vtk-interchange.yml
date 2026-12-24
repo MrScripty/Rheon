@@ -44,7 +44,7 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Install repository Rust toolchain
-        run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
       - name: Install qualified independent VTK reader
         run: |
           python3 -m venv "$RUNNER_TEMP/vtk-reader"
