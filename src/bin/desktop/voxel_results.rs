@@ -292,7 +292,7 @@ fn load_plot(
     }
     painter.line_segment(
         [pos2(chart.left(), y(0.)), pos2(chart.right(), y(0.))],
-        Stroke::new(1., muted),
+        Stroke::new(1_f32, muted),
     );
     let mut left = chart.left();
     let mut path = Vec::with_capacity(2 * series.len());
@@ -309,7 +309,7 @@ fn load_plot(
         path.extend([pos2(left, y(value)), pos2(right, y(value))]);
         left = right;
     }
-    painter.add(egui::Shape::line(path, Stroke::new(1.8, accent)));
+    painter.add(egui::Shape::line(path, Stroke::new(1.8_f32, accent)));
     ui.small(format!(
         "{units}  ·  0–{end:.5e} s  ·  Click to select a step"
     ));

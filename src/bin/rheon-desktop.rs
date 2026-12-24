@@ -2549,12 +2549,9 @@ impl App {
             self.track = history.active_track.load(Ordering::Relaxed);
         }
         if self.playing {
-            loop {
-                let Ok((count, Some(next))) =
-                    history.view(self.track, self.timeline_step + 1, false)
-                else {
-                    break;
-                };
+            while let Ok((count, Some(next))) =
+                history.view(self.track, self.timeline_step + 1, false)
+            {
                 if self.timeline_step + 1 >= count || next.time > self.play_time {
                     break;
                 }
