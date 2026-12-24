@@ -175,6 +175,12 @@ impl Sweep<'_> {
             }
         }
         let residual = residual.total()?;
+        let entered = self.old.crossed() != <[[bool; 2]; 3]>::default();
+        if entered && self.state.open.has_pressure() {
+            // A solid that passes through a wall pushes fluid out of the
+            // opening or draws it in. This is no geometric error.
+            return Ok(0.);
+        }
         if residual.abs() > SMALLEST * grid.cell_volume() * changed as f64 {
             return Err(Error::InvalidSolidMotion);
         }
@@ -256,6 +262,7 @@ impl Sweep<'_> {
             && u[(d + 1) % 3] == 0.
             && u[(d + 2) % 3] == 0.
             && self.old.spanning_axis() != Some(Axis::ALL[d])
+            && self.old.crossed()[d] == [false; 2]
         {
             let shift = multiply(u[d], self.dt)?;
             // A displacement below clipping precision cannot resolve an
@@ -437,7 +444,11 @@ impl Sweep<'_> {
                 area = mean.min(full);
             }
         }
-        let mut speed = if old[i] > 0. {
+        // A solid that passes through a closed wall can uncover it.
+        let outer = !periodic.0[d]
+            && (n == 0 || n == count)
+            && self.state.open.0[d][usize::from(n != 0)].is_none();
+        let mut speed = if old[i] > 0. || outer {
             self.state.velocity[d][i]
         } else if let (Some(measure), Some(sweep)) = (opening, crosses) {
             let wall = self.wall.get(sweep.body(axis, i))?;

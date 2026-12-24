@@ -30,7 +30,8 @@ fn pipe(sides: usize, inner: f64, slope: f64) -> State {
     }
     let mesh = CollisionMesh::new(points, triangles, MeshPolicy::TwoSidedSurface).unwrap();
     let grid = GridGeometry::new([10; 3], [H; 3], [0.; 3]).unwrap();
-    let cut = CutCellGeometry::from_fragmented_shell(&grid, &mesh, LIMIT).unwrap();
+    let cut =
+        CutCellGeometry::from_fragmented_shell(&grid, &mesh, Default::default(), LIMIT).unwrap();
     let material = MaterialProperties::new(RHO, MU).unwrap();
     State::new_with_solid(
         grid,

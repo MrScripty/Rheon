@@ -42,7 +42,7 @@ pub use state::{MaterialPair, MaterialProperties, VoxelMaterialError, VoxelMater
 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
 pub use step::resident::{ChannelPlane, ResidentChannel, ResidentStep};
 pub use step::{
-    AdaptiveCutCells, AdaptiveStepReport, AlignedWallLoad, BackwardStep, BodyLoad,
+    AdaptiveCutCells, AdaptiveStepReport, AlignedWallLoad, BackwardStep, BodyLoad, CrossingBodies,
     CutPressureResponse, CutWallWork, ForcedCutReport, ForcedCutSimulation, FreeBody, FreeBodyStep,
     GeometricTank, MatchedPressure, MomentTransfer, MovingCutStep, MovingCutTank, NormalPressure,
     OpenMomentum, OpenSstSimulation, OscillatingInlet, RefinedCutCells, RefinedEnergy,

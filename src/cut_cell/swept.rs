@@ -14,7 +14,8 @@ mod runs;
 mod tests;
 
 use super::{
-    Axis, Budget, CutCellError as Invalid, CutCellGeometry, GridGeometry, ROUND, Scale, Sum,
+    Axis, Budget, Crossed, CutCellError as Invalid, CutCellGeometry, GridGeometry, OVERHANG, ROUND,
+    Scale, Sum,
 };
 use super::{
     coordinate,
@@ -39,24 +40,29 @@ type Moments = [Moment; 3];
 #[derive(Clone, Copy)]
 struct Patch {
     cell: [u16; 3],
-    owner: u16,
+    owner: u8,
+    /// One plus the axis if the patch lies outside of its low end.
+    beyond: u8,
     values: Moments,
 }
 
 impl Patch {
-    fn new(cell: Cell, owner: usize, values: Moments) -> Result<Self> {
-        if cell
-            .into_iter()
-            .chain([owner])
-            .any(|v| u16::try_from(v).is_err())
-        {
+    fn new(cell: Cell, beyond: Option<Axis>, owner: usize, values: Moments) -> Result<Self> {
+        let owner = u8::try_from(owner).map_err(|_| Invalid::CapacityOverflow)?;
+        if cell.into_iter().any(|v| u16::try_from(v).is_err()) {
             return Err(Invalid::CapacityOverflow.into());
         }
         Ok(Self {
             cell: cell.map(|x| x as u16),
-            owner: owner as u16,
+            owner,
+            beyond: beyond.map_or(0, |axis| 1 + axis.index() as u8),
             values,
         })
+    }
+
+    /// Whether the patch changes the opening along this axis.
+    fn counts_along(&self, d: usize) -> bool {
+        self.beyond == 0 || usize::from(self.beyond) == d + 1
     }
 
     fn coordinates(&self) -> Cell {
@@ -170,6 +176,30 @@ const MAX_VISITS: usize = 32_000_000;
 /// Mean opening, as a fraction of a voxel face, that stays closed if the
 /// face is closed at both ends of the interval.
 pub(crate) const BRIEF: f64 = 1e-6;
+
+/// Grid and outer walls that limit the path of a solid.
+#[derive(Clone, Copy)]
+struct Domain {
+    counts: Cell,
+    crossed: Crossed,
+}
+
+impl Domain {
+    fn new(cut: &CutCellGeometry) -> Self {
+        Self {
+            counts: cut.geometry().counts(),
+            crossed: cut.crossed(),
+        }
+    }
+
+    /// Whether a path stays inside of every wall that it may not cross.
+    fn holds(&self, d: usize, low: f64, high: f64) -> bool {
+        let far = OVERHANG as f64;
+        let n = self.counts[d] as f64;
+        let [a, b] = self.crossed[d];
+        low > if a { -far - 1. } else { 0. } && high < n + if b { far + 1. } else { 0. }
+    }
+}
 
 struct Work<'a> {
     remaining: usize,

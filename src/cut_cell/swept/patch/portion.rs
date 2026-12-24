@@ -2,14 +2,14 @@
 //! one precomputed travel bound across the two parts of a rotation.
 use super::super::raster::Envelope;
 use super::{
-    Body, Bounds, Column, CutCellGeometry, Invalid, Motion, Point, ROUND, Result, Sum, Triangle,
-    Work, array, harmonic,
+    Body, Bounds, Column, CutCellGeometry, Domain, Invalid, Motion, Point, ROUND, Result, Sum,
+    Triangle, Work, array, harmonic,
 };
 use crate::CollisionMesh;
 
 pub(super) struct Portion<'a> {
     mesh: &'a CollisionMesh,
-    shape: [usize; 3],
+    domain: Domain,
     path: &'a Motion,
     pub(super) start: f64,
     pub(super) span: f64,
@@ -24,7 +24,7 @@ pub(super) fn visit(
     let mut portion = |pose: &CutCellGeometry, path: &Motion, start, span| {
         emit(Portion {
             mesh: pose.body_source(owner).ok_or(Invalid::InvalidShell)?,
-            shape: pose.geometry().counts(),
+            domain: Domain::new(pose),
             path,
             start,
             span,
@@ -62,7 +62,7 @@ impl Portion<'_> {
                 // the interval if that clearance cannot be certified.
                 let lower = v.start[d] + end.min(0.) - arc;
                 let upper = v.start[d] + end.max(0.) + arc;
-                if lower <= 4. * ROUND || upper >= self.shape[d] as f64 - 4. * ROUND {
+                if !self.domain.holds(d, lower - 4. * ROUND, upper + 4. * ROUND) {
                     return Err(Invalid::ExteriorClearance.into());
                 }
                 *gap = gap.max(radius);
@@ -114,7 +114,7 @@ impl Portion<'_> {
                 vertices: points.map(|p| self.path.vertex(p)),
                 motion: self.path,
             };
-            let envelope = tri.envelope(self.shape)?;
+            let envelope = tri.envelope(self.domain)?;
             if envelope.touches(column.bounds) {
                 emit(tri, &envelope, work)?;
             }

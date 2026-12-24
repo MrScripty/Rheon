@@ -147,6 +147,7 @@ pub(super) fn integrate(
                             area,
                             covariance,
                             aligned,
+                            beyond: None,
                         },
                     )?;
                 }

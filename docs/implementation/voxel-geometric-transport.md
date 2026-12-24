@@ -105,7 +105,9 @@ if needed. A [free body](voxel-free-body.md) instead follows the fluid
 forces. The [live paddle](voxel-live.md#paddle) uses a rigid blade.
 
 This experimental path requires resolved watertight shells with at
-least a cell of clearance at exterior boundaries, up to four controls
+least a cell of clearance at exterior boundaries, except at walls that a
+solid [may pass through](voxel-wedge-entry.md#solids-that-pass-through-a-wall),
+up to four controls
 per voxel and up to 16 separated bodies. Use CPU or multigrid pressure.
 Periodic axes, surface tension on cuts, deforming objects and collisions
 are outside its scope. Unresolved poses can require grid refinement.

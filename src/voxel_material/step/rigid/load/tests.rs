@@ -58,7 +58,7 @@ fn tank(mesh: &CollisionMesh, n: u32) -> MovingCutTank {
         config,
         physics,
         PressureBackend::Multigrid,
-        |g, limit| CutCellGeometry::from_fragmented_bodies(g, &[mesh], limit),
+        |g, limit| CutCellGeometry::from_fragmented_bodies(g, &[mesh], Default::default(), limit),
     )
     .unwrap();
     tank.initialize_velocity(wall(CENTER), |_, _| 0.).unwrap();

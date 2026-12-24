@@ -265,10 +265,14 @@ impl FragmentGeometry {
         let column = pose.source.local(pose.cut.source_mesh(), &pose.scale, p)?;
         for axis in Axis::ALL {
             let d = axis.index();
-            if p[d] == 0 || p[d] + 1 == counts[d] {
-                return Err(Error::ExteriorClearance);
-            }
             for side in 0..=1 {
+                if p[d] + side == side * counts[d] {
+                    if !pose.cut.crossed()[d][side] {
+                        return Err(Error::ExteriorClearance);
+                    }
+                    // A closed wall of the tank.
+                    continue;
+                }
                 let mut face_point = p;
                 face_point[d] += side;
                 let face = self.grid.face_unchecked(axis, face_point);
