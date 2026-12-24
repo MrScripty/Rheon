@@ -63,6 +63,26 @@ fn octagon(tip: f64, reverse: bool) -> CollisionMesh {
 }
 
 #[test]
+fn fluid_meets_beyond_an_edge_that_ends_near_the_face() -> Result<()> {
+    // A plate through the voxel at x = 6 that ends at the given x.
+    let meets = |tip: f64, inner: bool| {
+        let ring = [[2.5, 4.4], [tip, 4.4], [tip, 4.6], [2.5, 4.6]];
+        let mesh = prism(&ring, [2.2, 7.8], false);
+        let section = Shell::new(&mesh, &scale())?.local([6, 4, 3])?;
+        meets_outside(&section, [[true, inner], [true; 2], [true; 2]])
+    };
+    for tip in [7., 7.01, 7.12] {
+        assert!(meets(tip, true)?, "{tip}");
+        assert!(!meets(tip, false)?, "{tip}");
+    }
+    // This plate is a wall for the voxel.
+    for tip in [7.13, 7.5, 8.] {
+        assert!(!meets(tip, true)?, "{tip}");
+    }
+    Ok(())
+}
+
+#[test]
 fn an_octagon_tip_changes_one_open_band_into_two_separate_wedges() -> Result<()> {
     for reverse in [false, true] {
         let at = |tip| {

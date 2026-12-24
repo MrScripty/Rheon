@@ -20,7 +20,7 @@ const THIN: f64 = 1. / 32.;
 const COARSE: f64 = 1. / 8.;
 // Largest total volume that a moving edge may have crossed. A plate through
 // the voxel needs at least 1/32 at the smallest width, so it never passes.
-const CROSSED: f64 = 1. / 256.;
+const CROSSED: f64 = 1. / 64.;
 
 #[derive(Clone, Copy, Default)]
 struct Node {
@@ -124,14 +124,11 @@ impl Tree<'_, '_> {
             self.n += 1;
         }
         // Only walls that almost touch justify an unproven box. After a
-        // possible crossing the fluid may be on the other side, so allow
-        // that in thin boxes along an edge and bound their total volume.
+        // possible crossing the fluid may be on the other side, so bound
+        // the total volume of those boxes.
         let nodes = &self.nodes[..self.n];
         let crossed = nodes.iter().filter(|n| n.crossed);
-        if nodes
-            .iter()
-            .any(|n| open(n, if n.crossed { THIN } else { COARSE }))
-            || crossed.map(|n| n.volume).sum::<f64>() > CROSSED
+        if nodes.iter().any(|n| open(n, COARSE)) || crossed.map(|n| n.volume).sum::<f64>() > CROSSED
         {
             return Err(Error::UnresolvedCell { cell });
         }
@@ -260,9 +257,7 @@ pub(in crate::cut_cell::fragments) fn choose(
     if count < 2 {
         // All fluid communicates at every pose. The boxes supplied that
         // proof, which the whole voxel alone does not have.
-        let mut whole = Partition::boxes([Bounds::CELL; MAX_BOXES], 1);
-        whole.assign(0, 0, false);
-        return Ok(whole);
+        return Ok(Partition::whole());
     }
     for (i, (part, node)) in part.iter().zip(&tree.nodes).enumerate().take(n) {
         result.assign(i, part.unwrap_or(0), node.proven);

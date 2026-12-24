@@ -71,6 +71,14 @@ impl<'a> Shell<'a> {
 }
 
 fn empty(bounds: Bounds) -> Result<bool> {
+    if (0..3).any(|d| bounds.lo[d] < 0. || bounds.hi[d] > 1.) {
+        return Err(Error::InsufficientPrecision);
+    }
+    degenerate(bounds)
+}
+
+/// As [empty] for a box that can reach outside of the voxel.
+fn degenerate(bounds: Bounds) -> Result<bool> {
     if bounds
         .lo
         .into_iter()
@@ -81,9 +89,6 @@ fn empty(bounds: Bounds) -> Result<bool> {
     }
     if (0..3).any(|d| bounds.hi[d] <= bounds.lo[d]) {
         return Ok(true);
-    }
-    if (0..3).any(|d| bounds.lo[d] < 0. || bounds.hi[d] > 1.) {
-        return Err(Error::InsufficientPrecision);
     }
     Ok(false)
 }
@@ -174,12 +179,13 @@ impl Section<'_> {
 
     /// Original mesh facets only, including real caps. Unit normals point
     /// out of the solid. Vertices and normals are in local lattice units.
+    /// The box can reach outside of the voxel.
     pub fn facets(
         &self,
         bounds: Bounds,
         mut emit: impl FnMut(Point, &[Point]) -> Result<()>,
     ) -> Result<()> {
-        if empty(bounds)? {
+        if degenerate(bounds)? {
             return Ok(());
         }
         self.visit(bounds, None, |triangle| {
