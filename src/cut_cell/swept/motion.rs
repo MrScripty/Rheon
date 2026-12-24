@@ -111,6 +111,9 @@ impl BodyMotion {
     }
 }
 
+/// Longest stretch of a path, in cells per axis, that one box covers.
+const STRETCH: f64 = 0.1;
+
 pub(super) struct Motion {
     pub scale: Scale,
     pub bounds: Bounds,
@@ -151,7 +154,44 @@ impl Motion {
     /// Cells that the solid can touch at any time during the motion.
     pub(super) fn touched(&self, old: &CutCellGeometry, limit: usize) -> Result<super::Cells> {
         let mesh = old.body_source(self.owner).ok_or(Invalid::InvalidShell)?;
-        Ok(super::touched(mesh, &self.scale, self.drift, limit)?)
+        // A box around a slanted path is wider than the path. Follow it in
+        // short stretches, so that a rotor does not seem to grow.
+        let travel = self.drift.lo.iter().chain(&self.drift.hi);
+        let travel = travel.fold(0., |m: f64, v| m.max(v.abs()));
+        let count = (travel / STRETCH).ceil().clamp(1., 8.);
+        let at = |v: Vertex, t: f64| -> Point {
+            let (s, c) = harmonic(self.angle * t);
+            array::from_fn(|d| v.start[d] + (self.shift[d] * t + v.sine[d] * s + v.versine[d] * c))
+        };
+        // The distance of a curved path from its chord, as in `new`.
+        let mut extra = Bounds {
+            lo: [0.; 3],
+            hi: [0.; 3],
+        };
+        let bend = 0.125 * (self.angle / count).powi(2);
+        for &x in mesh.vertices() {
+            let v = self.vertex(x);
+            for d in 0..3 {
+                extra.hi[d] = extra.hi[d].max(bend * v.sine[d].hypot(v.versine[d]));
+            }
+        }
+        extra.lo = extra.hi.map(|v| -v);
+        // Positions span the grid, so pad for rounding at that size.
+        let reach = self.bounds.padded(&self.scale);
+        for d in 0..3 {
+            extra.lo[d] -= self.bounds.lo[d] - reach.lo[d];
+            extra.hi[d] += reach.hi[d] - self.bounds.hi[d];
+        }
+        let paths = (0..count as usize).flat_map(|k| {
+            mesh.triangles().iter().map(move |t| {
+                t.map(|i| {
+                    let v = self.vertex(mesh.vertices()[i]);
+                    let [a, b] = [k, k + 1].map(|k| at(v, k as f64 / count));
+                    [a, sub(b, a)]
+                })
+            })
+        });
+        Ok(super::Cells::new(paths, extra, limit)?)
     }
 
     pub(super) fn new(
