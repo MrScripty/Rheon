@@ -67,30 +67,40 @@ times the half-width of the wedge at the level of still water.
 
 | Wetted voxels | 40° | 30° | 20° | 15° |
 | ---: | ---: | ---: | ---: | ---: |
-| 0 to 3 | 10.04 | 25.65 | 81.9 | 182.5 |
-| 3 to 6 | 6.06 | 15.01 | 40.8 | 88.9 |
-| 6 to 10 | 5.63 | 14.71 | 45.8 | 79.8 |
-| 10 to 13 | 5.63 | 14.06 | 43.6 | 96.1 |
-| 13 to 16 | 5.59 | 14.44 | 41.9 | 86.2 |
-| 16 to 19 | 5.62 | 14.44 | 42.6 | 83.8 |
-| 19 to 22 | 5.65 | 14.37 | 45.2 | 85.4 |
-| 22 to 26 | 5.76 | 14.84 | 44.1 | 92.0 |
+| 0 to 3 | 10.07 | 25.82 | 83.1 | 183.1 |
+| 3 to 6 | 6.00 | 15.07 | 40.6 | 88.5 |
+| 6 to 10 | 5.66 | 14.62 | 45.7 | 91.2 |
+| 10 to 13 | 5.63 | 14.01 | 43.6 | 89.9 |
+| 13 to 16 | 5.61 | 14.55 | 41.8 | 85.6 |
+| 16 to 19 | 5.62 | 14.43 | 42.8 | 83.9 |
+| 19 to 22 | 5.64 | 14.38 | 45.3 | 85.5 |
+| 22 to 26 | 5.75 | 14.83 | 44.2 | 91.7 |
 | Reference | 5.477 | 14.139 | 42.485 | 85.522 |
 
 These runs use 128 voxels per metre. Averaged over the second half, the forces
-are 3.2%, 2.5%, 2.5% and 1.9% too high. The finite tank adds to the force as
-the wetted part grows, and the air above the water is part of the simulation.
-Their shares were not measured. At 30° and 64 voxels per metre the second half
-is 3.3% too high.
+are 3.1%, 2.2%, 2.2% and 1.2% too high. At 30° and 64 voxels per metre the
+second half is 2.3% too high. The finite tank adds to the force as the wetted
+part grows, and the air above the water is part of the simulation. Their
+shares were not measured.
 
 - Until the wetted part spans about 5 voxels the force is up to twice too
   high.
 - The force of a single step scatters. In the second half its standard
-  deviation is 18% of the reference at 40° and 10% at 15°. Average over
-  several steps, or use the impulse. A single peak is not a design load.
+  deviation is 15% of the reference at 40° and 7 to 8% at the other angles.
+  Average over several steps, or use the impulse. A single peak is not a
+  design load.
 - The error of the water volume stayed below 1e-17 m³.
 - Gravity, spray, trapped air, a flexible hull and three-dimensional flow are
   not tested here.
 
-With 8 CPU threads on a busy machine the runs with 98,000 voxels took 160 to
-640 seconds.
+With 8 CPU threads on a busy machine the runs with 98,000 voxels took 60 to
+290 seconds.
+
+## Edges on grid planes
+
+Keep long edges that move along a grid plane slightly off that plane. With the
+upper corner of this wedge exactly on a plane, the run at 30° and 64 voxels per
+metre rejected 383 trial steps instead of 17 and needed twice as many steps.
+The fluid above and below such an edge meets only in the next voxel, so the
+solver has to use very short steps. The forces were the same within 1%. Moving
+the origin of the grid by a third of a voxel is enough.

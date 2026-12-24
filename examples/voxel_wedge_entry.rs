@@ -16,8 +16,9 @@ const HEIGHT: f64 = 1.5;
 const WATER: f64 = 1.;
 const LAYERS: u32 = 4;
 const SPEED: f64 = 4.;
-/// Half of the wedge at its top, and the part that gets wet.
-const CHINE: f64 = 0.25;
+/// Half of the wedge at its top, off the planes of the grid, and the part
+/// that gets wet.
+const CHINE: f64 = 0.2537;
 const WET: f64 = 0.2;
 const PARTS: usize = 8;
 
