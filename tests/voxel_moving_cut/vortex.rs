@@ -84,3 +84,17 @@ fn other_momentum_methods_are_refused() {
     let error = tank.set_momentum_transport(MomentumTransport::Centered);
     assert_eq!(error, Err(Error::InvalidSettings));
 }
+
+#[cfg(feature = "parallel")]
+#[test]
+fn limited_momentum_does_not_depend_on_the_thread_count() {
+    let run = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| kept_energy(24, MomentumTransport::LimitedLinear, 0.1).to_bits())
+    };
+    let serial = run(1);
+    assert!([2, 3].map(run).into_iter().all(|other| other == serial));
+}
