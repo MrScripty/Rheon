@@ -44,17 +44,20 @@ mixer, a piston rod or a gate. The rules are:
 - A crossed wall must be closed. It cannot be an opening.
 - Fluid is incompressible. A rod that moves further into the tank needs an
   opening somewhere else, or the step fails.
-- The fluid must stay in one connected region. A piston that seals a cylinder
-  splits it in two and is refused.
+- Solids can divide the fluid into separate regions, as a
+  [piston in a duct](voxel-piston.md) does. Each region needs a pressure
+  opening of its own.
 - In one row of voxels, only one solid can cut through the low wall partway
   across a voxel.
 
 The [tests](../../tests/voxel_moving_cut/through.rs) check the exact overlap of
 a box in three walls, the outflow caused by a rod in the lid and two shafts in
 different walls. A turning wedge between two end walls moves all layers of
-voxels alike to within 0.0004 m/s at a speed of 0.4 m/s. The remainder comes
+voxels alike to within 0.0004 m/s at a speed of 0.3 m/s. The remainder comes
 from the fit of the water surface and the samples of the wall friction next to
-the end walls, which have fewer neighbours.
+the end walls, which have fewer neighbours. At some speeds the fitted surface
+in the voxel at the tip switches between two orientations in one layer before
+the others. The water in that voxel then differs by about 10% between layers.
 
 ## Results
 
@@ -67,26 +70,28 @@ times the half-width of the wedge at the level of still water.
 
 | Wetted voxels | 40° | 30° | 20° | 15° |
 | ---: | ---: | ---: | ---: | ---: |
-| 0 to 3 | 10.07 | 25.82 | 83.1 | 183.1 |
-| 3 to 6 | 6.00 | 15.07 | 40.6 | 88.5 |
-| 6 to 10 | 5.66 | 14.62 | 45.7 | 91.2 |
-| 10 to 13 | 5.63 | 14.01 | 43.6 | 89.9 |
-| 13 to 16 | 5.61 | 14.55 | 41.8 | 85.6 |
-| 16 to 19 | 5.62 | 14.43 | 42.8 | 83.9 |
-| 19 to 22 | 5.64 | 14.38 | 45.3 | 85.5 |
-| 22 to 26 | 5.75 | 14.83 | 44.2 | 91.7 |
+| 0 to 3 | 10.15 | 25.55 | 81.7 | 181.9 |
+| 3 to 6 | 5.83 | 13.77 | 39.1 | 84.8 |
+| 6 to 10 | 5.64 | 14.31 | 41.5 | 79.9 |
+| 10 to 13 | 5.60 | 13.99 | 43.0 | 89.9 |
+| 13 to 16 | 5.57 | 14.24 | 41.0 | 85.1 |
+| 16 to 19 | 5.69 | 14.09 | 42.6 | 82.7 |
+| 19 to 22 | 5.71 | 14.13 | 44.2 | 84.8 |
+| 22 to 26 | 5.76 | 14.46 | 43.3 | 90.7 |
 | Reference | 5.477 | 14.139 | 42.485 | 85.522 |
 
 These runs use 128 voxels per metre. Averaged over the second half, the forces
-are 3.1%, 2.2%, 2.2% and 1.2% too high. At 30° and 64 voxels per metre the
-second half is 2.3% too high. The finite tank adds to the force as the wetted
+are 3% too high at 40° and within 0.4% at the other angles. Before the solver
+[kept the momentum in partly covered voxels](voxel-piston.md#momentum-in-partly-covered-voxels)
+they were 1 to 3% too high. At 30° and 64 voxels per metre the
+second half is 3% too high. The finite tank adds to the force as the wetted
 part grows, and the air above the water is part of the simulation. Their
 shares were not measured.
 
 - Until the wetted part spans about 5 voxels the force is up to twice too
   high.
 - The force of a single step scatters. In the second half its standard
-  deviation is 15% of the reference at 40° and 7 to 8% at the other angles.
+  deviation is 4 to 6% of the reference.
   Average over several steps, or use the impulse. A single peak is not a
   design load.
 - The error of the water volume stayed below 1e-17 m³.
@@ -97,6 +102,8 @@ With 8 CPU threads on a busy machine the runs with 98,000 voxels took 60 to
 290 seconds.
 
 ## Finer grid and edges on grid planes
+
+These runs predate the change to partly covered voxels.
 
 With 256 voxels per metre at 30° the force is within 2% of the reference while
 the wetted part spans 7 to 30 voxels, and 5% too high at the end. At 128 it is

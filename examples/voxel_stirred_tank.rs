@@ -192,13 +192,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     let start = Instant::now();
     let mut steps = 0;
+    // The solver accepts up to half a voxel. It often rejects a step that
+    // moves a thin blade by almost its thickness.
+    let travel = (0.35 * h).min(0.7 * thickness * INCH);
+    let longest = 2. * travel / (diameter * omega);
+    let mut request = longest;
     while end - tank.state().time() > 1e-9 {
         let t = tank.state().time();
-        // The solver accepts up to half a voxel. It often rejects a step
-        // that moves a thin blade by almost its thickness.
-        let travel = (0.35 * h).min(0.7 * thickness * INCH);
-        let limit = (2. * travel / (diameter * omega)).min(end - t);
+        let limit = request.min(end - t);
         let r = tank.step_bodies_up_to(limit, |_, _| motion, |_| false)?;
+        request = r.next_dt(longest);
         steps += 1;
         let load = tank.body_loads()[0];
         let [energy, swirl] = measure(tank.state(), density);

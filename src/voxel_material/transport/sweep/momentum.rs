@@ -31,6 +31,34 @@ fn dual_mass(state: &State, a: Axis, p: Point) -> f64 {
     0.5 * (mass(low) + mass(p))
 }
 
+/// Share of the fluid in a dual control that moves at the speed of its face.
+/// Behind a thin plate that covers part of the face, the flow slows down to
+/// the full width again. The fluid then carries the momentum of the flux
+/// through the opening, ρ α A h u, which also balances the pressure force
+/// α A on the opening. Without this a partly covered voxel leaks momentum.
+fn moving_share(state: &State, next: &State, a: Axis, p: Point) -> f64 {
+    let grid = state.geometry();
+    let n = grid.counts()[a.index()];
+    let index = grid.face_unchecked(a, p);
+    let mut opening = 0.;
+    let mut wet = 0.;
+    for s in [state, next] {
+        let Some(cut) = s.cut_cell_geometry() else {
+            return 1.;
+        };
+        opening += cut.open_areas(a)[index] * grid.spacing()[a.index()];
+        let volume = |q| s.wet_volume(grid.cell_unchecked(q));
+        wet += if !s.periodic.0[a.index()] && face_side(p[a.index()], n).is_some() {
+            volume(adjacent_cell(grid, a, p))
+        } else {
+            let mut low = p;
+            low[a.index()] = s.periodic.previous(a.index(), p[a.index()], n);
+            0.5 * (volume(low) + volume(p))
+        };
+    }
+    if opening < wet { opening / wet } else { 1. }
+}
+
 struct Dual<'a> {
     flux: MomentumFluxes<'a>,
     state: &'a State,
@@ -57,17 +85,18 @@ impl Dual<'_> {
         Ok(())
     }
 
-    // A negative denominator indicates an explicit donor. A positive
-    // denominator means that a small control exports its updated speed.
-    // Both updates are convex combinations of the original speed and
-    // incoming speeds. A zero marks a fixed face or a duplicate seam.
-    // Also return the mass error in kg.
+    // A control exports e = u + θ (u' - u). While at most half of its mass
+    // m flows out, θ is zero. Beyond that θ = 1 - m / (2 out), so that the
+    // part exported at the old speed stays at m / 2 and the scheme has no
+    // jump. The mass balance then gives u' = u + Σ in (u_in - u) / D with
+    // D = m - (1 - θ) out + in. Both speeds are convex combinations of the
+    // original and incoming ones. Returns D, θ and the mass error in kg.
     fn weights(
         &self,
         next: &State,
         p: Point,
         max_volume_error_m3: f64,
-    ) -> Result<(f64, f64), Error> {
+    ) -> Result<(f64, f64, f64), Error> {
         let old_mass = dual_mass(self.state, self.axis, p);
         let new_mass = dual_mass(next, self.axis, p);
         let mut incoming = 0.;
@@ -94,16 +123,16 @@ impl Dual<'_> {
                 budget,
             });
         }
-        let implicit = old_mass == 0. || new_mass == 0. || outgoing > 0.5 * old_mass;
-        let mass = if implicit {
-            old_mass + incoming
+        let moving = old_mass * moving_share(self.state, next, self.axis, p);
+        let (mass, implicit) = if outgoing > 0.5 * moving {
+            (0.5 * moving + incoming, 1. - 0.5 * moving / outgoing)
         } else {
-            old_mass - outgoing + incoming
+            (moving - outgoing + incoming, 0.)
         };
         if !mass.is_normal() || mass <= 0. {
             return Err(Error::ArithmeticFailure);
         }
-        Ok((if implicit { mass } else { -mass }, error))
+        Ok((mass, implicit, error))
     }
 
     fn update(
@@ -223,7 +252,7 @@ fn hand_over(next: &mut State, a: Axis, excess: &[Excess]) -> Result<f64, Error>
                 continue;
             };
             if next.interior_face(a, q) {
-                let mass = dual_mass(next, a, q);
+                let mass = dual_mass(next, a, q) * moving_share(next, next, a, q);
                 *slot = (next.geometry().face_unchecked(a, q), mass);
                 total += mass;
             }
@@ -298,9 +327,17 @@ impl TransportWorkspace {
                         return Ok(());
                     }
                     if state.face_active(a, p) || next.face_active(a, p) {
-                        let (value, error) = dual.weights(next, p, volume_error)?;
-                        *weight = value;
-                        *implicit |= value > 0.;
+                        // A negative weight marks an explicit donor. A
+                        // positive one is D / θ, which turns an update into
+                        // the exported speed. Zero marks a fixed face or a
+                        // duplicate seam.
+                        let (mass, theta, error) = dual.weights(next, p, volume_error)?;
+                        *weight = if theta > 0. {
+                            checked(mass / theta)?
+                        } else {
+                            -mass
+                        };
+                        *implicit |= theta > 0.;
                         *largest = largest.max(error);
                     } else if state.periodic.active_face(d, p[d], n) {
                         // A fixed internal velocity enters the neighboring
@@ -350,7 +387,7 @@ impl TransportWorkspace {
                     }
                 }
             }
-            // An explicit update reads only implicit and initial speeds.
+            // An explicit update reads only exported and initial speeds.
             in_order(
                 &mut values[..],
                 weights_len,
@@ -371,6 +408,40 @@ impl TransportWorkspace {
                 },
             )?;
             let values = &next.velocity[d];
+            // Speeds of the implicit controls themselves, by ascending face.
+            let mut updated: Vec<(usize, f64)> = Vec::new();
+            if implicit {
+                fold(
+                    weights_len,
+                    &mut cancel,
+                    Vec::new,
+                    |found, i| {
+                        if weights[i] > 0. {
+                            let p = position(dims, i);
+                            let (delta, _) = dual.received(i, p, initial, weights, values)?;
+                            let (mass, _, _) = dual.weights(next, p, volume_error)?;
+                            found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                            found.push((i, transported_speed(initial[i], delta, mass)?));
+                        }
+                        Ok(())
+                    },
+                    |found| {
+                        let more = found.len();
+                        updated
+                            .try_reserve(more)
+                            .map_err(|_| Error::AllocationFailed)?;
+                        updated.extend(found);
+                        Ok(())
+                    },
+                )?;
+            }
+            let end_speed = |i: usize, value: f64| -> Result<f64, Error> {
+                if weights[i] <= 0. {
+                    return Ok(value);
+                }
+                let k = updated.binary_search_by_key(&i, |&(i, _)| i);
+                Ok(updated[k.map_err(|_| Error::GeometryMismatch)?].1)
+            };
             let mut excess: Vec<Excess> = Vec::new();
             fold(
                 weights_len,
@@ -387,8 +458,8 @@ impl TransportWorkspace {
                     } else {
                         let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
                         let speed = sweep.momentum_wall.get(end.face_body(a, i))?.speed(d, x)?;
-                        let mass = dual_mass(next, a, p);
-                        (mass * (values[i] - speed), mass)
+                        let mass = dual_mass(next, a, p) * moving_share(state, next, a, p);
+                        (mass * (end_speed(i, values[i])? - speed), mass)
                     };
                     if checked(momentum)? != 0. {
                         found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
@@ -411,6 +482,7 @@ impl TransportWorkspace {
             )?;
             let used = memory.used;
             memory.charge(excess.capacity() * size_of::<Excess>())?;
+            memory.charge(updated.capacity() * size_of::<(usize, f64)>())?;
             memory.used = used;
             // A just-covered face participates up to the end of transport,
             // then becomes a closed sample for the endpoint operator.
@@ -421,10 +493,11 @@ impl TransportWorkspace {
                 &mut cancel,
                 || (),
                 |(), i, value, initial| {
-                    // Retain the actual donor speeds, including the solution
-                    // at implicit pressure half-cells, for the exchange ledger.
+                    // Retain the exported speeds, including those of
+                    // pressure half-cells, for the exchange ledger.
                     if weights[i] > 0. {
                         *initial = *value;
+                        *value = end_speed(i, *value)?;
                     }
                     let p = position(dims, i);
                     if !next.face_active(a, p) {

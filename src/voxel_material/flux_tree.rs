@@ -1,4 +1,4 @@
-use super::{VoxelMaterialError, check_limit, coordinate};
+use super::{OpenBoundaries, VoxelMaterialError, check_limit, coordinate};
 use crate::{Axis, CutCellGeometry, GridGeometry, solid_mask::SolidView};
 
 #[derive(Clone, Copy)]
@@ -11,6 +11,15 @@ impl Connections<'_> {
     fn full(self, grid: &GridGeometry, i: usize) -> bool {
         let full = |cut: &CutCellGeometry| cut.fluid_volumes()[i] == grid.cell_volume();
         !matches!(self.solid, SolidView::Cut(cut) if !full(cut)) && self.next.is_none_or(full)
+    }
+
+    /// Holds fluid at either end of the interval.
+    fn wet(self, i: usize) -> bool {
+        self.next.is_some_and(|cut| cut.fluid_volumes()[i] > 0.)
+            || match self.solid {
+                SolidView::Cut(cut) => cut.fluid_volumes()[i] > 0.,
+                _ => true,
+            }
     }
 
     fn blocked(self, axis: Axis, p: [usize; 3]) -> bool {
@@ -26,10 +35,13 @@ pub(super) struct FluxTreeCell {
     pub index: u32,
     pub axis: Axis,
     pub parent_high: bool,
+    /// Drains through an opening beside it instead of to a parent.
+    pub root: bool,
 }
 
 /// Each fluid cell drains to a parent discovered earlier in the traversal.
 /// Use open pressure as the sink if present, or close at the root residual.
+/// Every separate region of fluid needs an opening and a root of its own.
 pub(super) struct FluxTree {
     pub cells: Vec<FluxTreeCell>,
     pub root: [usize; 3],
@@ -48,7 +60,7 @@ impl FluxTree {
         grid: &GridGeometry,
         solid: SolidView<'_>,
         fluid_count: usize,
-        sink: Option<(Axis, usize)>,
+        open: OpenBoundaries,
         limit: usize,
     ) -> Result<Self, VoxelMaterialError> {
         Self::build(
@@ -56,7 +68,7 @@ impl FluxTree {
             Connections { solid, next: None },
             &[],
             fluid_count,
-            sink,
+            open,
             limit,
         )
     }
@@ -67,7 +79,7 @@ impl FluxTree {
         old: &CutCellGeometry,
         next: &CutCellGeometry,
         separated: &[usize],
-        sink: Option<(Axis, usize)>,
+        open: OpenBoundaries,
         limit: usize,
     ) -> Result<Self, VoxelMaterialError> {
         let count = old
@@ -85,7 +97,7 @@ impl FluxTree {
             },
             separated,
             count,
-            sink,
+            open,
             limit,
         )
     }
@@ -95,7 +107,7 @@ impl FluxTree {
         connections: Connections<'_>,
         separated: &[usize],
         fluid_count: usize,
-        sink: Option<(Axis, usize)>,
+        open: OpenBoundaries,
         limit: usize,
     ) -> Result<Self, VoxelMaterialError> {
         let solid = connections.solid;
@@ -119,29 +131,15 @@ impl FluxTree {
             cells.capacity() * size_of::<FluxTreeCell>() + visited.capacity(),
             limit,
         )?;
-        let mut root = [0; 3];
-        if let Some((axis, 1)) = sink {
-            root[axis.index()] = counts[axis.index()] - 1;
-        }
+        let sink = open.pressure_anchor();
         let outlet_span = match (solid, sink) {
             (SolidView::Cut(cut), Some(_)) => cut.spanning_axis().map(Axis::index),
             (SolidView::Step(_), Some(_)) => Some(Axis::Z.index()),
             _ => None,
         };
-        // A pressure outlet can absorb the residual of each plane separately.
-        // Keep a single connected tree when no outlet is available.
-        for k in 0..outlet_span.map_or(1, |s| counts[s]) {
-            let mut point = root;
-            if let Some(s) = outlet_span {
-                point[s] = k;
-            }
-            let index = grid.cell_unchecked(point);
-            visited[index] = true;
-            cells.push(FluxTreeCell {
-                index: index as u32,
-                axis: Axis::X,
-                parent_high: false,
-            });
+        let mut root = [0; 3];
+        if let Some((axis, 1)) = sink {
+            root[axis.index()] = counts[axis.index()] - 1;
         }
         let mut depth = 0;
         // A shortest path through a sliver can concentrate the rounding
@@ -150,28 +148,79 @@ impl FluxTree {
         // The second pass starts with every existing node as a source, so
         // summing the two depths bounds every path to the root.
         let full_first = matches!(solid, SolidView::Cut(_));
-        for full_only in [true, false] {
-            if (full_only && !full_first) || cells.len() == fluid_count {
-                continue;
+        let mut grow = |cells: &mut Vec<FluxTreeCell>, visited: &mut [bool], start: usize| {
+            let mut levels = 0;
+            for full_only in [true, false] {
+                if (full_only && !full_first) || cells.len() == fluid_count {
+                    continue;
+                }
+                let mut first = start;
+                while first < cells.len() {
+                    let level_end = cells.len();
+                    for i in first..level_end {
+                        append_children(
+                            grid,
+                            connections,
+                            visited,
+                            cells,
+                            i,
+                            full_only,
+                            outlet_span,
+                        );
+                    }
+                    if cells.len() > level_end {
+                        levels += 1;
+                    }
+                    first = level_end;
+                }
             }
-            let mut first = 0;
-            while first < cells.len() {
-                let level_end = cells.len();
-                for i in first..level_end {
-                    append_children(
-                        grid,
-                        connections,
-                        &mut visited,
-                        &mut cells,
-                        i,
-                        full_only,
-                        outlet_span,
-                    );
+            depth = depth.max(levels);
+        };
+        let node = |point, (axis, side): (Axis, usize)| FluxTreeCell {
+            index: grid.cell_unchecked(point) as u32,
+            axis,
+            parent_high: side == 1,
+            root: true,
+        };
+        let at = sink.unwrap_or((Axis::X, 0));
+        if let Some(s) = outlet_span {
+            // A pressure outlet can absorb the residual of each plane
+            // separately.
+            for k in 0..counts[s] {
+                let mut point = root;
+                point[s] = k;
+                visited[grid.cell_unchecked(point)] = true;
+                cells.push(node(point, at));
+            }
+            grow(&mut cells, &mut visited, 0);
+        } else {
+            // A solid that passes through a wall can cover the corner.
+            let wet = |i: usize| connections.wet(i);
+            let corner = grid.cell_unchecked(root);
+            let mut start = if wet(corner) && !visited[corner] {
+                Some((corner, at))
+            } else if sink.is_none() {
+                let mut all = 0..grid.cell_len();
+                all.find(|&i| wet(i) && !visited[i]).map(|i| (i, at))
+            } else {
+                None
+            };
+            while cells.len() < fluid_count {
+                // A closed tank has one region.
+                let next = start
+                    .take()
+                    .or_else(|| outlets(grid, open).find(|&(i, _)| wet(i) && !visited[i]));
+                let Some((cell, at)) = next else {
+                    break;
+                };
+                let point = coordinate(grid, cell);
+                if cells.is_empty() {
+                    root = point;
                 }
-                if cells.len() > level_end {
-                    depth += 1;
-                }
-                first = level_end;
+                visited[cell] = true;
+                let first = cells.len();
+                cells.push(node(point, at));
+                grow(&mut cells, &mut visited, first);
             }
         }
         if cells.len() != fluid_count {
@@ -188,6 +237,27 @@ impl FluxTree {
     pub fn allocated_bytes(&self) -> usize {
         self.cells.capacity() * size_of::<FluxTreeCell>()
     }
+}
+
+/// Cells next to an opening with a given pressure.
+fn outlets(
+    grid: &GridGeometry,
+    open: OpenBoundaries,
+) -> impl Iterator<Item = (usize, (Axis, usize))> + '_ {
+    let counts = grid.counts();
+    Axis::ALL
+        .into_iter()
+        .flat_map(|axis| [(axis, 0), (axis, 1)])
+        .filter(move |&(axis, side)| {
+            open.0[axis.index()][side].is_some_and(|f| f.pressure().is_some())
+        })
+        .flat_map(move |(axis, side)| {
+            let d = axis.index();
+            let k = side * (counts[d] - 1);
+            (0..grid.cell_len())
+                .filter(move |&i| coordinate(grid, i)[d] == k)
+                .map(move |i| (i, (axis, side)))
+        })
 }
 
 fn append_children(
@@ -224,6 +294,7 @@ fn append_children(
                     index: index as u32,
                     axis,
                     parent_high: !high,
+                    root: false,
                 });
             }
         }

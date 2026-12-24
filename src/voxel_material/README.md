@@ -75,7 +75,8 @@ with a rotor inside a tub and reports its torque and power. A
 power of paddles with measurements. A
 [wedge that hits water](../../docs/implementation/voxel-wedge-entry.md) checks
 slamming loads. It passes through two walls of the tank, as a shaft or a
-piston rod can.
+piston rod can. A [piston](../../docs/implementation/voxel-piston.md) fills its
+duct and pushes water through a slit.
 The default simulation and its recordings retain donor phase transport.
 
 In an empty tank with two free-slip ends, [exactly repeated planes](span.rs)
