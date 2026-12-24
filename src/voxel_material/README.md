@@ -144,14 +144,15 @@ Both wake examples accept `multigrid` and `cuda-mg` in the pressure argument.
 
 The [multigrid cycle](../pressure/multigrid.rs) sums face conductances and
 integrated residuals over successively coarser Cartesian aggregates. A pair of
-damped Jacobi sweeps surrounds the coarse corrections. Each coarse level is
-visited twice, so the iteration count barely grows with the grid. CUDA visits
-the levels of a small grid once, because there the many short kernels cost more
-than the iterations they save. Blocked faces contribute
-zero, pressure outlets add their half-cell diagonal, and periodic connections
-wrap across each level. The hierarchy is rebuilt from the current prepared
-operator for each nontrivial solve. The finest operator, full residual test
-and corrected face divergence test remain authoritative.
+damped Jacobi sweeps surrounds the coarse corrections. On the CPU the coarse
+levels relax the cells of a checkerboard in two colors. Each coarse level is
+visited twice, so the iteration count barely grows with the grid. CUDA uses
+Jacobi sweeps throughout. It visits the levels of a small grid once, because
+there the many short kernels cost more than the iterations they save. Blocked
+faces contribute zero, pressure outlets add their half-cell diagonal, and
+periodic connections wrap across each level. The hierarchy is rebuilt from the
+current prepared operator for each nontrivial solve. The finest operator, full
+residual test and corrected face divergence test remain authoritative.
 
 In a sealed Water/Air box, a fixed pressure origin deep in the water can
 leave large offsets in air. Rounding then hides small pressure differences

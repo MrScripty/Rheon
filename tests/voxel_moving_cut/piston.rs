@@ -192,3 +192,39 @@ fn the_next_step_respects_the_friction_of_thick_oil() {
     let second = tank.step_up_to(next, motion, |_| false).unwrap();
     assert_eq!((second.retries, second.dt), (0, next));
 }
+
+#[test]
+fn the_solver_leaves_a_margin_below_the_divergence_limit() {
+    // Only the divergence decides when the solver stops. The check of the
+    // corrected flow measures it again and may find a little more.
+    let mut config = config();
+    config.pressure = PressureSettings {
+        relative_residual: 1.,
+        absolute_residual: 1e9,
+        divergence_limit: 1e-4,
+        max_iterations: 500,
+    };
+    let mesh = box_mesh([3.2, 3.3, 3.4], [4.7, 4.6, 4.5]);
+    let mut tank = MovingCutTank::new_with_fragmented_bodies(
+        grid(),
+        MaterialPair::water_air(),
+        &[1.; 512],
+        config,
+        Physics::default(),
+        PressureBackend::Multigrid,
+        &[&mesh],
+    )
+    .unwrap();
+    for i in 0..20 {
+        let speed = 0.3 + 0.2 * (i as f64).sin();
+        let motion = |_| RigidWallVelocity {
+            translation_m_s: [speed, 0.1, 0.],
+            ..REST
+        };
+        let step = tank.step_up_to(0.01, motion, |_| false).unwrap();
+        assert_eq!(step.retries, 0, "step {i}");
+        let predicted = step.projection.pressure.predicted_divergence_max;
+        assert!(predicted <= 0.5e-4, "step {i}: {predicted:e}");
+        assert!(step.projection.actual_divergence_max <= 1e-4);
+    }
+}

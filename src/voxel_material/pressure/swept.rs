@@ -86,9 +86,14 @@ impl MaterialProjectionWorkspace {
             &mut self.divergence,
         )?;
         let geometry_residual_m3 = sweep.assemble_rhs(rates, &mut self.rhs, &mut cancelled)?;
-        let mut result =
-            self.pressure
-                .solve_rhs(&operator, state, &self.rhs, dt, settings, &mut cancelled);
+        let mut result = self.pressure.solve_rhs(
+            &operator,
+            state,
+            &self.rhs,
+            dt,
+            settings.with_margin(),
+            &mut cancelled,
+        );
         if let Err(Error::Pressure(PressureError::IncompatibleRhs {
             sum,
             rounding_budget,
@@ -102,9 +107,14 @@ impl MaterialProjectionWorkspace {
                 rounding_budget,
                 &mut cancelled,
             )?;
-            result =
-                self.pressure
-                    .solve_rhs(&operator, state, &self.rhs, dt, settings, &mut cancelled);
+            result = self.pressure.solve_rhs(
+                &operator,
+                state,
+                &self.rhs,
+                dt,
+                settings.with_margin(),
+                &mut cancelled,
+            );
         }
         let pressure = result.map_err(projection_error)?;
         let solved = self.pressure.pressure();
