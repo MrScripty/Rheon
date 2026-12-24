@@ -44,8 +44,9 @@ mixer, a piston rod or a gate. The rules are:
 - A crossed wall must be closed. It cannot be an opening.
 - Fluid is incompressible. A rod that moves further into the tank needs an
   opening somewhere else, or the step fails.
-- The fluid must stay in one connected region. A piston that seals a cylinder
-  splits it in two and is refused.
+- Solids can divide the fluid into separate regions, as a
+  [piston in a duct](voxel-piston.md) does. Each region needs a pressure
+  opening of its own.
 - In one row of voxels, only one solid can cut through the low wall partway
   across a voxel.
 

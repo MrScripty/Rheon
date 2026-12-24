@@ -68,6 +68,21 @@ pub struct MovingCutStep {
     pub cumulative_phase_errors_m3: [f64; 2],
 }
 
+impl MovingCutStep {
+    /// Duration to ask for next, at most `max_dt`. Keeps the flow of this
+    /// step 10% below both Courant limits, so that few trials are rejected.
+    /// The motion of the bodies has a limit of its own.
+    pub fn next_dt(&self, max_dt: f64) -> f64 {
+        let used = (self.transport.volume_courant / 0.5).max(self.endpoint_courant);
+        // Also holds for a fluid at rest.
+        if used * max_dt <= 0.9 * self.dt {
+            max_dt
+        } else {
+            0.9 * self.dt / used
+        }
+    }
+}
+
 /// Trial durations, as fractions of an interval, for a cut that cannot be
 /// resolved at some end poses.
 const POSES: [f64; 6] = [1., 0.5, 0.8, 0.35, 0.65, 0.25];
@@ -552,7 +567,7 @@ impl MovingCutTank {
     ///
     /// Do not pass the accepted duration of a retried step as the next
     /// `max_dt`. The steps would become shorter with every pose that
-    /// fails. Ask for the usual duration again.
+    /// fails. Ask for [MovingCutStep::next_dt].
     pub fn step_bodies_up_to(
         &mut self,
         max_dt: f64,

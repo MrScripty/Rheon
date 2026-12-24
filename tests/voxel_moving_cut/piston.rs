@@ -62,6 +62,10 @@ fn push(piston: &CollisionMesh, thickness: f64) {
         }
         let [water, _] = step.transport.phase_volumes;
         assert!((water - wet).abs() < 1e-12);
+        // The next step may move the water by 0.45 voxels.
+        let next = step.next_dt(1e3);
+        assert!((speed * next / H - 0.45).abs() < 1e-9, "{next}");
+        assert_eq!(step.next_dt(0.5 * next), 0.5 * next);
         let load = tank.body_loads()[0].total();
         impulse += load.force_n[0] * step.dt;
         // The pressure at the centres of the voxels stands for that at the
