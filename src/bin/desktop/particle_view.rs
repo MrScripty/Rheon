@@ -120,7 +120,7 @@ impl ParticleView {
             };
             painter.circle_filled(xy, 3.0, color(t));
             if self.selected.is_some_and(|(i, _)| i == id) {
-                painter.circle_stroke(xy, 6.0, Stroke::new(1.5, Color32::WHITE));
+                painter.circle_stroke(xy, 6.0, Stroke::new(1.5_f32, Color32::WHITE));
             }
             if self.arrows
                 && let Some((end, _)) = camera.project(
@@ -130,7 +130,7 @@ impl ParticleView {
                     rect,
                 )
             {
-                painter.arrow(xy, end - xy, Stroke::new(1.0, Color32::WHITE));
+                painter.arrow(xy, end - xy, Stroke::new(1.0_f32, Color32::WHITE));
             }
             if response.clicked()
                 && response
@@ -151,7 +151,7 @@ impl ParticleView {
                     if let (Some((a, _)), Some((b, _))) =
                         (camera.project(v(i), rect), camera.project(v(j), rect))
                     {
-                        painter.line_segment([a, b], Stroke::new(1.0, Color32::GRAY));
+                        painter.line_segment([a, b], Stroke::new(1.0_f32, Color32::GRAY));
                     }
                 }
             }

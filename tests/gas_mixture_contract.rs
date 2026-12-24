@@ -111,7 +111,7 @@ fn physical_diffusion_converges_to_periodic_fickian_decay() {
         assert!((view.diagnostics.totals[4] - initial[4]).abs() < initial[4] * 1e-12);
         let decay = (-diffusivity * TAU.powi(2) * target).exp();
         let mut error = 0.0;
-        for (x, partial) in view.partial_densities.chunks_exact(3).enumerate() {
+        for (x, partial) in view.partial_densities.as_chunks::<3>().0.iter().enumerate() {
             let position = (x as f64 + 0.5) * dx;
             let exact_mode = amplitude * cell_average * (TAU * position).cos() * decay;
             error += ((partial[0] - (0.5 + exact_mode)) / amplitude).powi(2);
@@ -257,7 +257,9 @@ fn periodic_species_advection_converges_and_preserves_three_masses() {
         let mut error = 0.0;
         for (x, (partial, state)) in view
             .partial_densities
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .zip(view.conservative)
             .enumerate()
         {
@@ -326,7 +328,7 @@ fn check_oblique_species_mode(diffusivity: f64) {
         .map(|d| velocity[d] * angle[d].sin() / spacing[d])
         .sum();
     let view = s.view();
-    for (idx, actual) in view.partial_densities.chunks_exact(3).enumerate() {
+    for (idx, actual) in view.partial_densities.as_chunks::<3>().0.iter().enumerate() {
         let [nx, ny, _] = counts.map(|n| n as usize);
         let theta = phase([idx % nx, idx / nx % ny, idx / (nx * ny)]);
         let mode = 0.2

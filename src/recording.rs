@@ -218,13 +218,17 @@ impl RecordedField {
         if (self.scalar_type == "f64"
             && self
                 .data
-                .chunks_exact(8)
-                .any(|b| !f64::from_le_bytes(b.try_into().unwrap()).is_finite()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .any(|b| !f64::from_le_bytes(*b).is_finite()))
             || (self.scalar_type == "f32"
                 && self
                     .data
-                    .chunks_exact(4)
-                    .any(|b| !f32::from_le_bytes(b.try_into().unwrap()).is_finite()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|b| !f32::from_le_bytes(*b).is_finite()))
         {
             return Err(RecordingError::Invalid("nonfinite field"));
         }

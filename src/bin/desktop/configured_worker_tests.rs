@@ -305,13 +305,17 @@ fn actual_paired_worker_records_full_and_correction_then_cold_rerun_preserves_or
                     let values: Vec<f64> = match actual.scalar_type.as_str() {
                         "f32" => actual
                             .data
-                            .chunks_exact(4)
-                            .map(|v| f64::from(f32::from_le_bytes(v.try_into().unwrap())))
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|v| f64::from(f32::from_le_bytes(*v)))
                             .collect(),
                         "f64" => actual
                             .data
-                            .chunks_exact(8)
-                            .map(|v| f64::from_le_bytes(v.try_into().unwrap()))
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|v| f64::from_le_bytes(*v))
                             .collect(),
                         other => panic!("Unexpected native field scalar {other}"),
                     };

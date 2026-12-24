@@ -52,7 +52,7 @@ fn a_uniform_tangential_current_does_not_delay_normal_discharge() {
     // 1/4 cell must drain its trailing mixed layer in one interval.
     let f: Vec<_> = (0..64).map(|i| [0., 0.25, 1., 1.][i % 4]).collect();
     let y = translate(&f, [0.25, 0.125, -0.0625]);
-    for row in y.chunks_exact(4) {
+    for row in y.as_chunks::<4>().0 {
         for (x, target) in row.iter().zip([0.25, 0., 1., 1.]) {
             assert!((x - target).abs() < 1e-12, "{row:?}");
         }

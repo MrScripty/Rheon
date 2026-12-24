@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Select existing pinned Rust toolchain
-        run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
       - name: Native small-fixture ownership and controls
         run: |
           cargo test --locked --no-default-features --test dense3d_controls_contract

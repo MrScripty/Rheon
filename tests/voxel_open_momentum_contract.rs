@@ -416,7 +416,7 @@ fn integrated_displacement_pressure_removes_only_the_initial_gas_impulse() {
     let area = H[1] * H[2];
     let initial_mass = area * H[0];
     let added_mass = 0.5 * (RHO - 1.) * area * mean * DT;
-    for row in flow.state().pressure().unwrap().chunks_exact(8) {
+    for row in flow.state().pressure().unwrap().as_chunks::<8>().0 {
         for (i, cells) in row.windows(2).enumerate() {
             let added = if i == 0 { added_mass } else { 0. };
             let expected = (initial_mass + added) * end - added * mean;

@@ -613,14 +613,14 @@ pub fn paint(
         for line in &object.lines {
             painter.line_segment(
                 [line.a.pos, line.b.pos],
-                Stroke::new(if is_selected { 1.35 } else { 0.8 }, color),
+                Stroke::new(if is_selected { 1.35 } else { 0.8_f32 }, color),
             );
         }
         if let Some(anchor) = object.anchor.filter(|p| rect.contains(p.pos)) {
             painter.circle_stroke(
                 anchor.pos,
                 if is_selected { 4.0 } else { 3.0 },
-                Stroke::new(1.0, color),
+                Stroke::new(1.0_f32, color),
             );
             if is_selected {
                 let mut job = egui::text::LayoutJob::simple(
@@ -652,7 +652,7 @@ pub fn paint(
         for line in &model.outline {
             painter.line_segment(
                 [line.a.pos, line.b.pos],
-                Stroke::new(1.35, Color32::from_rgb(230, 245, 255)),
+                Stroke::new(1.35_f32, Color32::from_rgb(230, 245, 255)),
             );
         }
     }

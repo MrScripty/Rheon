@@ -352,7 +352,7 @@ fn compound_rotation_balances_each_triangular_control_against_its_own_wall() {
             assert!((flux + d_v).abs() < 1e-10, "{id:?} {flux} {d_v}");
             assert!((p.liquid_fraction - A).abs() < 1e-10);
         }
-        assert!(parts.chunks_exact(2).any(|pair| {
+        assert!(parts.as_chunks::<2>().0.iter().any(|pair| {
             (pair[0].pressure_pa.unwrap() - pair[1].pressure_pa.unwrap()).abs() > 1e-8
         }));
     }

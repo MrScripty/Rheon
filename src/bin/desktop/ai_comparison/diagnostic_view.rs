@@ -407,7 +407,7 @@ fn slice(
                 painter.rect_stroke(
                     rect,
                     0.0,
-                    egui::Stroke::new(2.0, egui::Color32::YELLOW),
+                    egui::Stroke::new(2.0_f32, egui::Color32::YELLOW),
                     egui::StrokeKind::Inside,
                 );
             }

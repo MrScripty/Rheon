@@ -169,9 +169,9 @@ pub fn voxels(ui: &mut egui::Ui, display: Display<'_>, selected: &mut Option<usi
     let mut picked = None;
     for quad in &quads {
         let stroke = if *selected == Some(quad.index) {
-            Stroke::new(2.0, Color32::YELLOW)
+            Stroke::new(2.0_f32, Color32::YELLOW)
         } else {
-            Stroke::new(0.35, Color32::from_black_alpha(70))
+            Stroke::new(0.35_f32, Color32::from_black_alpha(70))
         };
         painter.add(egui::Shape::convex_polygon(
             quad.points.to_vec(),
@@ -198,7 +198,7 @@ pub fn voxels(ui: &mut egui::Ui, display: Display<'_>, selected: &mut Option<usi
                     camera.project(point(scene, a), rect),
                     camera.project(point(scene, b), rect),
                 ) {
-                    painter.line_segment([a, b], Stroke::new(0.8, Color32::GRAY));
+                    painter.line_segment([a, b], Stroke::new(0.8_f32, Color32::GRAY));
                 }
             }
         }

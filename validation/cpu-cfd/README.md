@@ -9,7 +9,7 @@ owns those subsequent gates.
 
 ## Run and reproduce
 
-Use repository Rust 1.92.0 and Python 3 (executed locally with 3.12.14):
+Use repository Rust 1.99.1 and Python 3 (executed locally with 3.12.14):
 
 ```sh
 cargo fmt --manifest-path validation/cpu-cfd/Cargo.toml --check

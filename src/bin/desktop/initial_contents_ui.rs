@@ -767,7 +767,7 @@ impl InitialContentsUi {
                     painter.add(egui::Shape::convex_polygon(
                         screen,
                         color,
-                        Stroke::new(0.5, Color32::from_gray(65)),
+                        Stroke::new(0.5_f32, Color32::from_gray(65)),
                     ));
                 }
             }
@@ -791,7 +791,7 @@ impl InitialContentsUi {
                     p[b] += self.brush.radius * angle.sin();
                     let current = project(p);
                     if let (Some(x), Some(y)) = (last, current) {
-                        painter.line_segment([x, y], Stroke::new(1.5, Color32::WHITE));
+                        painter.line_segment([x, y], Stroke::new(1.5_f32, Color32::WHITE));
                     }
                     last = current;
                 }
