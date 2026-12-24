@@ -332,6 +332,8 @@ pub(crate) struct TransportWorkspace {
     pub(super) interface_faces: Option<InterfaceFaces>,
     pub(super) gas_tag: Option<GasTag>,
     pub(super) flux_tree: Option<FluxTree>,
+    /// Correct the donor speeds of the sweep of a moving cut.
+    pub(super) limited_sweep: bool,
     pub(super) local: Option<subcycle::LocalTransport>,
     uncovered: Option<UncoveredOpenFaces>,
 }
@@ -458,6 +460,7 @@ impl TransportWorkspace {
             interface_faces: None,
             gas_tag: None,
             flux_tree: None,
+            limited_sweep: false,
             local: None,
             uncovered: None,
         })

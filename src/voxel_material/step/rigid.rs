@@ -145,6 +145,20 @@ impl MovingCutTank {
         })
     }
 
+    /// Choose how momentum is carried through the fluid.
+    /// [MomentumTransport::LimitedLinear] keeps jets, wakes and vortices much
+    /// sharper than the default [MomentumTransport::DonorCell]. It falls back
+    /// to the latter at extrema, next to walls and at a water surface. Other
+    /// methods are not available for moving solids.
+    pub fn set_momentum_transport(&mut self, method: MomentumTransport) -> Result<(), Error> {
+        self.sim.transport.limited_sweep = match method {
+            MomentumTransport::DonorCell => false,
+            MomentumTransport::LimitedLinear => true,
+            _ => return Err(Error::InvalidSettings),
+        };
+        Ok(())
+    }
+
     /// Assemble the bulk viscosity on the first visible GPU. The host adds
     /// the friction of every wall. The device limit covers the pressure and
     /// viscosity arrays together. Failure keeps the current backend.
