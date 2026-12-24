@@ -9,7 +9,7 @@ mod tests;
 use super::{Axis, Bounds, CollisionMesh, Error, Point, Result, Scale, integral::Integral};
 use crate::cut_cell::{ROUND, Sum, clipping};
 use polygon::Polygon;
-use std::array;
+use std::{array, cell::OnceCell};
 
 pub(super) struct Shell<'a> {
     mesh: &'a CollisionMesh,
@@ -22,7 +22,23 @@ pub(super) struct Section<'a> {
     scale: Scale,
     sign: f64,
     cell: Point,
+    /// Facets above the voxel along each axis, and those that meet it. The
+    /// search for a division asks for hundreds of small boxes.
+    near: [OnceCell<Option<Vec<Near>>>; 4],
 }
+
+/// A facet in local lattice units with its bounds.
+struct Near {
+    triangle: [Point; 3],
+    bounds: Bounds,
+}
+
+/// A voxel that meets more facets searches the mesh for every box.
+const MAX_NEAR: usize = 1024;
+
+/// Integration axis, start and direction of a column that reaches from a
+/// box to the end of the mesh.
+type Ray = Option<(usize, f64, f64)>;
 
 fn copy_scale(scale: &Scale) -> Scale {
     Scale {
@@ -66,6 +82,7 @@ impl<'a> Shell<'a> {
             scale: copy_scale(&self.scale),
             sign: self.sign,
             cell: p.map(|i| i as f64),
+            near: Default::default(),
         })
     }
 }
@@ -122,7 +139,7 @@ impl Section<'_> {
             hi: array::from_fn(|d| start[d].max(end[d]) + pad[d]),
         };
         let mut clear = true;
-        self.visit(bounds, None, |tri| {
+        self.search(bounds, None, |tri| {
             if clear {
                 let n = normal(tri);
                 let side = |p: Point| (0..3).map(|d| (p[d] - tri[0][d]) * n[d]).sum::<f64>();
@@ -134,12 +151,77 @@ impl Section<'_> {
         Ok(clear)
     }
 
-    // Extend only the integration axis to the end of the mesh. A triangle
-    // outside the clipped cell can still bound the solid within the cell.
+    /// Visit every facet that meets a box, in the order of the mesh tree.
+    /// The caller clips them, so others may be among them.
     fn visit(
         &self,
         bounds: Bounds,
-        ray: Option<(usize, f64, f64)>,
+        ray: Ray,
+        mut emit: impl FnMut([Point; 3]) -> Result<()>,
+    ) -> Result<()> {
+        let Some(near) = self.near(bounds, ray)? else {
+            return self.search(bounds, ray, emit);
+        };
+        let mut lo = bounds.lo;
+        let mut hi = bounds.hi;
+        if let Some((d, at, _)) = ray {
+            lo[d] = at;
+            hi[d] = f64::INFINITY;
+        }
+        for facet in near {
+            let apart = (0..3)
+                .any(|d| facet.bounds.hi[d] < lo[d] - ROUND || facet.bounds.lo[d] > hi[d] + ROUND);
+            if !apart {
+                emit(facet.triangle)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The facets that a box in this voxel can meet, gathered once.
+    fn near(&self, bounds: Bounds, ray: Ray) -> Result<Option<&[Near]>> {
+        let inside = |v: f64| (0. ..=1.).contains(&v);
+        let (slot, column) = match ray {
+            None => (3, None),
+            Some((d, at, direction)) if direction > 0. && inside(at) => (d, Some((d, 0., 1.))),
+            Some(_) => return Ok(None),
+        };
+        if !bounds.lo.into_iter().chain(bounds.hi).all(inside) {
+            return Ok(None);
+        }
+        if let Some(near) = self.near[slot].get() {
+            return Ok(near.as_deref());
+        }
+        let mut found = Some(Vec::new());
+        self.search(Bounds::CELL, column, |triangle| {
+            if let Some(list) = &mut found {
+                if list.len() == MAX_NEAR {
+                    found = None;
+                    return Ok(());
+                }
+                list.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                let limit = |d: usize, pick: fn(f64, f64) -> f64| {
+                    pick(pick(triangle[0][d], triangle[1][d]), triangle[2][d])
+                };
+                list.push(Near {
+                    triangle,
+                    bounds: Bounds {
+                        lo: array::from_fn(|d| limit(d, f64::min)),
+                        hi: array::from_fn(|d| limit(d, f64::max)),
+                    },
+                });
+            }
+            Ok(())
+        })?;
+        Ok(self.near[slot].get_or_init(|| found).as_deref())
+    }
+
+    // Extend only the integration axis to the end of the mesh. A triangle
+    // outside the clipped cell can still bound the solid within the cell.
+    fn search(
+        &self,
+        bounds: Bounds,
+        ray: Ray,
         mut emit: impl FnMut([Point; 3]) -> Result<()>,
     ) -> Result<()> {
         let mut lo = self
