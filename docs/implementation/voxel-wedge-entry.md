@@ -96,11 +96,16 @@ shares were not measured.
 With 8 CPU threads on a busy machine the runs with 98,000 voxels took 60 to
 290 seconds.
 
-## Edges on grid planes
+## Finer grid and edges on grid planes
 
-Keep long edges that move along a grid plane slightly off that plane. With the
-upper corner of this wedge exactly on a plane, the run at 30° and 64 voxels per
-metre rejected 383 trial steps instead of 17 and needed twice as many steps.
-The fluid above and below such an edge meets only in the next voxel, so the
-solver has to use very short steps. The forces were the same within 1%. Moving
-the origin of the grid by a third of a voxel is enough.
+With 256 voxels per metre at 30° the force is within 2% of the reference while
+the wetted part spans 7 to 30 voxels, and 5% too high at the end. At 128 it is
+also 5% too high at the end, so that part does not come from the grid. The
+finite tank is the likely cause.
+
+This run places the upper corner of the wedge exactly on a grid plane. The
+fluid above and below such an edge meets only in the next voxel. The solver
+used to reject most steps there, 383 trials at 64 voxels per metre, and the run
+at 256 stopped with an error. The [rules for edges](voxel-slivers.md) resolve
+this case. The example still keeps the corner off the grid planes, which gives
+forces within 1% of these.

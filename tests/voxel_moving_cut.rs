@@ -8,6 +8,8 @@ mod channel;
 mod clearance;
 #[path = "voxel_moving_cut/crossing.rs"]
 mod crossing;
+#[path = "voxel_moving_cut/edges.rs"]
+mod edges;
 #[path = "voxel_moving_cut/fill.rs"]
 mod fill;
 #[path = "voxel_moving_cut/jet.rs"]

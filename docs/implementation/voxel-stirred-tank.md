@@ -65,5 +65,7 @@ The close match at 48 voxels is therefore partly luck. Expect errors of 10 to
 With 8 CPU threads and the pressure and viscosity on a shared RTX 5090 Laptop,
 the run at 96 voxels took 1240 steps and 117 minutes. Trial steps are often
 rejected, at 96 voxels about once per accepted step. In a trace at 48 voxels
-57% of the rejections came from a blade edge close to a voxel face, and the
-rest from the limit on the distance that fluid may travel in a step.
+57% of the rejections came from blade edges that pass through a voxel, and the
+rest from the limit on the distance that fluid may travel in a step. Later
+[rules for edges](voxel-slivers.md) reduced the rejections there from 54 to 19
+over 0.75 turns, and the steps from 184 to 165. The table above predates them.

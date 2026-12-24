@@ -45,6 +45,13 @@ impl Partition {
         }
     }
 
+    /// The entire voxel as one pocket, without a proof for its box alone.
+    pub(super) fn whole() -> Self {
+        let mut whole = Self::boxes([Bounds::CELL; MAX_BOXES], 1);
+        whole.assign(0, 0, false);
+        whole
+    }
+
     /// Boxes to be assigned to pockets.
     pub(super) fn boxes(boxes: [Bounds; MAX_BOXES], count: usize) -> Self {
         Self::separate(boxes, count)
@@ -233,9 +240,12 @@ impl Separator {
 
     fn subdivide(&self, poses: &[&CutCellGeometry], path: Option<&Passage>) -> Result<Division> {
         let cell = self.cell;
+        let counts = poses[0].geometry().counts();
+        let p = coordinate(counts, cell);
+        let inner = std::array::from_fn(|d| [p[d] > 0, p[d] + 1 < counts[d]]);
         let partition = match poses {
-            [p] => divide(&[section(p, cell)?], cell, None)?,
-            [a, b] => divide(&[section(a, cell)?, section(b, cell)?], cell, path)?,
+            [p] => divide(&[section(p, cell)?], cell, None, inner)?,
+            [a, b] => divide(&[section(a, cell)?, section(b, cell)?], cell, path, inner)?,
             _ => return Err(Error::UnresolvedCell { cell }),
         };
         Ok(Division::Boxes(Box::new(partition)))
@@ -274,7 +284,12 @@ const VOXELS: usize = 256;
 /// Two boxes have the fewest patches to integrate. Otherwise join small
 /// boxes into pockets. That costs far less than a search for three or four
 /// boxes, which often fails, so the search comes last.
-fn divide(sections: &[Section<'_>], cell: usize, path: Option<&Passage>) -> Result<Partition> {
+fn divide(
+    sections: &[Section<'_>],
+    cell: usize,
+    path: Option<&Passage>,
+    inner: [[bool; 2]; 3],
+) -> Result<Partition> {
     let boxes = |limit| {
         connectivity::choose(sections, cell, limit, path).map(|(boxes, count)| {
             let mut all = [Bounds::CELL; MAX_BOXES];
@@ -289,6 +304,16 @@ fn divide(sections: &[Section<'_>], cell: usize, path: Option<&Passage>) -> Resu
     }
     if unresolved(&result) {
         result = boxes(MAX_PARTS);
+    }
+    if unresolved(&result) {
+        // Pressure and fluid pass around the edge through the next voxel.
+        // Treat both sides as one pocket instead of rejecting the step.
+        for section in sections {
+            if !connectivity::meets_outside(section, inner)? {
+                return result;
+            }
+        }
+        return Ok(Partition::whole());
     }
     result
 }

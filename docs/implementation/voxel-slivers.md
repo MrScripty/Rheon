@@ -21,10 +21,18 @@ steps did not help and the run stopped.
    openings still need a shorter step.
 5. The checks of the total volume allow for the first rule. They count only
    the voxels whose volume changes.
+6. The edge of a blade or plate can separate the fluid in a voxel although
+   both sides meet in the next one. If the edge ends at most 1/8 voxel beyond
+   the face, and nothing else resolves the voxel, both sides count as one
+   region. A wall that continues further still seals.
+7. While an edge passes through a voxel, some fluid may change sides during
+   the step. The step is accepted if that part is at most 1/64 of the voxel.
+   A plate through the whole voxel has at least 1/32.
 
 `step_bodies_up_to`, `step_up_to` and the steps of a free body also choose
-their retries differently. A stability limit or a large divergence halves the
-step as before. If the geometry of the end pose fails, the next trials take
+their retries differently. A large divergence halves the step as before. A step
+above a stability limit is shortened by the excess plus 10%, to between 0.5 and
+0.9 of its length, because most of them exceed it by less than 3%. If the geometry of the end pose fails, the next trials take
 0.5, 0.8, 0.35, 0.65 and 0.25 of the step, and then the same fractions of a
 step one fifth as long. There are at most 24 retries. Halving alone soon ends
 at poses so close together that they all fail for the same reason.

@@ -74,6 +74,13 @@ const POSES: [f64; 6] = [1., 0.5, 0.8, 0.35, 0.65, 0.25];
 const SHORTER: f64 = 0.2;
 const MAX_RETRIES: usize = 24;
 
+/// Factor for a step that exceeded a limit by a known ratio. Most of them
+/// exceed it by a few percent. Leave room because the flow changes with the
+/// step. Far above the limit half a step is often enough.
+fn shorter(ratio: f64) -> f64 {
+    (0.9 * ratio).clamp(0.5, 0.9)
+}
+
 /// Solids of a tank and the outer walls that they may pass through.
 #[derive(Debug, Clone, Copy)]
 pub struct CrossingBodies<'a> {
@@ -513,10 +520,10 @@ impl MovingCutTank {
 
     /// As [Self::step_up_to] for all bodies in constructor order. The
     /// callback receives the body index and trial duration in seconds.
-    /// Retry with half the duration for a stability limit or excessive
-    /// divergence. A moving cut can also be unresolved or degenerate at
-    /// the end pose. Then try other durations down to a quarter of the
-    /// interval, and a shorter interval after those. All bodies and fields
+    /// Retry with 50 to 90% of the duration for a stability limit, and with
+    /// half of it for excessive divergence. A moving cut can also be
+    /// unresolved or degenerate at the end pose. Then try other durations
+    /// down to a quarter of the interval, and a shorter interval after those. All bodies and fields
     /// advance together. A failed attempt leaves the accepted state
     /// unchanged. There are at most 24 retries.
     ///
@@ -571,9 +578,15 @@ impl MovingCutTank {
                 Err(err) => err,
             };
             match err {
-                Error::Courant { .. }
-                | Error::ViscousStability { .. }
-                | Error::Divergence { .. } => {
+                Error::Courant { actual, limit } => {
+                    top = dt * shorter(limit / actual);
+                    poses = 0;
+                }
+                Error::ViscousStability { number } => {
+                    top = dt * shorter(1. / number);
+                    poses = 0;
+                }
+                Error::Divergence { .. } => {
                     top = 0.5 * dt;
                     poses = 0;
                 }
