@@ -832,7 +832,7 @@ impl VoxelMaterialSimulation {
                     &grid,
                     m.view(),
                     fluid_count,
-                    open_boundaries.pressure_anchor(),
+                    open_boundaries,
                     config.memory_limit - occupancy_bytes,
                 )
             })

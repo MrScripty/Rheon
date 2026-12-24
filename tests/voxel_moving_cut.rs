@@ -23,6 +23,8 @@ mod notches;
 mod oblique;
 #[path = "voxel_moving_cut/pipe_mouth.rs"]
 mod pipe_mouth;
+#[path = "voxel_moving_cut/piston.rs"]
+mod piston;
 #[path = "voxel_moving_cut/pockets.rs"]
 mod pockets;
 #[path = "voxel_moving_cut/shell.rs"]

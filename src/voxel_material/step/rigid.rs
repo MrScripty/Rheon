@@ -17,6 +17,7 @@ use crate::{
     voxel_material::{
         FluidFragment, ForceTorque, FragmentAperture, FragmentConnection, GasTagReport,
         MovingTransportReport, RigidWallVelocity,
+        flux_tree::FluxTree,
         moving::fragments::{Budget, Fragments, Interval, mean_fraction},
         moving::{Walls, next_pose},
         pressure::{FragmentProjection, coupling},
@@ -212,17 +213,11 @@ impl MovingCutTank {
         backend: PressureBackend,
         meshes: &[&CollisionMesh],
     ) -> Result<Self, Error> {
-        Self::with_fragments(
-            grid,
-            materials,
-            initial,
-            config,
-            physics,
-            backend,
-            |g, limit| {
-                CutCellGeometry::from_fragmented_bodies(g, meshes, Default::default(), limit)
-            },
-        )
+        let bodies = CrossingBodies {
+            meshes,
+            crossed: Default::default(),
+        };
+        Self::new_with_crossing_bodies(grid, materials, initial, config, physics, backend, bodies)
     }
 
     /// As [Self::new_with_fragmented_bodies] for solids that pass through
@@ -234,6 +229,10 @@ impl MovingCutTank {
     ///
     /// The fluid keeps its volume. A solid that moves further into the tank
     /// needs an opening for the fluid that it displaces.
+    ///
+    /// Solids may also divide the fluid into separate regions, such as both
+    /// sides of a piston that fills its duct. Each region then needs a
+    /// pressure opening of its own.
     pub fn new_with_crossing_bodies(
         grid: GridGeometry,
         materials: MaterialPair,
@@ -248,6 +247,10 @@ impl MovingCutTank {
         if (0..3).any(|d| (0..2).any(|side| crossed[d][side] && open[d][side].is_some())) {
             return Err(Error::UnsupportedCutCellPhysics);
         }
+        let exterior = crate::cut_cell::Exterior {
+            crossed,
+            outlets: open.map(|pair| pair.map(|f| f.is_some_and(|f| f.pressure().is_some()))),
+        };
         Self::with_fragments(
             grid,
             materials,
@@ -255,7 +258,7 @@ impl MovingCutTank {
             config,
             physics,
             backend,
-            |g, limit| CutCellGeometry::from_fragmented_bodies(g, meshes, crossed, limit),
+            |g, limit| CutCellGeometry::from_fragmented_bodies(g, meshes, exterior, limit),
         )
     }
 
@@ -307,11 +310,31 @@ impl MovingCutTank {
         budget.used = tank.allocated_bytes();
         tank.fragments = Some(Fragments::initial(tank.state(), &mut budget)?);
         tank.sim.allocated_bytes = budget.used;
+        tank.check_regions(budget.remaining())?;
         if seed_inlets {
             let fixed = [RigidWallVelocity::STATIONARY; crate::cut_cell::MAX_CUT_BODIES];
             tank.initialize_body_velocities(&fixed[..count], |_, _| 0.)?;
         }
         Ok(tank)
+    }
+
+    /// A thin solid can separate two regions inside of one voxel, which the
+    /// cut itself does not notice. Reject a region without an opening here,
+    /// not at the first step.
+    fn check_regions(&self, limit: usize) -> Result<(), Error> {
+        let state = self.state();
+        let cut = state.cut_cell_geometry().ok_or(Error::GeometryMismatch)?;
+        if let Some(fragments) = self.fragments.as_ref().filter(|_| cut.has_split_cells()) {
+            let mut split = fragments
+                .geometry
+                .cells()
+                .iter()
+                .map(|c| c.cell)
+                .collect::<Vec<_>>();
+            split.sort_unstable();
+            FluxTree::swept(cut, cut, &split, state.open, limit)?;
+        }
+        Ok(())
     }
 
     /// Cell-scale fields. Split voxels report volume averages and their
