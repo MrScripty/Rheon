@@ -29,6 +29,8 @@ mod shell;
 mod sliver;
 #[path = "voxel_moving_cut/tag.rs"]
 mod tag;
+#[path = "voxel_moving_cut/through.rs"]
+mod through;
 #[path = "voxel_moving_cut/visibility.rs"]
 mod visibility;
 

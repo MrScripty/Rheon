@@ -74,6 +74,14 @@ const POSES: [f64; 6] = [1., 0.5, 0.8, 0.35, 0.65, 0.25];
 const SHORTER: f64 = 0.2;
 const MAX_RETRIES: usize = 24;
 
+/// Solids of a tank and the outer walls that they may pass through.
+#[derive(Debug, Clone, Copy)]
+pub struct CrossingBodies<'a> {
+    pub meshes: &'a [&'a CollisionMesh],
+    /// Indexed by `[X/Y/Z][low/high]`.
+    pub crossed: [[bool; 2]; 3],
+}
+
 impl MovingCutTank {
     /// Adopt a fresh isothermal cut-cell simulation configured with
     /// [SolidMotion::Fixed] on the world grid. Requires donor momentum
@@ -204,7 +212,43 @@ impl MovingCutTank {
             config,
             physics,
             backend,
-            |g, limit| CutCellGeometry::from_fragmented_bodies(g, meshes, limit),
+            |g, limit| {
+                CutCellGeometry::from_fragmented_bodies(g, meshes, Default::default(), limit)
+            },
+        )
+    }
+
+    /// As [Self::new_with_fragmented_bodies] for solids that pass through
+    /// outer walls of the tank, such as a piston rod, the shaft of a mixer
+    /// or a hull section between two end walls. A solid may reach up to
+    /// 1024 cells beyond each wall in [CrossingBodies::crossed]. The part
+    /// outside has no effect on the fluid. Other walls keep their clear
+    /// cell, and a crossed wall cannot be an opening.
+    ///
+    /// The fluid keeps its volume. A solid that moves further into the tank
+    /// needs an opening for the fluid that it displaces.
+    pub fn new_with_crossing_bodies(
+        grid: GridGeometry,
+        materials: MaterialPair,
+        initial: &[f64],
+        config: VoxelMaterialConfig,
+        physics: VoxelMaterialPhysics<'_>,
+        backend: PressureBackend,
+        bodies: CrossingBodies<'_>,
+    ) -> Result<Self, Error> {
+        let CrossingBodies { meshes, crossed } = bodies;
+        let open = physics.open_boundaries.0;
+        if (0..3).any(|d| (0..2).any(|side| crossed[d][side] && open[d][side].is_some())) {
+            return Err(Error::UnsupportedCutCellPhysics);
+        }
+        Self::with_fragments(
+            grid,
+            materials,
+            initial,
+            config,
+            physics,
+            backend,
+            |g, limit| CutCellGeometry::from_fragmented_bodies(g, meshes, crossed, limit),
         )
     }
 

@@ -47,7 +47,7 @@ impl fmt::Display for CutCellError {
             Self::BodyClearance => f.write_str("could not certify a full cell of clearance between swept solids"),
             Self::NonConvexMesh => f.write_str("cut cells require a validated closed convex mesh"),
             Self::ExteriorClearance => f.write_str(
-                "leave at least one clear cell around the mesh except at both ends of a periodic prism, which must coincide with the period planes",
+                "leave at least one clear cell between the mesh and each outer wall that it may not cross. The ends of a periodic prism must coincide with the period planes",
             ),
             Self::RasterizationLimit => f.write_str("cut-cell geometry work limit exceeded"),
             Self::CapacityOverflow => f.write_str("cut-cell buffer size overflow"),
@@ -110,6 +110,24 @@ impl CutCellWall {
     }
 }
 
+/// Outer walls of the tank that a solid may cross, as `[axis][low/high]`.
+/// The part of the solid outside of the grid has no effect on the fluid.
+pub(crate) type Crossed = [[bool; 2]; 3];
+
+/// Longest part of a solid outside of the grid, in cells.
+pub(crate) const OVERHANG: usize = 1024;
+
+/// Whether bounds in lattice units keep one clear cell to every outer wall
+/// that the solid may not cross.
+fn clears(lo: [f64; 3], hi: [f64; 3], counts: [usize; 3], crossed: Crossed) -> bool {
+    let far = OVERHANG as f64;
+    (0..3).all(|d| {
+        let [low, high] = crossed[d];
+        lo[d] >= if low { -far } else { 1. }
+            && hi[d] <= counts[d] as f64 + if high { far } else { -1. }
+    })
+}
+
 const UPPER: [(usize, usize); 6] = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
 
 #[derive(Debug, PartialEq)]
@@ -118,6 +136,7 @@ struct Fields {
     bodies: Vec<sets::Body>,
     fragment_source: fragments::Source,
     spanning_axis: Option<Axis>,
+    crossed: Crossed,
     construction_bytes: usize,
     grid: GridGeometry,
     volumes: Vec<f64>,
@@ -170,7 +189,7 @@ impl CutCellGeometry {
         mesh: &CollisionMesh,
         limit: usize,
     ) -> Result<Self, CutCellError> {
-        Self::build(grid, mesh, None, None, limit)
+        Self::build(grid, mesh, None, None, Crossed::default(), limit)
     }
 
     /// Clip a closed [convex solid](MeshPolicy::ConvexSolid) extruded through
@@ -188,7 +207,7 @@ impl CutCellGeometry {
         axis: Axis,
         limit: usize,
     ) -> Result<Self, CutCellError> {
-        Self::build(grid, mesh, Some(axis), None, limit)
+        Self::build(grid, mesh, Some(axis), None, Crossed::default(), limit)
     }
 
     fn build(
@@ -196,6 +215,7 @@ impl CutCellGeometry {
         mesh: &CollisionMesh,
         spanning_axis: Option<Axis>,
         fragmented: Option<fragments::Source>,
+        crossed: Crossed,
         limit: usize,
     ) -> Result<Self, CutCellError> {
         if !supports_counts(grid) {
@@ -208,15 +228,22 @@ impl CutCellGeometry {
         let (lo, hi) = mesh.bounds();
         let a = scale.lattice(lo);
         let b = scale.lattice(hi);
-        if (0..3).any(|d| {
-            if Some(Axis::ALL[d]) == spanning_axis {
-                a[d] != 0.0 || b[d] != grid.counts()[d] as f64
-            } else if fragmented.as_ref().is_some_and(fragments::Source::is_prism) && d == 1 {
-                a[d] <= 0. || b[d] >= grid.counts()[d] as f64
-            } else {
-                a[d] < 1.0 || b[d] > (grid.counts()[d] - 1) as f64
-            }
-        }) {
+        let prism = fragmented.as_ref().is_some_and(fragments::Source::is_prism);
+        let clear = if spanning_axis.is_none() && !prism {
+            clears(a, b, grid.counts(), crossed)
+        } else {
+            (0..3).all(|d| {
+                let n = grid.counts()[d] as f64;
+                if Some(Axis::ALL[d]) == spanning_axis {
+                    a[d] == 0. && b[d] == n
+                } else if prism && d == 1 {
+                    a[d] > 0. && b[d] < n
+                } else {
+                    a[d] >= 1. && b[d] <= n - 1.
+                }
+            })
+        };
+        if !clear {
             return Err(CutCellError::ExteriorClearance);
         }
         let mut budget = Budget { used: 0, limit };
@@ -237,17 +264,20 @@ impl CutCellGeometry {
             Vec::new(),
             spanning_axis,
             fragmented,
+            crossed,
             budget,
             validation_bytes,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rasterize(
         grid: &GridGeometry,
         source: CollisionMesh,
         bodies: Vec<sets::Body>,
         spanning_axis: Option<Axis>,
         fragmented: Option<fragments::Source>,
+        crossed: Crossed,
         mut budget: Budget,
         validation_bytes: usize,
     ) -> Result<Self, CutCellError> {
@@ -257,6 +287,7 @@ impl CutCellGeometry {
             bodies,
             fragment_source: fragmented.unwrap_or_else(fragments::Source::strict),
             spanning_axis,
+            crossed,
             construction_bytes: 0,
             grid: grid.clone(),
             volumes: budget.zeros(grid.cell_len())?,
@@ -273,6 +304,13 @@ impl CutCellGeometry {
         };
         let mut cells = budget.zeros::<Cell>(grid.cell_len())?;
         let mut emit = |policy: MeshPolicy, p: [usize; 3], patch: clipping::Patch<'_>| {
+            if let Some(axis) = patch.beyond {
+                // Start value of this column for the solid that crosses its
+                // low end. It is not a wall of the tank's fluid.
+                let d = axis.index();
+                fields.areas[d][grid.face_unchecked(axis, p)] += patch.area[d];
+                return Ok(());
+            }
             let i = grid.cell_unchecked(p);
             // Like areas and volumes, retain lattice data through the cell
             // checks. A round trip through SI can lose the separation from
@@ -302,13 +340,21 @@ impl CutCellGeometry {
             match spanning_axis {
                 Some(axis) => prism::integrate(mesh, grid, &scale, axis, visit),
                 None => {
-                    let (signed, center) = clipping::integrate(mesh, &scale, visit)?;
+                    let domain = clipping::Domain {
+                        counts: grid.counts(),
+                        crossed,
+                    };
+                    let (signed, center) = clipping::integrate(mesh, &scale, domain, visit)?;
                     fields.fragment_source.set_orientation(signed.signum());
                     Ok((signed.abs(), center))
                 }
             }?
         } else {
-            sets::rasterize(&mut fields.bodies, &scale, emit)?
+            let domain = clipping::Domain {
+                counts: grid.counts(),
+                crossed,
+            };
+            sets::rasterize(&mut fields.bodies, &scale, domain, emit)?
         };
         fields.solid_centroid_m = scale.world(centroid);
         fields.solid_volume_m3 = volume * grid.cell_volume();
@@ -352,8 +398,9 @@ impl CutCellGeometry {
         let lower = cell.map(|i| i as f64);
         let mut lo = scale.world(lower);
         let mut hi = scale.world(lower.map(|v| v + 1.));
-        lo[axis] = self.geometry().origin()[axis];
-        hi[axis] = self.geometry().upper()[axis];
+        let (first, last) = self.source_mesh().bounds();
+        lo[axis] = self.geometry().origin()[axis].min(first[axis]);
+        hi[axis] = self.geometry().upper()[axis].max(last[axis]);
         self.source_mesh().visit_box(lo, hi, |triangle| {
             visit(triangle.map(|v| {
                 let p = scale.lattice(v);
@@ -549,10 +596,10 @@ impl Fields {
                 let hi = grid.face_unchecked(axis, next);
                 let areas = &mut self.areas[d];
                 if p[d] == 0 {
-                    areas[lo] = 1.0;
+                    areas[lo] = aperture(1.0 + areas[lo])?;
                 }
                 areas[hi] = aperture(areas[lo] + areas[hi])?;
-                if next[d] == grid.counts()[d] && areas[hi] != 1.0 {
+                if next[d] == grid.counts()[d] && areas[hi] != 1.0 && !self.crossed[d][1] {
                     return Err(CutCellError::InsufficientPrecision);
                 }
                 if cell.interior.is_some() && convex {
@@ -634,9 +681,13 @@ impl Fields {
             }
             integral.add(1.0 - fraction);
         }
-        if integral.value() <= 0.0
-            || (integral.value() - reference_volume).abs()
-                > 16.0 * ROUND * reference_volume.max(1.0)
+        // The mesh does not know how much of it lies inside the tank.
+        let whole = self.crossed == Crossed::default();
+        if integral.value() < 0.0
+            || whole
+                && (integral.value() == 0.0
+                    || (integral.value() - reference_volume).abs()
+                        > 16.0 * ROUND * reference_volume.max(1.0))
         {
             return Err(CutCellError::InsufficientPrecision);
         }
@@ -667,8 +718,11 @@ impl Fields {
         let wet = cells.len() - self.dry.len();
         let mut queue = Vec::<u32>::new();
         budget.reserve(&mut queue, wet)?;
-        queue.push(0);
-        cells[0].visited = true;
+        // Without a crossing solid the first cell is always open.
+        let first = self.volumes.iter().position(|&v| v > 0.0);
+        let first = first.ok_or(CutCellError::DisconnectedFluid)?;
+        queue.push(first as u32);
+        cells[first].visited = true;
         let mut head = 0;
         while head < queue.len() {
             let p = coordinate(counts, queue[head] as usize);

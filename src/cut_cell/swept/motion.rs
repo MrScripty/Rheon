@@ -1,6 +1,6 @@
 use super::{
-    BodyMotion, Bounds, Budget, CutCellGeometry, Failure, Invalid, Patch, Point, ROUND, Result,
-    Scale, Sum, Work, in_order_by,
+    BodyMotion, Bounds, Budget, CutCellGeometry, Domain, Failure, Invalid, Patch, Point, ROUND,
+    Result, Scale, Sum, Work, in_order_by,
 };
 use std::array;
 
@@ -170,7 +170,8 @@ impl Motion {
         }
         let a = old.body_source(owner).ok_or(Invalid::InvalidShell)?;
         let b = next.body_source(owner).ok_or(Invalid::InvalidShell)?;
-        if old.spanning_axis().is_some()
+        if old.crossed() != next.crossed()
+            || old.spanning_axis().is_some()
             || next.spanning_axis().is_some()
             || old.is_fragmented_shell() != next.is_fragmented_shell()
             || (old.is_fragmented() && !old.is_fragmented_shell())
@@ -354,31 +355,29 @@ impl Motion {
                         motion: &part,
                     };
                     let mut found = Vec::new();
-                    tri.visit_cells(
-                        pose.geometry().counts(),
-                        &mut work,
-                        |cell, envelope, work| {
-                            let bounds = Bounds {
-                                lo: cell.map(|i| i as f64),
-                                hi: cell.map(|i| i as f64 + 1.),
-                            };
-                            let mut values = tri.integrate(bounds, envelope, work)?;
-                            if values != [[0.; 4]; 3] {
-                                // Recover moments of t−1/2 in the original interval.
-                                for [a, x, y, t] in &mut values {
-                                    *t = span.abs() * (*t * span + *a * (start + end - 1.) * 0.5);
-                                    *a *= span.abs();
-                                    *x *= span.abs();
-                                    *y *= span.abs();
-                                }
-                                found
-                                    .try_reserve(1)
-                                    .map_err(|_| Invalid::AllocationFailed)?;
-                                found.push(Patch::new(cell, self.owner, values)?);
+                    tri.visit_cells(Domain::new(pose), &mut work, |place, envelope, work| {
+                        let mut values = tri.integrate(place.bounds(), envelope, work)?;
+                        for (d, value) in values.iter_mut().enumerate() {
+                            // Only the opening of its own column.
+                            if place.beyond.is_some_and(|axis| axis.index() != d) {
+                                *value = [0.; 4];
                             }
-                            Ok(())
-                        },
-                    )?;
+                        }
+                        if values != [[0.; 4]; 3] {
+                            // Recover moments of t−1/2 in the original interval.
+                            for [a, x, y, t] in &mut values {
+                                *t = span.abs() * (*t * span + *a * (start + end - 1.) * 0.5);
+                                *a *= span.abs();
+                                *x *= span.abs();
+                                *y *= span.abs();
+                            }
+                            found
+                                .try_reserve(1)
+                                .map_err(|_| Invalid::AllocationFailed)?;
+                            found.push(Patch::new(place.cell, place.beyond, self.owner, values)?);
+                        }
+                        Ok(())
+                    })?;
                     Ok((found, room - work.remaining))
                 },
                 |(pieces, budget, left), _, (found, visits)| {
@@ -407,16 +406,17 @@ impl Motion {
 
 pub(super) fn reduce(pieces: &mut Vec<Patch>, work: &mut Work<'_>) -> Result<()> {
     work.poll()?;
-    pieces.sort_unstable_by_key(|p| p.cell);
+    // Solids may meet the same column outside of the tank.
+    let key = |p: &Patch| (p.cell, p.beyond, if p.beyond == 0 { 0 } else { p.owner });
+    pieces.sort_unstable_by_key(key);
     let mut count = 0;
     let mut i = 0;
     while i < pieces.len() {
-        let cell = pieces[i].cell;
-        let owner = pieces[i].owner;
+        let first = pieces[i];
         let mut sums = [[Sum::default(); 4]; 3];
-        while i < pieces.len() && pieces[i].cell == cell {
+        while i < pieces.len() && key(&pieces[i]) == key(&first) {
             work.visit()?;
-            if owner != pieces[i].owner {
+            if first.owner != pieces[i].owner {
                 return Err(Invalid::BodyClearance.into());
             }
             for (axis, moment) in sums.iter_mut().zip(pieces[i].values) {
@@ -426,11 +426,12 @@ pub(super) fn reduce(pieces: &mut Vec<Patch>, work: &mut Work<'_>) -> Result<()>
             }
             i += 1;
         }
-        pieces[count] = Patch {
-            cell,
-            owner,
-            values: sums.map(|v| v.map(Sum::value)),
-        };
+        let values = sums.map(|v| v.map(Sum::value));
+        // A solid that only passes beyond the low end has no net effect.
+        if first.beyond != 0 && values.iter().flatten().all(|v| v.abs() <= ROUND) {
+            continue;
+        }
+        pieces[count] = Patch { values, ..first };
         count += 1;
     }
     pieces.truncate(count);
