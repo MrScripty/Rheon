@@ -78,7 +78,9 @@ slamming loads. It passes through two walls of the tank, as a shaft or a
 piston rod can. A [piston](../../docs/implementation/voxel-piston.md) fills its
 duct and pushes water through a slit. A
 [cylinder that sheds vortices](../../docs/implementation/voxel-cylinder.md)
-compares the donor and limited momentum transport of moving solids.
+compares the donor and limited momentum transport of moving solids. A
+[wing section](../../docs/implementation/voxel-wing.md) reproduces published lift
+but shows that a uniform grid overestimates the drag of a thin nose.
 The default simulation and its recordings retain donor phase transport.
 
 In an empty tank with two free-slip ends, [exactly repeated planes](span.rs)
