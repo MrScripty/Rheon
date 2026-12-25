@@ -205,6 +205,25 @@ impl PressureSolver {
         }
     }
 
+    /// Let the next solve start from an earlier solution, if supported.
+    fn start_from(&mut self, earlier: &[f64]) {
+        match self {
+            Self::Cpu(workspace) => workspace.start_from(earlier),
+            Self::Channel(_) => {}
+            #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+            Self::Cuda(workspace, _) => workspace.start_from(earlier),
+        }
+    }
+
+    fn start_projected(&mut self) {
+        match self {
+            Self::Cpu(workspace) => workspace.start_projected(),
+            Self::Channel(_) => {}
+            #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+            Self::Cuda(workspace, _) => workspace.start_projected(),
+        }
+    }
+
     fn pressure(&self) -> &[f64] {
         match self {
             Self::Cpu(workspace) => workspace.pressure(),
@@ -309,6 +328,19 @@ pub struct MaterialProjectionWorkspace {
     allocated_bytes: usize,
 }
 impl MaterialProjectionWorkspace {
+    /// Start the next projection from the accepted pressure of `state`. This
+    /// saves iterations if neither the solids nor the openings change much.
+    pub(super) fn start_from(&mut self, state: &VoxelMaterialState) {
+        if let Some(pressure) = state.pressure() {
+            self.pressure.start_from(pressure);
+        }
+    }
+
+    /// The next projection starts from a flow that is already projected.
+    pub(super) fn start_projected(&mut self) {
+        self.pressure.start_projected();
+    }
+
     /// Mean face velocity of the last sweep, until the next projection.
     pub(super) fn swept_velocity(&self) -> &[Vec<f64>; 3] {
         &self.face_density

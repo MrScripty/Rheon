@@ -415,7 +415,8 @@ impl Sweep<'_> {
         let crosses = self
             .apertures
             .as_ref()
-            .filter(|s| (partial && !blocked) || s.may_cross(axis, i, blocked));
+            .filter(|s| (partial && !blocked) || s.may_cross(axis, i, blocked))
+            .filter(|s| !partial || old[i] != next[i] || !s.at_rest(axis, i));
         if (partial || crosses.is_some())
             && (self.partition(left).is_some() || self.partition(right).is_some())
         {

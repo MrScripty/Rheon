@@ -59,6 +59,7 @@ unsafe extern "C" {
         rhs: *const f64,
         gauge: i32,
     ) -> i32;
+    fn rheon_cuda_pcg_seed(owner: *mut c_void, pressure: *const f64) -> i32;
     fn rheon_cuda_pcg_advance(owner: *mut c_void, norm: *mut f64) -> i32;
     fn rheon_cuda_pcg_continue(owner: *mut c_void, replacement: *const f64) -> i32;
     fn rheon_cuda_pcg_read(owner: *mut c_void, pressure: *mut f64) -> i32;
@@ -250,6 +251,25 @@ pub struct Solve<'a> {
 }
 
 impl Solve<'_> {
+    /// Replace the zero pressure at the start of a solve. The first residual
+    /// must belong to this pressure, which is zero at the reference cell.
+    pub fn start_from(&mut self, pressure: &[f64]) -> Result<(), Error> {
+        if self.phase != Phase::Ready
+            || pressure.len() != self.workspace.count
+            || pressure.iter().any(|x| !x.is_finite())
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.phase = Phase::Failed;
+        // SAFETY: The checked slice matches the device vector and remains
+        // borrowed until the native copy has completed.
+        status("upload first pressure", unsafe {
+            rheon_cuda_pcg_seed(self.workspace.native.as_ptr(), pressure.as_ptr())
+        })?;
+        self.phase = Phase::Ready;
+        Ok(())
+    }
+
     pub fn advance(&mut self) -> Result<f64, Error> {
         if self.phase != Phase::Ready {
             return Err(Error::InvalidInput);

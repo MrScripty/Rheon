@@ -882,6 +882,11 @@ fn attempt(
     }
     let physical = Walls(slots);
     let used = used + carried.as_ref().map_or(0, |c| c.allocated_bytes);
+    // The flow at the end of a step already fits bodies that do not move.
+    let still = wall.stationary();
+    if still && sim.state.pressure().is_some() {
+        sim.projection.start_projected();
+    }
     let projection = if let Some(data) = interval.as_ref() {
         sim.projection
             .project_fragment_sweep(
@@ -1008,6 +1013,10 @@ fn attempt(
         return Err(Error::Cancelled);
     }
     sim.gravity(dt)?;
+    // A moving wall changes the pressure too much to save iterations.
+    if still {
+        sim.projection.start_from(&sim.state);
+    }
     let trial = &mut sim.candidate;
     let projection = if let Some(data) = interval.as_mut() {
         data.next.add_predictor(trial)?;

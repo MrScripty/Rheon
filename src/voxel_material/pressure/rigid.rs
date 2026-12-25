@@ -118,6 +118,10 @@ impl RigidWallVelocity {
         pivot_m: [0.; 3],
     };
 
+    pub(in crate::voxel_material) fn is_still(&self) -> bool {
+        self.translation_m_s == [0.; 3] && self.angular_velocity_rad_s == [0.; 3]
+    }
+
     pub(in crate::voxel_material) fn at(mut self, t: f64) -> Result<Self, Error> {
         for (pivot, v) in self.pivot_m.iter_mut().zip(self.translation_m_s) {
             *pivot = checked(*pivot + multiply(t, v)?)?;

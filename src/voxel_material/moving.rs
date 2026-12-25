@@ -67,9 +67,7 @@ impl Walls<'_> {
     }
 
     pub fn stationary(self) -> bool {
-        self.0
-            .iter()
-            .all(|w| w.translation_m_s == [0.; 3] && w.angular_velocity_rad_s == [0.; 3])
+        self.0.iter().all(RigidWallVelocity::is_still)
     }
 
     pub fn validate(self, state: &State) -> Result<&CutCellGeometry, Error> {

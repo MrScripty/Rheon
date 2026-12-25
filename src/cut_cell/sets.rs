@@ -171,11 +171,14 @@ impl CutCellGeometry {
             }
             return Self::from_closed_mesh(grid, mesh, limit);
         }
-        Self::assemble(grid, meshes, split, limit, |_| None::<fn(Point) -> Point>)
+        Self::assemble(grid, meshes, &[], split, limit, |_| {
+            None::<fn(Point) -> Point>
+        })
     }
 
     /// Rebuild a collection from prescribed rigid transforms. Fixed sources
-    /// take the compact copy path. Each new mesh is retained directly.
+    /// take the compact copy path and keep what is known about their shape.
+    /// Each new mesh is retained directly.
     pub(crate) fn moved_bodies<F>(
         &self,
         limit: usize,
@@ -194,15 +197,18 @@ impl CutCellGeometry {
         Self::assemble(
             self.geometry(),
             &sources[..self.body_count()],
+            &self.0.bodies,
             self.is_fragmented_shell().then(|| self.exterior()),
             limit,
             transform,
         )
     }
 
+    /// `known` is empty or holds each body before its transform.
     fn assemble<F>(
         grid: &GridGeometry,
         meshes: &[&CollisionMesh],
+        known: &[Body],
         split: Option<Exterior>,
         limit: usize,
         mut transform: impl FnMut(usize) -> Option<F>,
@@ -226,7 +232,9 @@ impl CutCellGeometry {
                 base.checked_add(source.compact_bytes())
                     .ok_or(Error::CapacityOverflow)?,
             )?;
-            let mesh = match transform(owner) {
+            let transform = transform(owner);
+            let at_rest = known.get(owner).filter(|_| transform.is_none());
+            let mesh = match transform {
                 Some(move_point) => source.rigid_copy(move_point),
                 None => source.compact_copy(),
             }
@@ -243,7 +251,17 @@ impl CutCellGeometry {
             if !super::clears(bounds.lo, bounds.hi, grid.counts(), exterior.crossed) {
                 return Err(Error::ExteriorClearance);
             }
-            let mut cover = Cover::new(&mesh, &scale, bounds);
+            let mut cover = match at_rest {
+                Some(body) => body.cover.clone(),
+                None => Cover::new(&mesh, &scale, bounds),
+            };
+            let kept = cover.allocated_bytes();
+            budget.charge(
+                budget
+                    .used
+                    .checked_add(kept)
+                    .ok_or(Error::CapacityOverflow)?,
+            )?;
             let margin = cover.margin(bounds);
             let room = limit - budget.used;
             for other in &mut bodies {
@@ -261,13 +279,16 @@ impl CutCellGeometry {
                 let added = other.cover.allocated_bytes() + cover.allocated_bytes() - before;
                 budget.charge(budget.used + added)?;
             }
-            if mesh.policy() == MeshPolicy::TwoSidedSurface {
+            if mesh.policy() == MeshPolicy::TwoSidedSurface && at_rest.is_none() {
                 let retained = budget.used;
                 closed::validate_with_work(&mesh, &scale, &mut budget, &mut checks)?;
                 peak = peak.max(budget.used);
                 budget.used = retained;
             }
-            let (signed, center) = clipping::measure(&mesh, &scale)?;
+            let (signed, center) = match at_rest {
+                Some(body) => (body.signed, body.center),
+                None => clipping::measure(&mesh, &scale)?,
+            };
             if !(signed.abs() * grid.cell_volume()).is_normal() {
                 return Err(Error::InsufficientPrecision);
             }

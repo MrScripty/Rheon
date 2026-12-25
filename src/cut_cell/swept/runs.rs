@@ -87,12 +87,14 @@ impl MeshSweep {
     }
 
     fn lookup(&self, d: usize, p: Cell) -> Moment {
+        self.find(d, p).unwrap_or(OPEN)
+    }
+
+    pub(super) fn find(&self, d: usize, p: Cell) -> Option<Moment> {
         let at = key(self.grid.counts(), d, p);
         let runs = &self.runs[d];
         let i = runs.partition_point(|r| r.last < at);
-        runs.get(i)
-            .filter(|r| r.first <= at)
-            .map_or(OPEN, |r| r.moment)
+        runs.get(i).filter(|r| r.first <= at).map(|r| r.moment)
     }
 
     pub(super) fn collect(

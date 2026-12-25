@@ -120,13 +120,14 @@ impl<'a> PatchSweep<'a> {
 
     /// Evaluate several patches at once. Each may use the whole remaining
     /// allowance. Charge them in order, so that the limit is reached at the
-    /// same patch as with one call after another.
+    /// same patch as with one call after another. A window without a patch
+    /// gives no opening.
     pub(crate) fn patches(
         &mut self,
         patches: std::ops::Range<usize>,
-        window: impl Fn(usize) -> std::result::Result<Patch, Invalid> + Sync,
+        window: impl Fn(usize) -> std::result::Result<Option<Patch>, Invalid> + Sync,
         mut cancelled: impl FnMut() -> bool,
-    ) -> Output<Vec<Output<SweptAperture>>> {
+    ) -> Output<Vec<Output<Option<SweptAperture>>>> {
         if cancelled() {
             return Err(Error::Cancelled);
         }
@@ -138,9 +139,11 @@ impl<'a> PatchSweep<'a> {
                 remaining: start,
                 cancelled: &mut never,
             };
-            let result = window(first + i)
-                .map_err(Failure::from)
-                .and_then(|patch| this.integrate(patch, &mut work));
+            let result = window(first + i).map_err(Failure::from).and_then(|patch| {
+                patch
+                    .map(|patch| this.integrate(patch, &mut work))
+                    .transpose()
+            });
             (result, start - work.remaining)
         });
         if cancelled() {

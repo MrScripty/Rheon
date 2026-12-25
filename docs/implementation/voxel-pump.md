@@ -52,4 +52,12 @@ of the wheel, both after 4.8 turns.
 
 The five turns took 3032 steps and 97 minutes with four CPU threads and the
 pressure on an RTX 5090 Laptop. This is 0.11 million voxels per second. Each
-pressure solve needs about 53 iterations.
+pressure solve needed about 53 iterations. The example has since got
+[looser limits](voxel-solve-limits.md) and needs about 38.
+
+The casing never moves, but every step used to trace what its walls sweep past
+and to find the voxels it touches again. A body at rest among moving ones now
+keeps both its openings and its voxels. A start of 0.015 turns took 25.1 instead
+of 28.3 s of processor time on one CPU thread (median of four runs) and printed
+the same results. With four threads and the GPU the difference was smaller than
+the scatter from other programs on the machine.

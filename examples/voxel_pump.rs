@@ -298,6 +298,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     let h = 2. * WHEEL_RADIUS / f64::from(n);
+    let omega = TAU * TURNS_PER_SECOND;
     let size: [f64; 3] = std::array::from_fn(|d| HIGH[d] - LOW[d]);
     let counts = size.map(|length| (length / h).round() as u64);
     let grid = GridGeometry::new(counts, [h; 3], [0.; 3])?;
@@ -326,12 +327,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &vec![1.; grid.cell_len()],
         VoxelMaterialConfig {
             gravity: [0.; 3],
-            pressure: PressureSettings {
-                relative_residual: 1e-8,
-                absolute_residual: 1e-12,
-                divergence_limit: 1e-5,
-                max_iterations: 2000,
-            },
+            pressure: PressureSettings::for_flow(WHEEL_RADIUS * omega, h),
             memory_limit: 12 << 30,
         },
         physics,
@@ -342,7 +338,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
     )?;
     tank.set_momentum_transport(MomentumTransport::LimitedLinear)?;
-    let omega = TAU * TURNS_PER_SECOND;
     let still = RigidWallVelocity {
         translation_m_s: [0.; 3],
         angular_velocity_rad_s: [0.; 3],

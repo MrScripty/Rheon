@@ -41,6 +41,19 @@ pub struct PressureSettings {
 }
 
 impl PressureSettings {
+    /// Limits for a flow of the given speed through voxels of the given
+    /// size. The volume error of any voxel stays below 1e-5 of the volume
+    /// that crosses it. A much smaller limit costs iterations without a
+    /// visible effect on the flow, most of all next to a cut wall.
+    pub fn for_flow(speed_m_s: f64, spacing_m: f64) -> Self {
+        Self {
+            relative_residual: 1e-6,
+            absolute_residual: 1e-14,
+            divergence_limit: 1e-5 * speed_m_s / spacing_m,
+            max_iterations: 2000,
+        }
+    }
+
     /// Solve to half of the divergence limit. The check of the corrected
     /// flow also looks at each pocket of a split voxel, so it can find more
     /// than the solver predicts. A failure there costs a whole step, but the
@@ -413,6 +426,48 @@ impl Preconditioned {
     }
 }
 
+/// Where the next multigrid solve starts.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Start {
+    #[default]
+    Zero,
+    /// The pressure array holds an earlier solution of a similar system.
+    Earlier,
+    /// The flow is already projected. Keep it if it meets the divergence
+    /// limit, instead of reducing its remaining error further.
+    Projected,
+}
+
+impl Start {
+    pub(crate) fn suffices(self, report: PressureReport, settings: PressureSettings) -> bool {
+        self == Self::Projected && report.predicted_divergence_max <= settings.divergence_limit
+    }
+}
+
+/// Scale an earlier pressure to leave the smallest error in the energy norm,
+/// which therefore never exceeds that of a zero start. A sealed domain
+/// needs a zero at its `reference` cell.
+pub(crate) fn fit_start(
+    operator: &PressureOperator<'_>,
+    rhs: &[f64],
+    pressure: &mut [f64],
+    product: &mut [f64],
+    reference: Option<usize>,
+) -> Result<(), PressureError> {
+    if let Some(i) = reference {
+        let shift = pressure[i];
+        crate::parallel::for_each_mut(pressure, 0, |_, p| *p -= shift);
+    }
+    operator.clear_solid_pressure(pressure);
+    operator.apply_full(pressure, product)?;
+    let work = block_sum(rhs.len(), |i| pressure[i] * rhs[i]);
+    let energy = block_sum(rhs.len(), |i| pressure[i] * product[i]);
+    let scale = if energy > 0. { work / energy } else { 0. };
+    let scale = if scale.is_finite() { scale } else { 0. };
+    crate::parallel::for_each_mut(pressure, 0, |_, p| *p *= scale);
+    Ok(())
+}
+
 /// Six reusable binary64 cell arrays. Solve calls allocate no field buffers; optional
 /// parallel scratch writes use the caller's Rayon pool and scheduler.
 /// The allocation limit covers Vec-capacity payload, not allocator metadata,
@@ -426,6 +481,7 @@ pub struct PressureWorkspace {
     product: Vec<f64>,
     preconditioned: Preconditioned,
     multigrid: Option<Multigrid>,
+    start: Start,
     #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
     sgs_plan: crate::sgs::SweepPlan,
     allocated_bytes: usize,
@@ -482,6 +538,7 @@ impl PressureWorkspace {
             product,
             preconditioned,
             multigrid: None,
+            start: Start::Zero,
             #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
             sgs_plan: crate::sgs::SweepPlan::default(),
             allocated_bytes,
@@ -492,6 +549,21 @@ impl PressureWorkspace {
     /// multigrid reference in the lighter phase.
     pub(crate) fn sealed_reference(&self) -> usize {
         self.multigrid.as_ref().map_or(0, |mg| mg.reference)
+    }
+
+    /// Let the next solve start from an earlier solution. Only multigrid
+    /// uses it. The established methods keep their recurrence to the bit.
+    pub(crate) fn start_from(&mut self, earlier: &[f64]) {
+        if self.multigrid.is_some() {
+            self.pressure.copy_from_slice(earlier);
+            self.start = Start::Earlier;
+        }
+    }
+
+    pub(crate) fn start_projected(&mut self) {
+        if self.multigrid.is_some() {
+            self.start = Start::Projected;
+        }
     }
 
     pub(crate) fn set_multigrid_reference(&mut self, reference: impl FnOnce() -> usize) {
@@ -806,11 +878,17 @@ impl PressureWorkspace {
         if self.rhs.len() != operator.geometry().cell_len() {
             return Err(OperatorError::LengthMismatch.into());
         }
+        let start = std::mem::take(&mut self.start);
         validate_pressure_settings(dt, settings)?;
         if cancelled() {
             return Err(PressureError::Cancelled { iterations: 0 });
         }
         check_rhs_compatibility(operator, &self.rhs)?;
+        if start == Start::Earlier {
+            let gauge = operator.has_gauge().then(|| self.sealed_reference());
+            let (rhs, product) = (&self.rhs, &mut self.product);
+            fit_start(operator, rhs, &mut self.pressure, product, gauge)?;
+        }
         #[cfg(feature = "accepted-pressure-warm-start")]
         if let Some(initial) = initial_pressure {
             operator.validate_cells(initial)?;
@@ -818,18 +896,20 @@ impl PressureWorkspace {
                 return Err(PressureError::InvalidInitialPressure);
             }
             self.pressure.copy_from_slice(initial);
-        } else {
+        } else if start != Start::Earlier {
             self.pressure.fill(0.0);
         }
         #[cfg(not(feature = "accepted-pressure-warm-start"))]
-        self.pressure.fill(0.0);
+        if start != Start::Earlier {
+            self.pressure.fill(0.0);
+        }
         let threshold = pressure_threshold(&self.rhs, settings)?;
         let accepted = |report: PressureReport| {
             report.true_residual_l2 <= threshold
                 && report.predicted_divergence_max <= settings.divergence_limit
         };
         let mut report = self.true_report(operator, dt, 0)?;
-        if accepted(report) {
+        if accepted(report) || start.suffices(report, settings) {
             return Ok(report);
         }
         if settings.max_iterations == 0 {

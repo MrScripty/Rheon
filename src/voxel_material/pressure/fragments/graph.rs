@@ -189,7 +189,25 @@ impl Graph {
             if i % AHEAD == 0
                 && let Some(motion) = &mut patches
             {
-                let window = |i| input.old.fixed_patch(i);
+                // The opening at a body at rest is the same at both poses.
+                let still = |i: usize| {
+                    let (cells, [old, new]) = if i < count {
+                        let [a, b] = [input.old, input.next].map(|x| x.faces()[i]);
+                        ([a.low.cell, a.high.cell], [a.area_m2, b.area_m2])
+                    } else {
+                        let [a, b] = [input.old, input.next].map(|x| x.links()[i - count]);
+                        ([a.cell; 2], [a.area_m2, b.area_m2])
+                    };
+                    let body = cells.into_iter().find_map(|c| sweep.old.cell_body(c));
+                    old == new && body.is_some_and(|id| sweep.wall.0[id].is_still())
+                };
+                let window = |i| {
+                    if still(i) {
+                        Ok(None)
+                    } else {
+                        input.old.fixed_patch(i).map(Some)
+                    }
+                };
                 ahead = motion
                     .patches(i..total.min(i + AHEAD), window, &mut *cancel)?
                     .into_iter();
@@ -235,7 +253,7 @@ impl Graph {
             panel.ports = [input.port(owners[0])?, input.port(owners[1])?];
             panel.speed = speed;
             let opening = if patches.is_some() {
-                Some(ahead.next().ok_or(Error::GeometryMismatch)??)
+                ahead.next().ok_or(Error::GeometryMismatch)??
             } else if let Some(super::Openings::Prism(motion)) = &sweep.apertures {
                 let opening = if i < count {
                     motion.fragment_face(input.old, input.next, i)
@@ -293,7 +311,8 @@ impl Graph {
                     };
                 }
             } else {
-                // An instantaneous projection uses a single pose.
+                // An instantaneous projection uses a single pose, and a body
+                // at rest keeps it.
                 if old != new {
                     return Err(Error::GeometryMismatch);
                 }
