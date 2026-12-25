@@ -1,0 +1,139 @@
+//! Whole runs with momentum carried row by row against the general way.
+use super::MovingCutTank;
+use crate::voxel_material::{
+    CrossingBodies, Inflow, MaterialPair, MaterialProperties, MomentumTransport, OpenFace,
+    PressureBackend, RigidWallVelocity, VoxelMaterialConfig, VoxelMaterialPhysics,
+};
+use crate::{Axis, CollisionMesh, GridGeometry, MeshPolicy, PressureSettings};
+
+const N: [usize; 3] = [32, 19, 18];
+const H: f64 = 0.05;
+const CENTER: [f64; 3] = [0.83, 0.47, 0.44];
+
+fn octahedron() -> CollisionMesh {
+    let vertices = (0..6)
+        .map(|i| {
+            let mut p = CENTER;
+            p[i / 2] += [0.24, 0.13, 0.17][i / 2] * if i % 2 == 0 { 1. } else { -1. };
+            p
+        })
+        .collect();
+    let faces = (0..8_usize)
+        .map(|octant| {
+            let [a, b, c] = [octant & 1, 2 + (octant >> 1 & 1), 4 + (octant >> 2)];
+            if octant.count_ones() % 2 == 0 {
+                [a, b, c]
+            } else {
+                [a, c, b]
+            }
+        })
+        .collect();
+    CollisionMesh::new(vertices, faces, MeshPolicy::TwoSidedSurface).unwrap()
+}
+
+fn tank(water: impl Fn([usize; 3]) -> f64, channel: bool) -> MovingCutTank {
+    let grid = GridGeometry::new(N.map(|n| n as u64), [H; 3], [0.; 3]).unwrap();
+    let fractions = (0..grid.cell_len())
+        .map(|i| water([i % N[0], i / N[0] % N[1], i / (N[0] * N[1])]))
+        .collect::<Vec<_>>();
+    let mut physics = VoxelMaterialPhysics::default();
+    let inflow = Inflow {
+        liquid_fraction: 1.,
+        temperature_kelvin: 293.15,
+    };
+    if channel {
+        physics.open_boundaries.0[0] = [
+            Some(OpenFace::VelocityInlet {
+                speed_m_s: 0.6,
+                inflow,
+            }),
+            Some(OpenFace::Pressure {
+                pressure_pa: 0.,
+                inflow,
+            }),
+        ];
+    }
+    let config = VoxelMaterialConfig {
+        gravity: if channel { [0.; 3] } else { [0., -9.81, 0.] },
+        pressure: PressureSettings {
+            relative_residual: 1e-9,
+            absolute_residual: 1e-13,
+            divergence_limit: 1e-4,
+            max_iterations: 2000,
+        },
+        memory_limit: 1 << 30,
+    };
+    let material = |density, viscosity| MaterialProperties::new(density, viscosity).unwrap();
+    MovingCutTank::new_with_crossing_bodies(
+        grid,
+        MaterialPair::new(material(1000., 1.), material(1.2, 1e-3)),
+        &fractions,
+        config,
+        physics,
+        PressureBackend::Multigrid,
+        CrossingBodies {
+            meshes: &[&octahedron()],
+            crossed: Default::default(),
+        },
+    )
+    .unwrap()
+}
+
+fn compare(make: impl Fn() -> MovingCutTank, method: MomentumTransport, steps: usize) {
+    let mut pair = [make(), make()];
+    pair[1].sim.transport.general_rows = true;
+    for tank in &mut pair {
+        tank.set_momentum_transport(method).unwrap();
+    }
+    let mut center = CENTER;
+    for step in 0..steps {
+        let motion = RigidWallVelocity {
+            pivot_m: center,
+            translation_m_s: [0.7, 0.1, -0.2],
+            angular_velocity_rad_s: [0.5, -1., 3.],
+        };
+        let reports = pair.each_mut().map(|tank| {
+            // Steps close to the limit also export more than half of a control.
+            tank.step_up_to(0.9 * H, |_| motion, |_| false).unwrap()
+        });
+        let [a, b] = reports.map(|r| format!("{r:?}"));
+        assert_eq!(a, b, "step {step}");
+        for (x, v) in center.iter_mut().zip(motion.translation_m_s) {
+            *x += reports[0].dt * v;
+        }
+        let [rows, general] = pair.each_ref().map(|tank| tank.state());
+        for axis in Axis::ALL {
+            let same = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits();
+            let pairs = rows.velocity(axis).iter().zip(general.velocity(axis));
+            assert_eq!(pairs.enumerate().find(|(_, p)| !same(*p)), None, "{axis:?}");
+        }
+        assert_eq!(rows.liquid_fraction(), general.liquid_fraction());
+        assert_eq!(rows.pressure(), general.pressure());
+    }
+}
+
+#[test]
+fn rows_carry_momentum_like_the_general_way_below_a_surface() {
+    let water = |[x, y, _]: [usize; 3]| match y {
+        // A step in the surface sets the water in motion.
+        0..9 => 1.,
+        9..15 if x < 12 => 1.,
+        _ => 0.,
+    };
+    for method in [
+        MomentumTransport::LimitedLinear,
+        MomentumTransport::DonorCell,
+    ] {
+        compare(|| tank(water, false), method, 4);
+    }
+}
+
+#[test]
+fn rows_carry_momentum_like_the_general_way_in_a_channel() {
+    for method in [
+        MomentumTransport::LimitedLinear,
+        MomentumTransport::DonorCell,
+    ] {
+        compare(|| tank(|_| 1., true), method, 4);
+    }
+}

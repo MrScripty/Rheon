@@ -1,10 +1,12 @@
 //! Transport the staggered momentum with the same primal mass transfers
 //! that changed the contents of the two adjoining half cells.
+use super::rows::{LANES, Regular, Row};
 use super::{
     Axis, Error, MovingTransportReport, State, Sweep, TransportWorkspace, checked, roundoff,
 };
 use crate::voxel_material::moving::fragments::Budget;
-use crate::voxel_material::ordered::{fold, in_blocks, in_order};
+use crate::voxel_material::ordered::{fold, in_blocks, in_order, in_rows};
+use crate::voxel_material::regular::Run;
 use crate::voxel_material::transport::{MomentumFluxes, adjacent_cell, face_side};
 
 type Point = [usize; 3];
@@ -15,7 +17,7 @@ fn position([nx, ny, _]: Point, i: usize) -> Point {
 
 // A closing face can still have nonzero old mass and vice versa. The
 // pressure and stress operators use the actual endpoint face topology.
-fn dual_mass(state: &State, a: Axis, p: Point) -> f64 {
+pub(super) fn dual_mass(state: &State, a: Axis, p: Point) -> f64 {
     let d = a.index();
     let grid = state.geometry();
     let n = grid.counts()[d];
@@ -36,7 +38,7 @@ fn dual_mass(state: &State, a: Axis, p: Point) -> f64 {
 /// the full width again. The fluid then carries the momentum of the flux
 /// through the opening, ρ α A h u, which also balances the pressure force
 /// α A on the opening. Without this a partly covered voxel leaks momentum.
-fn moving_share(state: &State, next: &State, a: Axis, p: Point) -> f64 {
+pub(super) fn moving_share(state: &State, next: &State, a: Axis, p: Point) -> f64 {
     let grid = state.geometry();
     let n = grid.counts()[a.index()];
     let index = grid.face_unchecked(a, p);
@@ -59,12 +61,12 @@ fn moving_share(state: &State, next: &State, a: Axis, p: Point) -> f64 {
     if opening < wet { opening / wet } else { 1. }
 }
 
-struct Dual<'a> {
-    flux: MomentumFluxes<'a>,
-    state: &'a State,
-    dt: f64,
-    axis: Axis,
-    limited: bool,
+pub(super) struct Dual<'a> {
+    pub flux: MomentumFluxes<'a>,
+    pub state: &'a State,
+    pub dt: f64,
+    pub axis: Axis,
+    pub limited: bool,
 }
 
 impl Dual<'_> {
@@ -322,6 +324,45 @@ fn hand_over(next: &mut State, a: Axis, excess: &[Excess]) -> Result<f64, Error>
     checked(kept)
 }
 
+/// Regular and general pieces of a row.
+#[derive(Default)]
+struct Runs {
+    scratch: Vec<Run>,
+    general: Vec<Run>,
+    /// First and end position in the piece, and whether it is regular.
+    pieces: Vec<(usize, usize, bool)>,
+}
+
+impl Runs {
+    fn split(
+        &mut self,
+        regular: Option<&Regular>,
+        axis: Axis,
+        [first, j, k]: Point,
+        len: usize,
+        dims: Point,
+    ) {
+        self.pieces.clear();
+        let Some(regular) = regular else {
+            self.pieces.push((0, len, false));
+            return;
+        };
+        regular.general(axis, [j, k], dims, &mut self.scratch, &mut self.general);
+        let end = first + len;
+        let mut x = first;
+        for &(a, b) in self.general.iter().chain(&[(end, end)]) {
+            let (a, b) = (a.clamp(x, end), b.min(end));
+            if a > x {
+                self.pieces.push((x - first, a - first, true));
+            }
+            if b > a {
+                self.pieces.push((a - first, b - first, false));
+            }
+            x = x.max(b);
+        }
+    }
+}
+
 impl TransportWorkspace {
     pub(super) fn sweep_momentum(
         &mut self,
@@ -336,6 +377,12 @@ impl TransportWorkspace {
         let cut = state.cut_cell_geometry().ok_or(Error::GeometryMismatch)?;
         let end = next.cut_cell_geometry().ok_or(Error::GeometryMismatch)?;
         let end = end.clone(); // shares the geometry
+        // Periodic axes would need neighbors across the seam.
+        let regular = if !self.whole_rows() || state.periodic.0 != [false; 3] {
+            None
+        } else {
+            Some(Regular::new(state, cut, next, &end)?)
+        };
         for a in Axis::ALL {
             let d = a.index();
             let dims = grid.face_counts(a);
@@ -364,40 +411,76 @@ impl TransportWorkspace {
             let weights_len = weights.len();
             let mut implicit = false;
             let volume_error = report.max_volume_error_m3;
-            in_blocks(
+            let weigh = |part: &mut (bool, f64),
+                         i: usize,
+                         weight: &mut f64,
+                         initial: &mut f64|
+             -> Result<(), Error> {
+                let (implicit, largest) = part;
+                *weight = 0.;
+                let p = position(dims, i);
+                if state.periodic.0[d] && p[d] == n {
+                    return Ok(());
+                }
+                if state.face_active(a, p) || next.face_active(a, p) {
+                    // A negative weight marks an explicit donor. A
+                    // positive one is D / θ, which turns an update into
+                    // the exported speed. Zero marks a fixed face or a
+                    // duplicate seam.
+                    let (mass, theta, error) = dual.weights(next, p, volume_error)?;
+                    *weight = if theta > 0. {
+                        checked(mass / theta)?
+                    } else {
+                        -mass
+                    };
+                    *implicit |= theta > 0.;
+                    *largest = largest.max(error);
+                } else if state.periodic.active_face(d, p[d], n) {
+                    // A fixed internal velocity enters the neighboring
+                    // dual control as a prescribed rigid-wall sample.
+                    let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
+                    let wall = sweep.momentum_wall.get(cut.face_body(a, i))?;
+                    *initial = wall.speed(d, x)?;
+                }
+                Ok(())
+            };
+            in_rows(
+                dims,
                 weights,
                 initial,
                 &mut cancel,
-                || (false, 0f64),
-                |(implicit, largest), i, weight, initial| {
-                    *weight = 0.;
-                    let p = position(dims, i);
-                    if state.periodic.0[d] && p[d] == n {
-                        return Ok(());
-                    }
-                    if state.face_active(a, p) || next.face_active(a, p) {
-                        // A negative weight marks an explicit donor. A
-                        // positive one is D / θ, which turns an update into
-                        // the exported speed. Zero marks a fixed face or a
-                        // duplicate seam.
-                        let (mass, theta, error) = dual.weights(next, p, volume_error)?;
-                        *weight = if theta > 0. {
-                            checked(mass / theta)?
-                        } else {
-                            -mass
-                        };
-                        *implicit |= theta > 0.;
-                        *largest = largest.max(error);
-                    } else if state.periodic.active_face(d, p[d], n) {
-                        // A fixed internal velocity enters the neighboring
-                        // dual control as a prescribed rigid-wall sample.
-                        let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
-                        let wall = sweep.momentum_wall.get(cut.face_body(a, i))?;
-                        *initial = wall.speed(d, x)?;
+                || ((false, 0f64), Runs::default()),
+                |(part, runs), p, weights, initial| {
+                    let row = dims[0] * (p[1] + dims[1] * p[2]) + p[0];
+                    runs.split(regular.as_ref(), a, p, weights.len(), dims);
+                    for (first, end, plain) in runs.pieces.drain(..) {
+                        let own = &mut weights[first..end];
+                        if !plain {
+                            for (i, weight) in (first..end).zip(own) {
+                                weigh(part, row + i, weight, &mut initial[i])?;
+                            }
+                            continue;
+                        }
+                        let p = [p[0] + first, p[1], p[2]];
+                        let mut part_of_rest = (false, 0f64);
+                        let error = Row::new(&dual, p).weights(
+                            next,
+                            p,
+                            volume_error,
+                            own,
+                            |offset, weights| {
+                                for (i, weight) in (first + offset..).zip(weights) {
+                                    weigh(&mut part_of_rest, row + i, weight, &mut initial[i])?;
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        part.0 |= part_of_rest.0;
+                        part.1 = part.1.max(part_of_rest.1).max(error);
                     }
                     Ok(())
                 },
-                |(part, error)| {
+                |((part, error), _)| {
                     implicit |= part;
                     report.dual_mass_error_kg = report.dual_mass_error_kg.max(error);
                     Ok(())
@@ -436,26 +519,66 @@ impl TransportWorkspace {
                     }
                 }
             }
-            // An explicit update reads only exported and initial speeds.
-            in_order(
+            // An explicit update reads only exported and initial speeds. Whole
+            // rows come first. They return the faces that they leave out.
+            let mut rest: Vec<usize> = Vec::new();
+            let (initial, weights) = (&*initial, &*weights);
+            in_rows(
+                dims,
                 &mut values[..],
-                weights_len,
+                &mut vec![(); weights_len], // takes no memory
                 &mut cancel,
-                |values, i| {
-                    if weights[i] < 0. {
-                        dual.update(i, position(dims, i), initial, weights, values)
-                            .map(Some)
-                    } else {
-                        Ok(None)
-                    }
-                },
-                |values, i, speed| {
-                    if let Some(speed) = speed {
-                        values[i] = speed;
+                || (Vec::new(), Runs::default()),
+                |(rest, runs), p, values, _| {
+                    let row = dims[0] * (p[1] + dims[1] * p[2]) + p[0];
+                    runs.split(regular.as_ref(), a, p, values.len(), dims);
+                    let mut leave = |first: usize, end: usize| {
+                        rest.try_reserve(end - first)
+                            .map_err(|_| Error::AllocationFailed)?;
+                        rest.extend((row + first..row + end).filter(|&i| weights[i] < 0.));
+                        Ok::<_, Error>(())
+                    };
+                    for (first, end, plain) in runs.pieces.drain(..) {
+                        if !plain {
+                            leave(first, end)?;
+                            continue;
+                        }
+                        let kernel = Row::new(&dual, [p[0] + first, p[1], p[2]]);
+                        let mut fresh = [0.; LANES];
+                        for start in (first..end).step_by(LANES) {
+                            let stop = end.min(start + LANES);
+                            let fresh = &mut fresh[..stop - start];
+                            if kernel.update(start - first, initial, weights, fresh) {
+                                values[start..stop].copy_from_slice(fresh);
+                            } else {
+                                leave(start, stop)?;
+                            }
+                        }
                     }
                     Ok(())
                 },
+                |(part, _)| {
+                    rest.try_reserve(part.len())
+                        .map_err(|_| Error::AllocationFailed)?;
+                    rest.extend(part);
+                    Ok(())
+                },
             )?;
+            in_order(
+                &mut values[..],
+                rest.len(),
+                &mut cancel,
+                |values, k| {
+                    let i = rest[k];
+                    dual.update(i, position(dims, i), initial, weights, values)
+                },
+                |values, k, speed| {
+                    values[rest[k]] = speed;
+                    Ok(())
+                },
+            )?;
+            drop(rest);
+            let initial = &mut sweep.velocity[d];
             let values = &next.velocity[d];
             // Speeds of the implicit controls themselves, by ascending face.
             let mut updated: Vec<(usize, f64)> = Vec::new();

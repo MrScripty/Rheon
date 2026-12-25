@@ -5,6 +5,7 @@ use crate::{CollisionMesh, GridGeometry, MeshPolicy};
 
 mod bore;
 mod divided;
+mod regular;
 
 const H: f64 = 0.125;
 const RHO: f64 = 2.;

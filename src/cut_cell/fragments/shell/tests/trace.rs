@@ -208,3 +208,23 @@ fn arbitrary_signed_full_panel_travel_matches_a_truncated_unit_time_box() {
         }
     }
 }
+
+#[test]
+fn a_phase_below_the_smallest_number_is_dry() {
+    let plate = leading_edge();
+    let query = section(&plate);
+    let cell = Bounds::CELL;
+    let corner = |k| {
+        query
+            .aperture_time_moments(cell, Axis::X, 1., [0., 1., 1.], k, [0.; 3])
+            .unwrap()
+    };
+    // The wet triangle in the corner has the area k² / 2.
+    let [start, end] = corner(1e-100);
+    assert!((start + end) / 5e-201 > 0.99 && (start + end) / 5e-201 < 1.01);
+    assert_eq!(corner(1e-156), [0.; 2]);
+    // The wet tetrahedron has the volume k³ / 6.
+    let volume = |k| query.clip_volume(cell, [1.; 3], k).unwrap();
+    assert!((volume(1e-100) / (1e-300 / 6.) - 1.).abs() < 0.01);
+    assert_eq!(volume(1e-103), 0.);
+}

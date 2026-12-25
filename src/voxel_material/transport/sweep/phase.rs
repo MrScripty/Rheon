@@ -2,6 +2,7 @@
 mod aperture;
 mod fragment;
 mod outlet;
+mod rows;
 mod tag;
 pub(in crate::voxel_material) use fragment::fragment_plane;
 mod work;
@@ -177,6 +178,8 @@ struct Rows<'a, 'b> {
     dt: f64,
     graph: &'a Graph<'b>,
     q: &'a Traces,
+    /// Treat voxels with one fluid together.
+    whole: bool,
 }
 
 impl Rows<'_, '_> {
@@ -198,11 +201,13 @@ impl Rows<'_, '_> {
         // Both the loop and an opening may ask for a cancellation.
         let cancel = std::cell::RefCell::new(cancel);
         let mut poll = || (*cancel.borrow_mut())();
+        let rest = self.one_fluid_traces(next, flags, report, &mut poll)?;
         in_order(
             &mut (next, flags, work),
-            self.graph.len(),
+            rest.len(),
             &mut poll,
-            |(next, _, _), i| {
+            |(next, _, _), k| {
+                let i = rest[k];
                 if i >= self.graph.n || self.graph.contacts(i).next().is_some() {
                     let mut traces = vec![0.; self.edges(i).count()];
                     let mut shared = false;
@@ -230,7 +235,8 @@ impl Rows<'_, '_> {
                 }
                 Ok(Found::Row(row, outlets))
             },
-            |(next, flags, work), i, found| {
+            |(next, flags, work), k, found| {
+                let i = rest[k];
                 let row = match found {
                     Found::Row(row, outlets) => {
                         for &(d, index, trace) in &outlets[..row.len] {
@@ -469,12 +475,16 @@ impl Rows<'_, '_> {
         mut cancel: impl FnMut() -> bool,
     ) -> Result<(), Error> {
         let fragment_error = report.max_fragment_error_m3;
+        let (flags, residual) = (&workspace.mass_defect, &workspace.residual);
+        let (rest, largest) = self.one_fluid_balance(next, flags, residual, &mut cancel)?;
+        report.max_phase_error_m3 = report.max_phase_error_m3.max(largest);
         in_order(
             &mut (next, work),
-            self.graph.len(),
+            rest.len(),
             &mut cancel,
-            |(next, work), i| self.balance(next, workspace, work, fragment_error, i),
-            |(next, work), i, balance| {
+            |(next, work), k| self.balance(next, workspace, work, fragment_error, rest[k]),
+            |(next, work), k, balance| {
+                let i = rest[k];
                 if let Some((value, difference)) = balance {
                     work.set(next, i, value);
                     report.max_phase_error_m3 = report.max_phase_error_m3.max(difference);
@@ -556,6 +566,7 @@ impl TransportWorkspace {
             dt,
             graph: &graph,
             q: &self.q,
+            whole: self.whole_rows(),
         };
         rows.traces(
             next,
