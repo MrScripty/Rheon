@@ -101,7 +101,7 @@ fn collect<const N: usize>(
             size += term.abs();
             odd |= (term.abs() < 1e-280) & (u[i] != 0.);
         }
-        odd |= ((strain.abs() < 1e-140) & (strain != 0.)) | !(size < 1e140);
+        odd |= ((strain.abs() < 1e-140) & (strain != 0.)) | (size >= 1e140) | size.is_nan();
         force[i] += link.pull * strain;
         squares[i] += link.shares * (strain * strain);
         scales[i] += link.shares * (size * size);
