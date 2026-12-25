@@ -119,6 +119,15 @@ impl Openings {
         }
     }
 
+    /// Whether a partly covered face with equal openings at both poses
+    /// belongs to a body at rest.
+    pub(super) fn at_rest(&self, axis: Axis, i: usize) -> bool {
+        match self {
+            Self::Prism(_) => false,
+            Self::Mesh(m) => m.untraced(axis, i),
+        }
+    }
+
     pub(super) fn face(&self, axis: Axis, i: usize) -> Result<SweptAperture, CutCellError> {
         match self {
             Self::Prism(p) => p.face(axis, i),

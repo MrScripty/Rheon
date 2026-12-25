@@ -148,6 +148,9 @@ impl Motion {
     ) -> Result<super::Cover> {
         let a = old.0.bodies.get(self.owner).ok_or(Invalid::InvalidShell)?;
         let b = next.0.bodies.get(self.owner).ok_or(Invalid::InvalidShell)?;
+        if self.at_rest() {
+            return Ok(b.cover.clone());
+        }
         Ok(a.cover.swept(&b.cover, self.bounds, self.drift))
     }
 
@@ -289,6 +292,10 @@ impl Motion {
             }
         }
         Ok(out)
+    }
+
+    pub(super) fn at_rest(&self) -> bool {
+        self.angle == 0. && self.shift == [0.; 3]
     }
 
     pub(super) fn spin(&self, r: Point) -> Point {

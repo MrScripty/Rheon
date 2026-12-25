@@ -63,6 +63,12 @@ fn moved(
     })
 }
 
+impl BodyMotion {
+    fn is_zero(&self) -> bool {
+        self.displacement_m == ZERO && self.rotation_rad == ZERO
+    }
+}
+
 fn check_ownership(combined: &CutCellGeometry, cuts: &[&CutCellGeometry], sweep: &MeshSweep) {
     let g = combined.geometry();
     let mut index = 0;
@@ -125,6 +131,7 @@ fn fixed_bracket_and_two_distinct_motions_match_independent_face_moments() {
     check_ownership(&old, &parts.each_ref().map(|p| &p.start), &sweep);
     check_ownership(&next, &parts.each_ref().map(|p| &p.end), &sweep);
     let singles = parts.each_ref().map(Case::sweep);
+    let mut at_rest = 0;
     for axis in Axis::ALL {
         let full = g.cell_volume() / H[axis.index()];
         let project = |a: SweptAperture| {
@@ -148,12 +155,22 @@ fn fixed_bracket_and_two_distinct_motions_match_independent_face_moments() {
                     *sum += value;
                 }
             }
+            // The poses hold the opening at a body at rest.
+            let [a, b] = [&old, &next].map(|cut| cut.open_areas(axis)[i]);
+            if sweep.untraced(axis, i) && a < full && a == b {
+                let owner = sweep.face_body(axis, i).unwrap();
+                assert!(motion[owner].is_zero());
+                close(a / full, expected[0]);
+                at_rest += 1;
+                continue;
+            }
             let observed = project(sweep.face(axis, i).unwrap());
             for (actual, expected) in observed.into_iter().zip(expected) {
                 close(actual, expected);
             }
         }
     }
+    assert!(at_rest > 0);
     // The aligned wall retracts immediately. Its mean opening is full,
     // yet a predictor still needs this body's speed on the initial wall.
     let i = g.face_unchecked(Axis::X, [27, 7, 7]);
@@ -214,12 +231,16 @@ fn every_body_slot_can_share_one_cartesian_column() {
     let next = moved(&old, &motion, LIMIT).unwrap();
     let sweep = MeshSweep::from_bodies(&old, &next, &motion, LIMIT, || false).unwrap();
     assert_eq!(old.body_count(), MAX_CUT_BODIES);
-    for i in 0..MAX_CUT_BODIES {
+    for (i, motion) in motion.iter().enumerate() {
         let index = g.face_unchecked(Axis::X, [4 * i + 2, 3, 3]);
         assert_eq!(old.face_body(Axis::X, index), Some(i));
         assert_eq!(next.face_body(Axis::X, index), Some(i));
         assert_eq!(sweep.face_body(Axis::X, index), Some(i));
-        assert_eq!(sweep.face(Axis::X, index).unwrap().area_m2, 0.);
+        assert_eq!(old.open_areas(Axis::X)[index], 0.);
+        assert_eq!(sweep.untraced(Axis::X, index), motion.is_zero());
+        if !motion.is_zero() {
+            assert_eq!(sweep.face(Axis::X, index).unwrap().area_m2, 0.);
+        }
     }
 }
 

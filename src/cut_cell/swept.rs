@@ -297,6 +297,9 @@ impl MeshSweep {
             for (owner, &desc) in motions.iter().enumerate() {
                 let motion = Motion::new(old, next, owner, desc, &mut work)?;
                 let mut cover = motion.cover(old, next)?;
+                budget
+                    .charge(budget.used + cover.allocated_bytes())
+                    .map_err(Failure::from)?;
                 let room = limit - budget.used;
                 for (other, path) in owners.iter_mut().zip(&paths) {
                     let path: &Motion = path;
@@ -314,7 +317,8 @@ impl MeshSweep {
             paths.as_slice()
         };
         let mut pieces = Vec::new();
-        for motion in all {
+        // The openings at a body at rest do not change. The caller has them.
+        for motion in all.iter().filter(|m| all.len() == 1 || !m.at_rest()) {
             motion.rasterize(old, next, &mut pieces, &mut budget, &mut work)?;
         }
         motion::reduce(&mut pieces, &mut work)?;
@@ -372,6 +376,14 @@ impl MeshSweep {
             return None;
         }
         self.owner(coordinate(self.grid.face_counts(axis), face), Some(axis))
+    }
+
+    /// True without a trace of a moving body, where [Self::face] reports a
+    /// fully open face. If both poses cover the same part of such a face, a
+    /// body at rest does, and that part is also the mean.
+    pub(crate) fn untraced(&self, axis: Axis, face: usize) -> bool {
+        let p = coordinate(self.grid.face_counts(axis), face);
+        self.find(axis.index(), p).is_none()
     }
 
     pub(crate) fn construction_bytes(&self) -> usize {
