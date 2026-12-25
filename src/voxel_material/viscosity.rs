@@ -131,6 +131,30 @@ impl WorkRoundoff {
     }
 }
 
+/// Energies (J) and power (W) of a friction update.
+#[derive(Default)]
+struct Advance {
+    before: f64,
+    after: f64,
+    update: f64,
+    work: f64,
+    absolute_work: f64,
+    energy: WorkRoundoff,
+    power: WorkRoundoff,
+}
+
+impl Advance {
+    fn absorb(&mut self, part: Self) -> Result<(), VoxelMaterialError> {
+        self.before = checked(self.before + part.before)?;
+        self.after = checked(self.after + part.after)?;
+        self.update = checked(self.update + part.update)?;
+        self.work = checked(self.work + part.work)?;
+        self.absolute_work = upper(self.absolute_work + part.absolute_work)?;
+        self.energy.absorb(part.energy)?;
+        self.power.absorb(part.power)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ViscosityReport {
     /// Tangential stress magnitudes over cut patches at the viscous stage.
@@ -959,6 +983,70 @@ impl MaterialViscosityWorkspace {
         .map(|(report, _, _)| report)
     }
 
+    /// Apply the friction on the faces of one axis. The speeds are kept out
+    /// of `state` meanwhile. Sums use fixed blocks of faces and so do not
+    /// depend on the number of threads.
+    fn advance_axis(
+        &self,
+        state: &VoxelMaterialState,
+        (axis, dt): (Axis, f64),
+        velocity: &mut [f64],
+        mass_at: &(
+             impl Fn(&VoxelMaterialState, Axis, [usize; 3], usize) -> Result<f64, VoxelMaterialError>
+             + Sync
+         ),
+        total: &mut Advance,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<(), VoxelMaterialError> {
+        let [nx, ny, _] = self.grid.face_counts(axis);
+        let ku = &self.ku[axis.index()];
+        let mut none = vec![(); velocity.len()]; // takes no memory
+        super::ordered::in_blocks(
+            velocity,
+            &mut none,
+            cancelled,
+            Advance::default,
+            |part, i, speed, ()| {
+                let p = [i % nx, i / nx % ny, i / (nx * ny)];
+                let mass = mass_at(state, axis, p, i)?;
+                if mass == 0. {
+                    return Ok(());
+                }
+                let old = *speed;
+                let force = ku[i];
+                if old.to_bits() == 0 && force == 0.0 {
+                    return Ok(());
+                }
+                let impulse = dt * force;
+                let delta = if impulse.abs() < f64::MIN_POSITIVE
+                    && force != 0.
+                    && mass.is_normal()
+                    && mass < 1.
+                {
+                    // Divide first if scaling by dt lost significant bits.
+                    state.viscous_product(-dt, force / mass)?
+                } else {
+                    -state.viscous_ratio(state.viscous_product(dt, force)?, mass)?
+                };
+                let new = state.viscous_sum(old + delta)?;
+                for (speed, energy) in [
+                    (old, &mut part.before),
+                    (new, &mut part.after),
+                    (delta, &mut part.update),
+                ] {
+                    let square = part.energy.square(mass, speed, false)?;
+                    *energy = checked(*energy + part.energy.product(0.5, square)?)?;
+                }
+                let work = part.power.product(old, force)?;
+                part.work = checked(part.work + work)?;
+                part.absolute_work = upper(part.absolute_work + upper(work.abs())?)?;
+                *speed = new;
+                Ok(())
+            },
+            |part| total.absorb(part),
+        )
+    }
+
     fn advance_with_mass(
         &mut self,
         state: &mut VoxelMaterialState,
@@ -970,70 +1058,42 @@ impl MaterialViscosityWorkspace {
             Axis,
             [usize; 3],
             usize,
-        ) -> Result<f64, VoxelMaterialError>,
+        ) -> Result<f64, VoxelMaterialError>
+        + Sync,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<(ViscosityReport, f64, f64), VoxelMaterialError> {
         let number = multiply(dt, spectral_bound)?;
         if number > 1.0 {
             return Err(VoxelMaterialError::ViscousStability { number });
         }
-        let mut before = 0.0;
-        let mut after = 0.0;
-        let mut update_energy = 0.0;
-        let mut work = 0.0;
-        let mut absolute_work = 0.0;
-        let mut energy_roundoff = WorkRoundoff::default();
+        let mut total = Advance::default();
         for axis in Axis::ALL {
             let d = axis.index();
-            let dims = self.grid.face_counts(axis);
-            for k in 0..dims[2] {
-                if cancelled() {
-                    return Err(VoxelMaterialError::Cancelled);
-                }
-                for j in 0..dims[1] {
-                    for i in 0..dims[0] {
-                        let p = [i, j, k];
-                        let index = self.grid.face_unchecked(axis, p);
-                        let mass = mass_at(state, axis, p, index)?;
-                        if mass == 0. {
-                            continue;
-                        }
-                        let old = state.velocity[d][index];
-                        let force = self.ku[d][index];
-                        if old.to_bits() == 0 && force == 0.0 {
-                            continue;
-                        }
-                        let impulse = dt * force;
-                        let delta = if impulse.abs() < f64::MIN_POSITIVE
-                            && force != 0.
-                            && mass.is_normal()
-                            && mass < 1.
-                        {
-                            // Divide first if scaling by dt lost significant bits.
-                            state.viscous_product(-dt, force / mass)?
-                        } else {
-                            -state.viscous_ratio(state.viscous_product(dt, force)?, mass)?
-                        };
-                        let new = state.viscous_sum(old + delta)?;
-                        for (speed, energy) in [
-                            (old, &mut before),
-                            (new, &mut after),
-                            (delta, &mut update_energy),
-                        ] {
-                            let square = energy_roundoff.square(mass, speed, false)?;
-                            *energy = checked(*energy + energy_roundoff.product(0.5, square)?)?;
-                        }
-                        let face_work = self.power_roundoff.product(old, force)?;
-                        work = checked(work + face_work)?;
-                        absolute_work = upper(absolute_work + upper(face_work.abs())?)?;
-                        state.velocity[d][index] = new;
-                    }
-                }
-            }
+            let mut velocity = std::mem::take(&mut state.velocity[d]);
+            let result = self.advance_axis(
+                state,
+                (axis, dt),
+                &mut velocity,
+                &mass_at,
+                &mut total,
+                &mut cancelled,
+            );
+            state.velocity[d] = velocity;
+            result?;
             state
                 .periodic
                 .copy_seam(&self.grid, axis, &mut state.velocity[d]);
         }
+        let Advance {
+            before,
+            after,
+            update: update_energy,
+            work,
+            absolute_work,
+            energy: mut energy_roundoff,
+            power,
+        } = total;
+        self.power_roundoff.absorb(power)?;
         let power_work_error = (work + self.prescribed_power - self.dissipation).abs();
         let power_budget = std::mem::take(&mut self.power_roundoff).budget(
             128 * self.grid.cell_len(),
