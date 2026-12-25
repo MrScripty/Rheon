@@ -14,7 +14,7 @@ use super::{
     Axis, CutCellGeometry, Error, Fragments, State, Walls, coordinate, patch_area,
     patches::WetWalls,
 };
-use crate::voxel_material::{face_mass, ordered::update};
+use crate::voxel_material::{carried_mass, ordered::update};
 
 mod opening;
 mod solve;
@@ -392,7 +392,7 @@ impl<'a> Near<'a> {
         let mut site = Site {
             axis: d,
             index,
-            mass: face_mass(state, state.liquid_fraction(), axis, p)?,
+            mass: carried_mass(state, axis, p)?,
             open,
             at: [0.5; 3],
             ..Site::default()

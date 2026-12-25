@@ -21,11 +21,11 @@ An extra `cuda` moves the pressure iterations to the GPU. The example uses
 | ---: | ---: | ---: | ---: | ---: |
 | 0° | 16 | 0.225 | 0.174 | 0 |
 | 0° | 24 | 0.209 | 0.152 | 0 |
-| 0° | 32 | 0.203 | 0.151 | 0 |
+| 0° | 32 | 0.198 | 0.145 | 0 |
 | 0° | 48 | 0.187 | 0.139 | 0 |
 | 0° | Published | 0.168 to 0.176 | | 0 |
 | 8° | 24 | 0.236 | 0.140 | 0.389 |
-| 8° | 32 | 0.231 | 0.141 | 0.340 |
+| 8° | 32 | 0.226 | 0.137 | 0.345 |
 | 8° | 48 | 0.217 | 0.129 | 0.343 |
 | 8° | 64 | 0.210 | 0.123 | 0.349 |
 | 8° | Published | 0.195 to 0.199 | | 0.381 to 0.396 |
@@ -33,7 +33,9 @@ An extra `cuda` moves the pressure iterations to the GPU. The example uses
 The published values are those of three solvers for 0° and two for 8° in
 [this paper](https://arxiv.org/pdf/2007.07347), Tables III and IV. The runs took
 12 seconds up to 32 voxels, 9 at 48 and 8 at 64. At 64 voxels the lift was still
-falling.
+falling. The rows with other than 32 voxels predate the use of the [same mass in
+friction and transport](voxel-pipe.md#friction-at-a-wall). It lowered the drag at
+32 voxels by 0.005 and raised the lift by 0.005.
 
 - The drag falls towards the published range on finer grids. It is 5% or more
   too high at 0° and 48 voxels, and at 8° and 64 voxels.
@@ -86,4 +88,7 @@ The other let the fluid at blocked faces slide along the wall.
 At 16 voxels per chord the steady load on the wing is 0.187, but the stream
 loses a momentum of only 0.179. The load is 5% larger. The probable cause is
 that the pressure accelerates the fluid in a cut voxel by its mean volume, while
-the load uses the open areas. This is not confirmed.
+the load uses the open areas. This is not confirmed. Friction in partly covered
+voxels also lost momentum until it used the [same mass as
+transport](voxel-pipe.md#friction-at-a-wall). The imbalance was not measured
+again since.
