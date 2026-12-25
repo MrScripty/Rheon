@@ -429,6 +429,8 @@ pub struct VoxelMaterialState {
     pub(crate) pressure: Vec<f64>,
     pub(crate) pressure_available: bool,
     pub(super) pressure_layer: Option<super::transport::PressureLayer>,
+    /// Real sizes of the voxels, if they are not all equal.
+    pub(super) stretch: Option<std::sync::Arc<super::stretch::Stretch>>,
     pub(crate) generation: u64,
     pub(crate) time: f64,
     allocated_bytes: usize,
@@ -541,11 +543,13 @@ impl VoxelMaterialState {
             pressure,
             pressure_available: false,
             pressure_layer: None,
+            stretch: None,
             generation: 0,
             time: 0.0,
             allocated_bytes,
         })
     }
+    /// The grid, or the lattice of a [super::StretchedGrid].
     pub fn geometry(&self) -> &GridGeometry {
         &self.grid
     }
@@ -640,7 +644,8 @@ impl VoxelMaterialState {
     pub fn developed_pressure_axis(&self) -> Option<Axis> {
         self.developed_axis.map(|d| Axis::ALL[d])
     }
-    /// Caller has already excluded dry cells.
+    /// Caller has already excluded dry cells. In units of the lattice, see
+    /// [Self::size].
     pub(crate) fn wet_volume(&self, cell: usize) -> f64 {
         self.cut_cell_geometry()
             .map_or(self.grid.cell_volume(), |g| g.fluid_volumes()[cell])

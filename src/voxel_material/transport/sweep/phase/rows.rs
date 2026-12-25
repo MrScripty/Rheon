@@ -73,6 +73,19 @@ fn keep(rest: &mut Vec<usize>, first: usize, plain: &[bool]) -> Result<(), Error
 }
 
 impl Rows<'_, '_> {
+    /// [Self::step] of up to [LANES] voxels of a row.
+    fn steps(&self, [x, j, k]: [usize; 3], count: usize) -> Lanes {
+        let mut out = [self.dt; LANES];
+        if let Some(stretch) = &self.state.stretch {
+            let across = stretch.width(1, j) * stretch.width(2, k);
+            let widths = &stretch.widths(0)[x..x + count];
+            for (step, width) in out.iter_mut().zip(widths) {
+                *step = self.dt / (width * across);
+            }
+        }
+        out
+    }
+
     /// Periodic axes would need faces across the seam.
     fn whole(&self) -> bool {
         self.whole && self.state.periodic.0 == [false; 3]
@@ -178,12 +191,13 @@ impl Rows<'_, '_> {
                     let own = &fractions[first..first + count];
                     let mut plain = one_fluid(self.graph, first, full, volumes, own);
                     let sides = Sides::new(state, self.q, [p[0] + start, p[1], p[2]]);
+                    let steps = self.steps([p[0] + start, p[1], p[2]], count);
                     let mut outgoing: Lanes = [0.; LANES];
                     let mut incoming: Lanes = [0.; LANES];
                     for side in 0..6 {
                         let high = side % 2 == 1;
                         for (i, &rate) in sides.rates(side, count).iter().enumerate() {
-                            let amount = (self.dt * rate).abs();
+                            let amount = (steps[i] * rate).abs();
                             let leaves = (rate > 0.) == high;
                             outgoing[i] += if leaves { amount } else { 0. };
                             incoming[i] += if leaves { 0. } else { amount };
@@ -261,6 +275,7 @@ impl Rows<'_, '_> {
                     let at = [x, p[1], p[2]];
                     let sides = Sides::new(state, self.q, at);
                     let carried = Sides::new(state, traces, at);
+                    let steps = self.steps(at, count);
                     let mut volume: Lanes = [full; LANES];
                     for side in 0..6 {
                         let high = side % 2 == 1;
@@ -270,7 +285,7 @@ impl Rows<'_, '_> {
                         for i in 0..count {
                             let rate = rates[i];
                             let leaves = (rate > 0.) == high;
-                            let amount = self.dt * rate.abs();
+                            let amount = steps[i] * rate.abs();
                             volume[i] += if leaves { -amount } else { amount };
                             // A reservoir supplies what enters at an end.
                             let known = (carried[i] == own[i]) & (leaves | !end);
@@ -287,10 +302,11 @@ impl Rows<'_, '_> {
                     let residual = &residual[first..first + count];
                     for i in 0..count {
                         let error = (full - volume[i]).abs();
+                        let share = steps[i] / self.dt;
                         plain[i] &= (flags[i] == 0.)
                             & (volume[i] > 0.)
-                            & (error <= budget + residual[i].abs());
-                        *largest = largest.max(if plain[i] { error } else { 0. });
+                            & (error <= budget + residual[i].abs() * share);
+                        *largest = largest.max(if plain[i] { error / share } else { 0. });
                         // Implicit voxels hold their solution here.
                         let fresh = &mut fresh[start + i];
                         *fresh = if plain[i] { own[i] } else { *fresh };

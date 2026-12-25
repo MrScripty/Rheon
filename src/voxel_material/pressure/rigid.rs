@@ -72,6 +72,9 @@ impl MaterialProjectionWorkspace {
     ) -> Result<ProjectedVelocity<'a>, Error> {
         let wall = Walls(walls);
         self.check_projection(state, &mut cancelled)?;
+        if state.stretch.is_some() {
+            return Err(Error::UnsupportedCutCellPhysics);
+        }
         if !dt.is_finite() || dt <= 0. {
             return Err(OperatorError::InvalidTimeStep.into());
         }
@@ -100,6 +103,9 @@ impl MaterialProjectionWorkspace {
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<ProjectedVelocity<'_>, Error> {
         self.check_projection(state, &mut cancelled)?;
+        if state.stretch.is_some() {
+            return Err(Error::UnsupportedCutCellPhysics);
+        }
         wall.validate(state)?;
         self.assemble_face_densities(state)?;
         let data = PressureData::Rigid {

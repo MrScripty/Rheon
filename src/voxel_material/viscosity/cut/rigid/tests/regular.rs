@@ -76,8 +76,12 @@ fn compare(state: &State) -> f64 {
             (&rows.ku[d], &strains.ku[d]),
             (&rows.row_bound[d], &strains.row_bound[d]),
         ] {
+            // The sizes of wider voxels enter in a different order.
+            let largest = b.iter().fold(0_f64, |m, b| m.max(b.abs()));
+            let error = if state.stretch.is_some() { 1e-13 } else { 0. };
             for (i, (a, b)) in a.iter().zip(b).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "axis {d}, face {i}: {a} {b}");
+                let same = a.to_bits() == b.to_bits() || (a - b).abs() <= error * largest;
+                assert!(same, "axis {d}, face {i}: {a} {b}");
             }
         }
     }
@@ -173,4 +177,67 @@ fn rows_match_for_fluid_at_rest_and_for_tiny_speeds() {
         _ => noise(i),
     };
     compare(&scene(|_, _| 1., mixed));
+}
+
+#[test]
+fn rows_match_beside_wider_voxels() {
+    let wide = [[9, 31], [4, 3], [3, 2]];
+    let mut state = scene(|_, _| 1., |i| noise(i) - 0.5);
+    state.stretch = Some(crate::voxel_material::stretch::sample(&state.grid, wide));
+    let share = compare(&state);
+    assert!(share > 0.8, "{share}");
+    let fraction = |[_, y, _]: [usize; 3], _| [1., 0.6, 0.][y.clamp(8, 10) - 8];
+    let mut state = scene(fraction, |i| noise(i) - 0.5);
+    state.stretch = Some(crate::voxel_material::stretch::sample(&state.grid, wide));
+    compare(&state);
+}
+
+#[test]
+fn a_linear_shear_flow_has_no_friction_force_in_uneven_voxels() {
+    let mut state = scene(|_, _| 1., |_| 0.);
+    let stretch = crate::voxel_material::stretch::sample(&state.grid, [[9, 31], [4, 3], [3, 2]]);
+    let grid = state.geometry().clone();
+    let center = |d: usize, i: usize| {
+        let edge = |i: usize| {
+            let widths = &stretch.widths(d)[..i];
+            grid.spacing()[d] * widths.iter().sum::<f64>()
+        };
+        0.5 * (edge(i) + edge(i + 1))
+    };
+    for axis in Axis::ALL {
+        let d = axis.index();
+        let [nx, ny, _] = grid.face_counts(axis);
+        for i in 0..grid.face_len(axis) {
+            let p = [i % nx, i / nx % ny, i / (nx * ny)];
+            let [a, b] = [(d + 1) % 3, (d + 2) % 3];
+            state.velocity[d][i] = 0.7 * center(a, p[a]) - 0.4 * center(b, p[b]);
+        }
+    }
+    state.stretch = Some(stretch.clone());
+    let marks = Marks::new(state.cut_cell_geometry().unwrap()).unwrap();
+    let mut out = Workspace::new(&grid, 64 << 20).unwrap();
+    out.assemble_around_walls(&state, &marks, &mut || false)
+        .unwrap();
+    let mut checked = 0;
+    for axis in Axis::ALL {
+        let d = axis.index();
+        let [nx, ny, _] = grid.face_counts(axis);
+        for i in 0..grid.face_len(axis) {
+            let p = [i % nx, i / nx % ny, i / (nx * ny)];
+            let near = |q: [usize; 3]| (0..3).any(|a| q[a] < 2 || q[a] + 2 > N[a]);
+            let body = p[0] > 13 && p[0] < 26 && p[1] > 2 && p[1] < 11;
+            if near(p) || body {
+                continue;
+            }
+            // Each strain alone is this large.
+            let strain = stretch.dual(d, p);
+            assert!(
+                out.ku[d][i].abs() < 1e-13 * strain,
+                "{axis:?} {p:?} {}",
+                out.ku[d][i]
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 5000, "{checked}");
 }

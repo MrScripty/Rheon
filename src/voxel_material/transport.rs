@@ -370,6 +370,13 @@ pub(crate) fn phase_volumes(
 ) -> Result<[f64; 2], VoxelMaterialError> {
     let grid = &state.grid;
     if let Some(cut) = state.cut_cell_geometry() {
+        if state.stretch.is_some() {
+            let volume = |i: usize| cut.fluid_volumes()[i] * state.size(coordinate(grid, i));
+            let total = |phase: fn(f64) -> f64| {
+                phase_sum(f.iter().enumerate().map(|(i, &f)| volume(i) * phase(f)))
+            };
+            return Ok([checked(total(|f| f)?)?, checked(total(|f| 1. - f)?)?]);
+        }
         return cut_phase_volumes(cut, f);
     }
     let fluid = || {
