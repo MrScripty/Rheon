@@ -59,19 +59,13 @@ fn scene_of(
 
 /// Compare both ways and return the share of forces that rows collected.
 fn compare(state: &State) -> f64 {
-    let wall = RigidWallVelocity {
-        translation_m_s: [0.3, -0.2, 0.1],
-        angular_velocity_rad_s: [0.4, 0.1, -0.7],
-        ..REST
-    };
-    let walls = [wall];
-    let walls = crate::voxel_material::moving::Walls(&walls);
+    let marks = Marks::new(state.cut_cell_geometry().unwrap()).unwrap();
     let run = |rows: bool| {
         let mut out = Workspace::new(state.geometry(), 64 << 20).unwrap();
         if rows {
-            out.assemble_around_walls(state, walls, &mut || false)
+            out.assemble_around_walls(state, &marks, &mut || false)
         } else {
-            out.assemble_every_strain(state, Region::Whole, Some(walls), &mut || false)
+            out.assemble_every_strain(state, Region::Whole, Some(&marks), &mut || false)
         }
         .unwrap();
         out
@@ -92,10 +86,12 @@ fn compare(state: &State) -> f64 {
     // Both are upper bounds. Rounding every term upwards adds a little more.
     close(rows.strain_work_scale, strains.strain_work_scale, 1e-10);
     assert_eq!(rows.prescribed_power, strains.prescribed_power);
-    assert_eq!(rows.wall_reaction, strains.wall_reaction);
-    let map =
-        crate::voxel_material::regular::Irregular::new(state, state.cut_cell_geometry().unwrap())
-            .unwrap();
+    let map = crate::voxel_material::regular::Irregular::new(
+        state,
+        state.cut_cell_geometry().unwrap(),
+        Some(marks.cells()),
+    )
+    .unwrap();
     let mut runs = Vec::new();
     let mut general = 0;
     let n = state.geometry().counts();
@@ -122,7 +118,7 @@ fn rows_reach_closed_walls_but_not_open_ends() {
     let mut runs = Vec::new();
     let mut general = |state: &State, axis, j, k| {
         let cut = state.cut_cell_geometry().unwrap();
-        let map = crate::voxel_material::regular::Irregular::new(state, cut).unwrap();
+        let map = crate::voxel_material::regular::Irregular::new(state, cut, None).unwrap();
         map.faces(axis, j, k, &mut runs);
         runs.iter().map(|r| r.1 - r.0).sum::<usize>()
     };

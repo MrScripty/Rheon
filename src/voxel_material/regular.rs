@@ -19,8 +19,13 @@ pub(super) struct Irregular {
 
 impl Irregular {
     /// A voxel is regular if it is entirely fluid, no wall closes one of its
-    /// faces and all adjacent voxels have the same liquid fraction.
-    pub fn new(state: &State, cut: &CutCellGeometry) -> Result<Self, Error> {
+    /// faces and all adjacent voxels have the same liquid fraction. The
+    /// caller can exclude `others`, one flag per voxel.
+    pub fn new(
+        state: &State,
+        cut: &CutCellGeometry,
+        others: Option<&[bool]>,
+    ) -> Result<Self, Error> {
         let counts = state.geometry().counts();
         let [nx, ny, nz] = counts;
         let rows = ny * nz;
@@ -37,6 +42,12 @@ impl Irregular {
             flags.resize(nx, false);
             for j in 0..ny {
                 mark(state, cut, [j, k], &mut flags);
+                if let Some(others) = others {
+                    let row = &others[nx * (j + ny * k)..][..nx];
+                    for (flag, &other) in flags.iter_mut().zip(row) {
+                        *flag |= other;
+                    }
+                }
                 let mut x = 0;
                 while let Some(first) = flags[x..].iter().position(|&f| f) {
                     let start = x + first;

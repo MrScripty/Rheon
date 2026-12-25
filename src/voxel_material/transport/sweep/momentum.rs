@@ -5,6 +5,7 @@ use super::{
     Axis, Error, MovingTransportReport, State, Sweep, TransportWorkspace, checked, roundoff,
 };
 use crate::voxel_material::moving::fragments::Budget;
+use crate::voxel_material::moving_share;
 use crate::voxel_material::ordered::{fold, in_blocks, in_order, in_rows};
 use crate::voxel_material::regular::Run;
 use crate::voxel_material::transport::{MomentumFluxes, adjacent_cell, face_side};
@@ -31,34 +32,6 @@ pub(super) fn dual_mass(state: &State, a: Axis, p: Point) -> f64 {
     let mut low = p;
     low[d] = state.periodic.previous(d, p[d], n);
     0.5 * (mass(low) + mass(p))
-}
-
-/// Share of the fluid in a dual control that moves at the speed of its face.
-/// Behind a thin plate that covers part of the face, the flow slows down to
-/// the full width again. The fluid then carries the momentum of the flux
-/// through the opening, ρ α A h u, which also balances the pressure force
-/// α A on the opening. Without this a partly covered voxel leaks momentum.
-pub(super) fn moving_share(state: &State, next: &State, a: Axis, p: Point) -> f64 {
-    let grid = state.geometry();
-    let n = grid.counts()[a.index()];
-    let index = grid.face_unchecked(a, p);
-    let mut opening = 0.;
-    let mut wet = 0.;
-    for s in [state, next] {
-        let Some(cut) = s.cut_cell_geometry() else {
-            return 1.;
-        };
-        opening += cut.open_areas(a)[index] * grid.spacing()[a.index()];
-        let volume = |q| s.wet_volume(grid.cell_unchecked(q));
-        wet += if !s.periodic.0[a.index()] && face_side(p[a.index()], n).is_some() {
-            volume(adjacent_cell(grid, a, p))
-        } else {
-            let mut low = p;
-            low[a.index()] = s.periodic.previous(a.index(), p[a.index()], n);
-            0.5 * (volume(low) + volume(p))
-        };
-    }
-    if opening < wet { opening / wet } else { 1. }
 }
 
 pub(super) struct Dual<'a> {
@@ -166,7 +139,7 @@ impl Dual<'_> {
                 budget,
             });
         }
-        let moving = old_mass * moving_share(self.state, next, self.axis, p);
+        let moving = old_mass * moving_share(&[self.state, next], self.axis, p);
         let (mass, implicit) = if outgoing > 0.5 * moving {
             (0.5 * moving + incoming, 1. - 0.5 * moving / outgoing)
         } else {
@@ -302,7 +275,7 @@ fn hand_over(next: &mut State, a: Axis, excess: &[Excess]) -> Result<f64, Error>
                 continue;
             };
             if next.interior_face(a, q) {
-                let mass = dual_mass(next, a, q) * moving_share(next, next, a, q);
+                let mass = dual_mass(next, a, q) * moving_share(&[next], a, q);
                 *slot = (next.geometry().face_unchecked(a, q), mass);
                 total += mass;
             }
@@ -630,7 +603,7 @@ impl TransportWorkspace {
                     } else {
                         let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
                         let speed = sweep.momentum_wall.get(end.face_body(a, i))?.speed(d, x)?;
-                        let mass = dual_mass(next, a, p) * moving_share(state, next, a, p);
+                        let mass = dual_mass(next, a, p) * moving_share(&[state, next], a, p);
                         (mass * (end_speed(i, values[i])? - speed), mass)
                     };
                     if checked(momentum)? != 0. {

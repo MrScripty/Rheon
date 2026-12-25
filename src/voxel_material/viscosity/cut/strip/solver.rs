@@ -433,7 +433,7 @@ impl WallStrips {
         let profiles = s.strips.as_ref().ok_or(Error::GeometryMismatch)?;
         ws.reset();
         ws.assemble_bulk(s, Region::Whole, cancelled)?;
-        ws.assemble_exterior_shear(s, Region::Whole, &mut *cancelled)?;
+        ws.assemble_exterior_shear(s, Region::Whole, None, &mut *cancelled)?;
         let h = s.grid.spacing();
         let full = multiply(self.scratch.mu, s.grid.cell_volume())?;
         for (i, line) in self.layout.lines.iter().enumerate() {

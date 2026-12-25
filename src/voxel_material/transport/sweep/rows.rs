@@ -2,7 +2,8 @@
 //!
 //! Every value agrees in every bit with [Dual]. A piece of a row that holds
 //! anything unusual, such as an implicit neighbor, is left to it.
-use super::momentum::{Dual, dual_mass, moving_share};
+use super::momentum::{Dual, dual_mass};
+use crate::voxel_material::moving_share;
 use crate::voxel_material::{
     VoxelMaterialError as Error, VoxelMaterialState as State,
     regular::{Irregular, Run, merge},
@@ -28,7 +29,10 @@ impl Regular {
         end: &CutCellGeometry,
     ) -> Result<Self, Error> {
         Ok(Self {
-            maps: [Irregular::new(state, start)?, Irregular::new(next, end)?],
+            maps: [
+                Irregular::new(state, start, None)?,
+                Irregular::new(next, end, None)?,
+            ],
             closed: state
                 .open_boundaries()
                 .0
@@ -170,7 +174,7 @@ impl<'a> Row<'a> {
         Mass {
             old,
             new: dual_mass(next, self.dual.axis, p),
-            moving: old * moving_share(state, next, self.dual.axis, p),
+            moving: old * moving_share(&[state, next], self.dual.axis, p),
             scale: rho * state.geometry().cell_volume(),
             allowance: rho * max_volume_error_m3,
         }

@@ -79,9 +79,11 @@ piston rod can. A [piston](../../docs/implementation/voxel-piston.md) fills its
 duct and pushes water through a slit. A
 [cylinder that sheds vortices](../../docs/implementation/voxel-cylinder.md)
 compares the donor and limited momentum transport of moving solids. A
-[wing section](../../docs/implementation/voxel-wing.md) reproduces published lift
-but shows that a uniform grid overestimates the drag of a thin nose. A
+[wing section](../../docs/implementation/voxel-wing.md) shows that a uniform grid
+overestimates the drag and underestimates the lift of a thin wing. A
 [jug](../../docs/implementation/voxel-pour.md) pours water into a cup.
+A [pipe that widens](../../docs/implementation/voxel-pipe.md) and a cylinder that
+turns in a bore check wall friction against exact solutions.
 [Whole rows](../../docs/implementation/voxel-whole-rows.md) of plain voxels skip the
 general treatment next to walls.
 The default simulation and its recordings retain donor phase transport.
