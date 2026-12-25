@@ -78,6 +78,7 @@ width of the voxel. The solver used to give the whole voxel the speed of the
 gap. This leaked momentum. The force was then 11 to 22% too low at 0.4, 0.6
 and 0.7, and the loads on plate and piston differed by up to 10%. Now the
 fluid of such a face carries the momentum ρ α A h u, where α is its open part.
+The [friction](voxel-pipe.md#friction-at-a-wall) acts on the same mass.
 
 [Fixed solids](voxel-cut-cells.md) outside of `MovingCutTank` still use the full
 mass.

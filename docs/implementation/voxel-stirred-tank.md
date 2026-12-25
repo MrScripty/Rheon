@@ -48,7 +48,7 @@ averaged from turn 1 to turn 1.5:
 | Voxels per blade thickness | 0.4 | 0.6 | 0.8 | 1.2 |
 | Power number, before the fix | 5.69 | 5.91 | 6.61 | 6.75 |
 | Power number, after the fix | 5.96 | 6.07 | 6.70 | - |
-| Power number, current wall friction | 5.80 | 5.89 | 6.27 | - |
+| Power number, current wall friction | 5.80 | 5.87 | 6.23 | - |
 | Against the measurement | -6% | -5% | +1% | - |
 
 The fix lets a blade that covers part of a voxel [keep the momentum of the
@@ -60,7 +60,7 @@ close match at 64 voxels does not show that the error is 1%. Expect errors of
 about 10% in the power of a thin paddle at these resolutions.
 
 The friction part of the power number was 0.07 at 64 voxels with the former
-friction and is 0.48 now. Trial steps are rarely rejected any more: once in 477
+friction and is 0.48 now. Trial steps are rarely rejected any more: twice in 476
 steps at 64 voxels, where the former friction needed 467 retries in 481 steps.
 
 - At 48 voxels the power number of A-5 stays between 5.84 and 5.96 per turn

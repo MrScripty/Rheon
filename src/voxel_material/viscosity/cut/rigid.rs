@@ -6,7 +6,7 @@ use super::{
 };
 use crate::CutCellWall;
 use crate::voxel_material::{
-    ViscosityReport, coordinate,
+    ViscosityReport, carried_mass, coordinate,
     moving::{Walls, fragments::Fragments},
 };
 pub(in crate::voxel_material::viscosity) use near::Marks;
@@ -56,7 +56,10 @@ impl Workspace {
         if multiply(dt, bound)? <= 1. {
             Near::new(state, cut, wall, fragments, &marks)?.solve(self, dt, &mut cancelled)?;
         }
-        self.advance_viscosity(state, dt, bound, Region::Whole, cancelled)
+        // Partly covered faces lie in marked voxels, so the smaller mass
+        // does not enter the bound.
+        let mass = |s: &State, axis, p, _| carried_mass(s, axis, p);
+        self.advance_with_mass(state, dt, bound, true, mass, cancelled)
             .map(|(report, _, _)| report)
     }
 

@@ -393,8 +393,7 @@ fn a_slanted_body_and_its_fluid_exchange_momentum_and_power_exactly() {
             speeds
                 .map(|(i, u)| {
                     let p = [i % nx, i / nx % ny, i / (nx * ny)];
-                    let f = state.liquid_fraction();
-                    u * crate::voxel_material::face_mass(state, f, axis, p).unwrap()
+                    u * crate::voxel_material::carried_mass(state, axis, p).unwrap()
                 })
                 .sum::<f64>()
         })

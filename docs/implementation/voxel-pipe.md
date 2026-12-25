@@ -56,20 +56,18 @@ value, averaged over the last twentieth of each run:
 | Voxels, Reynolds number | Friction | Cylinder torque | Bore torque | Error of the speed |
 | --- | --- | ---: | ---: | ---: |
 | 8, 4 | former | 1.070 | 1.077 | 6.1% |
-| 8, 4 | new | 1.035 | 1.020 | 2.1% |
+| 8, 4 | current | 1.021 | 1.020 | 2.1% |
 | 8, 20 | former | 1.095 | 1.090 | 6.5% |
-| 8, 20 | new | 1.103 | 1.049 | 4.0% |
+| 8, 20 | current | 1.062 | 1.048 | 4.0% |
 | 16, 20 | former | 1.030 | 1.030 | 2.9% |
-| 16, 20 | new | 1.093 | 1.005 | 1.1% |
+| 16, 20 | current | 1.020 | 1.012 | 1.3% |
 
-At 16 voxels the flow was still settling. The bore torque was rising by 0.004
-and the cylinder torque falling by 0.001 per 0.23 time units.
+At 16 voxels the flow was still settling. The former friction was stopped at
+time 5 and the current one at 6, when the bore torque still rose by 0.002 per
+0.3 time units.
 
-**The torque on the cylinder is not reliable here.** In steady flow both torques
-must be equal. With the new friction they differ by 5% at 8 voxels and by more
-at 16. The pressure adds no torque, and the difference falls to 1.5% at a
-Reynolds number of 4. It therefore arises in the transport of momentum, which
-is only first order next to walls. The cause is not confirmed.
+In steady flow both torques must be equal. The remaining difference of about 1%
+at a Reynolds number of 20 is not explained. It almost vanishes at 4.
 
 ## Friction at a wall
 
@@ -87,6 +85,10 @@ now works as follows in every voxel that holds or touches a wall:
   exact for a linear profile, however the wall cuts the voxel.
 - The load on a body follows from the work of its motion. A fluid that moves
   with the body has no friction, and momentum and energy balance to rounding.
+- Friction acts on the mass that carries the momentum of a face in
+  [transport](voxel-piston.md#momentum-in-partly-covered-voxels). A first version
+  of this rule used the whole mass. Part of each impulse was then lost, and the
+  torque on the turning cylinder was 9% too high at 16 voxels.
 - These strains use the speeds at the end of the step. Slivers of fluid hold
   almost no mass and follow their wall, without shorter steps. The rest of the
   friction is explicit as before.

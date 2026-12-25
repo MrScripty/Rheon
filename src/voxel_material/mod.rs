@@ -302,6 +302,50 @@ pub(crate) fn face_mass(
     Ok(m)
 }
 
+/// Share of the fluid beside a face that moves at the speed of the face, with
+/// openings and volumes summed over `states`. Behind a thin plate that covers
+/// part of the face, the flow slows down to the full width again. The fluid
+/// then carries the momentum of the flux through the opening, ρ α A h u,
+/// which also balances the pressure force α A on the opening. Transport and
+/// friction must use the same share, or momentum leaks in partly covered
+/// voxels.
+pub(crate) fn moving_share(states: &[&VoxelMaterialState], axis: Axis, p: [usize; 3]) -> f64 {
+    let d = axis.index();
+    let mut opening = 0.;
+    let mut wet = 0.;
+    for s in states {
+        let Some(cut) = s.cut_cell_geometry() else {
+            return 1.;
+        };
+        let grid = &s.grid;
+        let n = grid.counts()[d];
+        opening += cut.open_areas(axis)[grid.face_unchecked(axis, p)] * grid.spacing()[d];
+        let volume = |q| s.wet_volume(grid.cell_unchecked(q));
+        wet += if !s.periodic.0[d] && (p[d] == 0 || p[d] == n) {
+            volume(boundary::adjacent_cell(grid, axis, p))
+        } else {
+            let mut low = p;
+            low[d] = s.periodic.previous(d, p[d], n);
+            0.5 * (volume(low) + volume(p))
+        };
+    }
+    if opening < wet { opening / wet } else { 1. }
+}
+
+/// Mass in kg that carries the momentum of a face next to a moving solid.
+pub(crate) fn carried_mass(
+    state: &VoxelMaterialState,
+    axis: Axis,
+    p: [usize; 3],
+) -> Result<f64, VoxelMaterialError> {
+    let mass = face_mass(state, &state.liquid_fraction, axis, p)?;
+    // Fixed faces and the second copy of a periodic face have none.
+    if mass == 0. {
+        return Ok(0.);
+    }
+    Ok(mass * moving_share(&[state], axis, p))
+}
+
 /// Largest geometric row sum for an explicit finite-volume diffusion
 /// stencil. Including exterior faces bounds every allowed wall condition.
 /// Heat and constituent transport apply their own material factors.
