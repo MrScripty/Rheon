@@ -136,6 +136,11 @@ impl Moments {
             measure *= width;
         }
         if !measure.is_normal() {
+            // A film of the phase can get thinner than the smallest number.
+            // It is dry then, as at exact zero.
+            if plic && measure.abs() < f64::MIN_POSITIVE {
+                return Ok(Projection::default());
+            }
             return Err(Error::InsufficientPrecision);
         }
         Ok(Projection {
