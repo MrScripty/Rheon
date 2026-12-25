@@ -11,8 +11,6 @@ struct Coord {
 
 struct Shape {
     int n[3], cells, periodic;
-    // The host adds the normal strains that a moving wall takes part in.
-    int moving;
     double h[3];
 
     __host__ __device__ int faces(int d) const { return cells + cells / n[d]; }
@@ -141,8 +139,6 @@ __device__ Totals sample(Shape s, Fields f, Coord p, int a, int b) {
         ++high.v[a];
         double c = divide(1.0, s.h[a]);
         Dof terms[2] = {{a, s.face(a, p), -c}, {a, s.face(a, high), c}};
-        if (s.moving && (f.mass[a][terms[0].index] == 0 || f.mass[a][terms[1].index] == 0))
-            return {};
         return strain(f, terms, 2, mul(2.0, mu));
     }
     if ((!s.wraps(a) && p.v[a] == 0) || (!s.wraps(b) && p.v[b] == 0)) return {};
@@ -226,10 +222,9 @@ struct Owner {
         fields.sums = reinterpret_cast<Totals*>(next);
         return 0;
     }
-    int run(int periodic, int moving, const double* h, const double* const* u, double* const* ku,
+    int run(int periodic, const double* h, const double* const* u, double* const* ku,
             double* const* bounds, double* totals) {
         shape.periodic = periodic;
-        shape.moving = moving;
         int nblocks = blocks(shape.cells);
         int code = cudaMemcpyAsync(fields.mu, ku[0], shape.cells * sizeof(double),
                                    cudaMemcpyHostToDevice, stream);
@@ -295,10 +290,10 @@ extern "C" void rheon_cut_destroy(cut::Owner* owner) {
     DeviceScope scope(0);
     delete owner;
 }
-extern "C" int rheon_cut_strain(cut::Owner* owner, int periodic, int moving, const double* h,
+extern "C" int rheon_cut_strain(cut::Owner* owner, int periodic, const double* h,
                                 const double* const* u, double* const* ku, double* const* bounds,
                                 double* totals) {
     DeviceScope scope(0);
     if (scope.status) return scope.status;
-    return owner->run(periodic, moving, h, u, ku, bounds, totals);
+    return owner->run(periodic, h, u, ku, bounds, totals);
 }

@@ -55,6 +55,9 @@ times its area.
 | 0.6 | 2.303 | 2.128 (-8%) | 2.189 (-5%) |
 | 0.7 | 1.165 | 1.043 (-10%) | 1.095 (-6%) |
 
+These runs predate the current [wall friction](voxel-pipe.md#friction-at-a-wall).
+It changes the force at 0.5 and 320 voxels per metre from 4.464 to 4.447.
+
 The half duct is 8 voxels high at 160 voxels per metre and 16 at 320. The
 plate of 2 mm is thinner than a voxel in both.
 
@@ -76,10 +79,5 @@ gap. This leaked momentum. The force was then 11 to 22% too low at 0.4, 0.6
 and 0.7, and the loads on plate and piston differed by up to 10%. Now the
 fluid of such a face carries the momentum ρ α A h u, where α is its open part.
 
-Two related limits remain:
-
-- The friction step still gives the voxel its full mass. A smaller one would
-  need shorter steps in narrow gaps. The friction on the edge of a thin plate
-  is therefore too weak.
-- [Fixed solids](voxel-cut-cells.md) outside of `MovingCutTank` still use the
-  full mass.
+[Fixed solids](voxel-cut-cells.md) outside of `MovingCutTank` still use the full
+mass.

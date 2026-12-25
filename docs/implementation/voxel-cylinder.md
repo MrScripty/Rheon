@@ -40,28 +40,32 @@ At 12 voxels per diameter, over the whole periods in the last 30 of 60 seconds:
 
 | Quantity | Donor | Limited | Free stream, published |
 | --- | ---: | ---: | ---: |
-| Drag coefficient | 1.534 | 1.530 | 1.34 to 1.38 |
-| Lift coefficient, rms | 0.101 | 0.198 | 0.23 to 0.25 |
-| Strouhal number | 0.149 | 0.173 | 0.165 to 0.167 |
+| Drag coefficient | 1.603 | 1.610 | 1.34 to 1.38 |
+| Lift coefficient, rms | 0.116 | 0.251 | 0.23 to 0.25 |
+| Strouhal number | 0.145 | 0.169 | 0.165 to 0.167 |
 
 The published values come from two papers, [1](https://arxiv.org/pdf/1609.04364)
 and [2](https://arxiv.org/pdf/1804.01274).
 
 - The donor method damps the wake. The lift is less than half of the published
-  value and the vortices shed 10% too slowly.
-- The limited method doubles the lift and brings the Strouhal number within 5%.
-  The lift is still 14% to 21% too low.
-- The drag hardly depends on the method. It is 11% to 14% too high in both.
+  value and the vortices shed 12% too slowly.
+- The limited method doubles the lift and brings it and the Strouhal number to
+  the upper end of the published range or 1% above it.
+- The drag hardly depends on the method. It is 16% to 20% too high in both.
+- With the friction before the [current wall rule](voxel-pipe.md#friction-at-a-wall)
+  the limited method gave a drag of 1.530, a lift of 0.198 and a Strouhal number
+  of 0.173.
 
 The setups differ. Here the stream is 12 diameters wide with slip walls and
 starts 5 diameters ahead of the cylinder. Both usually raise the drag and the
 Strouhal number. No run with a wider tank or a finer grid has confirmed how much
 of the difference this explains, so these numbers show the effect of the method
-and do not validate the drag.
+and do not validate the drag. The close lift may be partly luck for the same reason.
 
 ## Other cases
 
-The limited method is sharper, not always closer to a reference:
+The limited method is sharper, not always closer to a reference. These runs
+predate the current wall friction:
 
 | Case | Reference | Donor | Limited |
 | --- | ---: | ---: | ---: |

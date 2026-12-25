@@ -1,5 +1,6 @@
 use super::*;
 use crate::solid_mask::OccupiedSolid;
+use crate::voxel_material::RigidWallVelocity;
 use crate::voxel_material::{ForceTorque, Inflow, MaterialPair, MaterialProperties, OpenFace};
 use crate::{CollisionMesh, GridGeometry, MeshPolicy};
 
@@ -58,13 +59,24 @@ fn block(high_x: f64, periodic_x: bool) -> State {
     .unwrap()
 }
 
+/// Fluid parts at the current pose, if the body divides a voxel.
+pub(super) fn parts(state: &State) -> Option<Fragments> {
+    let split = state.cut_cell_geometry().unwrap().has_split_cells();
+    let mut budget = crate::voxel_material::moving::fragments::Budget {
+        used: 0,
+        limit: LIMIT,
+    };
+    split.then(|| Fragments::initial(state, &mut budget).unwrap())
+}
+
 fn advance(state: &mut State, wall: RigidWallVelocity) -> ViscosityReport {
     let mut workspace = Workspace::new(state.geometry(), LIMIT).unwrap();
+    let parts = parts(state);
     let report = workspace
         .apply_rigid_wall(
             state,
             crate::voxel_material::moving::Walls(&[wall]),
-            None,
+            parts.as_ref(),
             DT,
             || false,
         )
@@ -107,6 +119,20 @@ fn set_field(state: &mut State, field: impl Fn([f64; 3]) -> [f64; 3]) {
     }
 }
 
+/// Like [set_field], with the mean over each opening of a cut face.
+fn set_openings(state: &mut State, field: impl Fn([f64; 3]) -> [f64; 3]) {
+    set_field(state, &field);
+    for (axis, index, position) in super::near::tests::openings(state) {
+        state.velocity[axis][index] = field(position)[axis];
+    }
+}
+
+fn unchanged(state: &State, before: &[Vec<f64>; 3]) {
+    for (a, b) in state.velocity.iter().flatten().zip(before.iter().flatten()) {
+        assert!((a - b).abs() < 1e-14, "{a} vs {b}");
+    }
+}
+
 fn near(actual: f64, expected: f64) {
     assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
 }
@@ -128,18 +154,21 @@ fn matching_translation_and_rigid_spin_produce_no_strain() {
             };
             state.open.0[..2].fill([Some(pressure); 2]);
             wall.angular_velocity_rad_s[2] = 2.;
-            set_field(&mut state, |[x, y, _]| [1. - 2. * y, 2. * x - 1., 0.]);
+            set_openings(&mut state, |[x, y, _]| [1. - 2. * y, 2. * x - 1., 0.]);
         } else {
             wall.translation_m_s[0] = 0.5;
             set_field(&mut state, |_| [0.5, 0., 0.]);
         }
         let initial = state.velocity.clone();
         let report = advance(&mut state, wall);
-        assert_eq!(state.velocity, initial);
-        assert_eq!(report.wall_reaction, ForceTorque::default());
-        assert_eq!(report.cut_wall_shear.unwrap().peak_magnitude_pa, 0.);
-        assert_eq!(report.dissipation, 0.);
-        assert_eq!(report.prescribed_work_j, 0.);
+        unchanged(&state, &initial);
+        for d in 0..3 {
+            near(report.wall_reaction.force_n[d], 0.);
+            near(report.wall_reaction.torque_n_m[d], 0.);
+        }
+        near(report.cut_wall_shear.unwrap().peak_magnitude_pa, 0.);
+        near(report.dissipation, 0.);
+        near(report.prescribed_work_j, 0.);
     }
 }
 
@@ -152,17 +181,21 @@ fn translating_cube_in_still_fluid_has_opposing_normal_and_tangential_reactions(
             ..REST
         };
         let report = advance(&mut state, wall);
-        // Four tangential faces of area 1/4 sampled at h/2. Two normal
-        // faces each support 16 bulk rows with stiffness 2 mu h.
+        // Four tangential faces of area 1/4 sampled at h/2. At each end
+        // 16 voxels resist the approach with a stiffness of 3 mu h. The
+        // fluid starts to follow within the step, so the load is lower.
         let shear = MU * speed / (0.5 * H);
-        let normal = 2. * 16. * (2. * MU * H) * speed;
-        let force = -(shear + normal);
+        let normal = 2. * 16. * (3. * MU * H) * speed;
+        let force = report.wall_reaction.force_n[0];
+        let share = -force / (shear + normal);
+        assert!((0.98..1.).contains(&share), "{share}");
         let stress = report.cut_wall_shear.unwrap();
-        near(stress.peak_magnitude_pa, shear.abs());
-        near(stress.mean_magnitude_pa, shear.abs() * 4. / 6.);
-        near(report.wall_reaction.force_n[0], force);
-        near(report.dissipation, -speed * force);
+        let share = stress.peak_magnitude_pa / shear.abs();
+        assert!((0.98..1.).contains(&share), "{share}");
+        let share = stress.mean_magnitude_pa / (shear.abs() * 4. / 6.);
+        assert!((0.98..1.).contains(&share), "{share}");
         near(report.prescribed_work_j, -DT * speed * force);
+        assert!(report.dissipation > 0. && report.implicit_damping_j > 0.);
         assert!(report.kinetic_after > 0.);
         let impulse = RHO * H.powi(3) * state.velocity(Axis::X).iter().sum::<f64>();
         near(impulse / DT, -force);
@@ -203,28 +236,13 @@ fn rotating_body_power_and_torque_match_the_staggered_impulse() {
 }
 
 #[test]
-fn stationary_pose_preserves_the_existing_velocity_update_and_stability_bound() {
-    let mut moving = block(0.6875, true);
-    let mut fixed = block(0.6875, true);
-    for state in [&mut moving, &mut fixed] {
-        set_field(state, |[_, y, z]| [y * z, 0., 0.]);
-    }
-    let mut workspace = Workspace::new(fixed.geometry(), LIMIT).unwrap();
-    let ordinary = workspace.apply(&mut fixed, DT, || false).unwrap();
-    let motion = advance(&mut moving, REST);
-    assert_eq!(ordinary.dissipation, motion.dissipation);
-    assert_eq!(ordinary.spectral_bound, motion.spectral_bound);
-    assert_eq!(moving.velocity, fixed.velocity);
-    assert_eq!(motion.prescribed_work_j, 0.);
-}
-
-#[test]
 fn a_thin_fluid_sliver_does_not_control_the_explicit_time_step() {
     let wall = RigidWallVelocity {
         translation_m_s: [0.125, 0.25, 0.],
         ..REST
     };
-    let reference = advance(&mut block(0.75, false), wall);
+    let mut plain = block(0.75, false);
+    let reference = advance(&mut plain, wall);
     let mut state = block(0.75 - H * 2_f64.powi(-20), false);
     assert!(
         state
@@ -235,7 +253,16 @@ fn a_thin_fluid_sliver_does_not_control_the_explicit_time_step() {
             .any(|&v| v > 0. && v < H.powi(3) * 1e-6)
     );
     let report = advance(&mut state, wall);
-    assert!(report.spectral_bound < 2. * reference.spectral_bound);
+    // Faces beside the sliver have half the usual mass.
+    assert!(report.spectral_bound <= 2. * reference.spectral_bound);
+    // All faces in the sliver move with the wall that they touch.
+    let cut = state.cut_cell_geometry().unwrap();
+    let thin = cut.open_areas(Axis::Y).iter().zip(state.velocity(Axis::Y));
+    let mut count = 0;
+    for (_, &speed) in thin.filter(|(a, _)| **a > 0. && **a < H * H * 1e-5) {
+        count += usize::from((speed / 0.25 - 1.).abs() < 1e-2);
+    }
+    assert_eq!(count, 4 * 5);
 }
 
 fn plate(side: usize, gap: f64) -> State {
@@ -270,46 +297,6 @@ fn plate(side: usize, gap: f64) -> State {
 }
 
 #[test]
-fn an_unresolved_mac_height_uses_the_physical_gap_for_couette_shear_and_work() {
-    for side in [0, 1] {
-        for g in [0.25 * H, 0.6 * H] {
-            let mut state = plate(side, g);
-            state.no_slip_walls.0[1][side] = true;
-            let speed = 0.25;
-            let wall = RigidWallVelocity {
-                translation_m_s: [speed, 0., 0.],
-                ..REST
-            };
-            set_field(&mut state, |_| [0.5 * speed, 0., 0.]);
-            let mut workspace = Workspace::new(state.geometry(), LIMIT).unwrap();
-            let cut = state.cut_cell_geometry().unwrap();
-            let mut area = 0.;
-            for patch in cut.walls() {
-                let a = patch_area(patch).unwrap();
-                if let Some((force, distance)) = workspace
-                    .cap_gap(&state, cut, Mover::only(wall), patch, a, MU)
-                    .unwrap()
-                {
-                    near(distance, g / 2.);
-                    near(force[0], -MU * speed * a / g);
-                    area += a;
-                }
-            }
-            near(area, 0.25);
-            near(workspace.wall_reaction.force_n[0], -MU * speed * area / g);
-            near(workspace.prescribed_power, MU * speed * speed * area / g);
-            let report = advance(&mut state, wall);
-            // The rigid plate covers 1/4 m². The remainder of the stationary
-            // domain wall still samples a full-height boundary cell.
-            near(
-                report.domain_wall_force_n[1][side][0],
-                MU * speed * (area / g + (1. - area) / H),
-            );
-        }
-    }
-}
-
-#[test]
 fn a_plate_and_fluid_in_common_translation_produce_no_subcell_gap_drag() {
     let mut state = plate(0, 0.6 * H);
     set_field(&mut state, |_| [0.25, 0., 0.]);
@@ -325,18 +312,167 @@ fn a_plate_and_fluid_in_common_translation_produce_no_subcell_gap_drag() {
 }
 
 #[test]
-fn rigid_torque_retains_subnormal_moments_of_a_normal_force() {
-    let mut state = block(0.75, false);
-    let mut workspace = Workspace::new(state.geometry(), LIMIT).unwrap();
-    let dof = Dof::sample(&state, 0, [2, 1, 3], 1.).unwrap();
-    let force = f64::MIN_POSITIVE;
-    state.velocity[0][dof.index] = force;
-    let cut = state.cut_cell_geometry().unwrap();
-    workspace
-        .rigid_row(&state, cut, Mover::only(REST), &[dof], 1., Row::Tangential)
+fn a_thin_gap_reaches_the_shear_of_couette_flow() {
+    for side in [0, 1] {
+        for g in [0.1 * H, 0.25 * H, 0.6 * H] {
+            let mut state = plate(side, g);
+            state.no_slip_walls.0[1][side] = true;
+            let speed = 0.25;
+            let wall = RigidWallVelocity {
+                translation_m_s: [speed, 0., 0.],
+                ..REST
+            };
+            set_field(&mut state, |_| [0.5 * speed, 0., 0.]);
+            let report = advance(&mut state, wall);
+            // The flow around the rim adds to the drag on the floor.
+            let shear = report.cut_wall_shear.unwrap().peak_magnitude_pa;
+            assert!((shear / (MU * speed / g) - 1.).abs() < 5e-2, "{g} {shear}");
+            let low = report.domain_wall_force_n[1][side][0];
+            let expected = MU * speed * (0.25 / g + 0.75 / H);
+            assert!(
+                (0.99..1.2).contains(&(low / expected)),
+                "{g} {low} {expected}"
+            );
+        }
+    }
+}
+
+const M: usize = 10;
+
+/// Block turned about two axes.
+fn slanted() -> State {
+    let grid = GridGeometry::new([M as u64; 3], [H, 0.75 * H, 1.25 * H], [0.; 3]).unwrap();
+    let mesh = cuboid([-0.22, -0.2, -0.3], [0.23, 0.21, 0.3]);
+    let turn = |[x, y, z]: [f64; 3]| {
+        let (s, c) = 0.4_f64.sin_cos();
+        let [x, y] = [c * x - s * y, s * x + c * y];
+        [c * x - s * z + 0.6, y + 0.45, s * x + c * z + 0.8]
+    };
+    let mesh = CollisionMesh::new(
+        mesh.vertices().iter().map(|&p| turn(p)).collect(),
+        mesh.triangles().to_vec(),
+        MeshPolicy::ConvexSolid,
+    )
+    .unwrap();
+    let cut =
+        CutCellGeometry::from_fragmented_shell(&grid, &mesh, Default::default(), LIMIT).unwrap();
+    assert!(cut.has_split_cells());
+    let material = MaterialProperties::new(RHO, MU).unwrap();
+    State::new_with_solid(
+        grid,
+        MaterialPair::new(material, material),
+        &[1.; M * M * M],
+        [false; 3],
+        Some(OccupiedSolid::Cut(cut)),
+        LIMIT,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_slanted_body_and_its_fluid_exchange_momentum_and_power_exactly() {
+    let mut state = slanted();
+    let speeds = |[x, y, z]: [f64; 3]| [y * z - 0.2, x - z, 0.3 - x * y];
+    set_field(&mut state, speeds);
+    let wall = RigidWallVelocity {
+        pivot_m: [0.4, 0.5, 0.6],
+        angular_velocity_rad_s: [0.5, -1., 2.],
+        translation_m_s: [0.25, 0.1, -0.3],
+    };
+    let volumes = state.cut_cell_geometry().unwrap().fluid_volumes();
+    assert!(
+        volumes
+            .iter()
+            .filter(|&&v| v > 0.)
+            .any(|&v| v < 1e-2 * H.powi(3))
+    );
+    let momentum = |state: &State| {
+        Axis::ALL.map(|axis| {
+            let [nx, ny, _] = state.geometry().face_counts(axis);
+            let speeds = state.velocity(axis).iter().enumerate();
+            speeds
+                .map(|(i, u)| {
+                    let p = [i % nx, i / nx % ny, i / (nx * ny)];
+                    let f = state.liquid_fraction();
+                    u * crate::voxel_material::face_mass(state, f, axis, p).unwrap()
+                })
+                .sum::<f64>()
+        })
+    };
+    // Without friction on the tank only the body takes momentum. The fixed
+    // speeds across the ends of the tank take the rest.
+    let before = momentum(&state);
+    let mut work = Workspace::new(state.geometry(), LIMIT).unwrap();
+    let parts = parts(&state);
+    let report = work
+        .apply_rigid_wall(&mut state, Walls(&[wall]), parts.as_ref(), DT, || false)
         .unwrap();
-    // x face at (4,3,7)/16, centroid at (8,8,8)/16.
-    let reaction = workspace.wall_reaction;
-    assert_eq!(reaction.force_n, [force, 0., 0.]);
-    assert_eq!(reaction.torque_n_m, [0., -force / 16., 5. * force / 16.]);
+    assert!(report.identity_error <= report.arithmetic_budget);
+    assert!(report.work_error <= report.work_budget);
+    let load = report.wall_reaction;
+    assert_eq!(work.body_reactions()[0], load);
+    let center = state.cut_cell_geometry().unwrap().solid_centroid_m();
+    let power = (0..3)
+        .map(|d| {
+            load.force_n[d] * wall.speed(d, center).unwrap()
+                + load.torque_n_m[d] * wall.angular_velocity_rad_s[d]
+        })
+        .sum::<f64>();
+    near(report.prescribed_work_j, -DT * power);
+    // Forces on the ends come from normal strains of the outermost voxels.
+    let after = momentum(&state);
+    let grid = state.geometry().clone();
+    for (d, axis) in Axis::ALL.into_iter().enumerate() {
+        let h = grid.spacing()[d];
+        let mut ends = 0.;
+        for i in 0..grid.cell_len() {
+            let p = coordinate(&grid, i);
+            let mut q = p;
+            q[d] += 1;
+            let sign = match p[d] {
+                0 => 1.,
+                n if n == M - 1 => -1.,
+                _ => continue,
+            };
+            let inner = if p[d] == 0 { q } else { p };
+            let speed = speeds(grid.face_position(axis, inner).unwrap())[d];
+            ends += sign * sign * 2. * MU * grid.cell_volume() * speed / (h * h);
+        }
+        let lost = (before[d] - after[d]) / DT;
+        assert!((lost - load.force_n[d] - ends).abs() < 1e-10 * lost.abs().max(1.));
+    }
+}
+
+#[test]
+fn a_linear_profile_gives_the_exact_shear_on_a_slanted_wall() {
+    let state = slanted();
+    let marks = Marks::new(state.cut_cell_geometry().unwrap()).unwrap();
+    let wall = RigidWallVelocity {
+        translation_m_s: [0.25, 0.1, -0.3],
+        ..REST
+    };
+    let count = super::near::tests::check_linear_profile(&state, &mut slanted(), &marks, wall);
+    assert!(count >= 5, "{count}");
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn wall_friction_has_the_same_bits_on_any_number_of_threads() {
+    let run = |threads: usize| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| {
+                let mut state = slanted();
+                set_field(&mut state, |[x, y, z]| [y * z - 0.2, x - z, 0.3 - x * y]);
+                let wall = RigidWallVelocity {
+                    angular_velocity_rad_s: [0.5, -1., 2.],
+                    ..REST
+                };
+                let report = advance(&mut state, wall);
+                format!("{report:?} {:?}", state.velocity)
+            })
+    };
+    assert_eq!(run(1), run(4));
 }

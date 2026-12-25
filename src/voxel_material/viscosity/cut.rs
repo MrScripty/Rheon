@@ -7,6 +7,7 @@ mod rigid;
 pub(in crate::voxel_material) use response::WallStripAudit;
 use response::fallback_fraction;
 pub use response::{WallSourceResponse, WallStripRegion};
+pub(super) use rigid::Marks;
 pub use strip::solver::WallStripFootprint;
 mod strip;
 use super::{

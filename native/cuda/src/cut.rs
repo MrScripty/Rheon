@@ -18,7 +18,6 @@ unsafe extern "C" {
     fn rheon_cut_strain(
         owner: *mut c_void,
         periodic: i32,
-        moving: i32,
         h: *const f64,
         u: *const *const f64,
         ku: *const *mut f64,
@@ -175,7 +174,6 @@ impl CutWorkspace {
         &mut self,
         h: [f64; 3],
         periodic: [bool; 3],
-        moving: bool,
         u: [&[f64]; 3],
         force: [&mut [f64]; 3],
         bounds: [&mut [f64]; 3],
@@ -206,7 +204,6 @@ impl CutWorkspace {
             rheon_cut_strain(
                 self.native.as_ptr(),
                 wrap,
-                i32::from(moving),
                 h.as_ptr(),
                 velocity.as_ptr(),
                 ku.as_ptr(),
@@ -278,7 +275,6 @@ mod tests {
             w.assemble(
                 [1.; 3],
                 [false; 3],
-                false,
                 refs,
                 ku.each_mut().map(Vec::as_mut_slice),
                 rows.each_mut().map(Vec::as_mut_slice)
@@ -292,7 +288,6 @@ mod tests {
                 .assemble(
                     [1.; 3],
                     [false; 3],
-                    false,
                     u.each_ref().map(Vec::as_slice),
                     ku.each_mut().map(Vec::as_mut_slice),
                     rows.each_mut().map(Vec::as_mut_slice),

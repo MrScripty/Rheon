@@ -7,6 +7,7 @@ pub use channel_sst::{
     ChannelSstBalance, ChannelSstReport, SstBoundaries, SstInflow, SstProduction,
 };
 mod cut;
+use cut::Marks;
 pub(super) use cut::{Profiles, WallStripAudit, WallStrips};
 pub use cut::{WallSourceResponse, WallStripFootprint, WallStripRegion};
 mod developed;
@@ -262,8 +263,6 @@ impl From<&Dof> for Target {
 #[derive(Clone, Copy)]
 enum Strain<const N: usize> {
     Skipped,
-    /// The velocity of a moving wall also needs the shared wall totals.
-    MovingWall,
     Ready([Target; N], Response<N>),
 }
 
@@ -273,7 +272,7 @@ impl<const N: usize> Strain<N> {
         dofs: &[Dof; N],
         weight: f64,
     ) -> Result<Self, VoxelMaterialError> {
-        let response = Response::new::<false>(state, dofs, weight, 0.0, None)?;
+        let response = Response::new::<false>(state, dofs, weight, 0.0)?;
         Ok(Self::Ready(dofs.each_ref().map(Target::from), response))
     }
 }
@@ -300,7 +299,6 @@ impl<const N: usize> Response<N> {
         dofs: &[Dof],
         weight: f64,
         trace: f64,
-        offsets: Option<&[f64; 4]>,
     ) -> Result<Self, VoxelMaterialError> {
         let mut out = Self {
             empty: false,
@@ -322,25 +320,12 @@ impl<const N: usize> Response<N> {
         let mut alpha_sum = 0.0;
         for (i, dof) in dofs.iter().enumerate() {
             let stored = state.velocity[dof.axis][dof.index];
-            let offset = offsets.map_or(0., |v| v[i]);
-            if dof.mass == 0.0 && stored == 0.0 && offset == 0.0 {
+            if dof.mass == 0.0 && stored == 0.0 {
                 continue;
             }
-            let speed = if offset == 0. {
-                stored
-            } else {
-                state.viscous_sum(stored + offset)?
-            };
-            let term = state.strain_product(dof.coefficient, speed)?;
+            let term = state.strain_product(dof.coefficient, stored)?;
             strain = viscous_value(strain + term)?;
-            let scale = if offset == 0. {
-                term.abs()
-            } else {
-                state.strain_product(
-                    dof.coefficient.abs(),
-                    (stored.abs() + offset.abs()).next_up(),
-                )?
-            };
+            let scale = term.abs();
             if scale != 0. || absolute_strain != 0. {
                 let magnitude = if scale == 0. { 0. } else { scale.next_up() };
                 absolute_strain = viscous_value((absolute_strain + magnitude).next_up())?;
@@ -398,6 +383,10 @@ pub(crate) struct MaterialViscosityWorkspace {
     constrained_solid_shear_n: [f64; 3],
     domain_wall_force_n: [[[f64; 3]; 2]; 3],
     prescribed_power: f64,
+    /// Rate of the extra damping by implicit friction, and the imbalance
+    /// that its solver leaves.
+    implicit_power: f64,
+    implicit_slack: f64,
     allocated_bytes: usize,
 }
 impl MaterialViscosityWorkspace {
@@ -425,6 +414,8 @@ impl MaterialViscosityWorkspace {
             constrained_solid_shear_n: [0.; 3],
             domain_wall_force_n: [[[0.0; 3]; 2]; 3],
             prescribed_power: 0.0,
+            implicit_power: 0.,
+            implicit_slack: 0.,
             allocated_bytes,
         })
     }
@@ -462,25 +453,8 @@ impl MaterialViscosityWorkspace {
         weight: f64,
         trace: f64,
     ) -> Result<(), VoxelMaterialError> {
-        self.strain_row::<SOLID>(state, dofs, weight, trace, None)
-            .map(|_| ())
-    }
-
-    // A moving wall supplies an additive velocity at selected samples.
-    // Evaluate relative speeds before forming a strain to cancel a
-    // rigidly co-moving field even when the individual speeds are large.
-    // The caller uses the returned signed strain for the wall transpose.
-    fn strain_row<const SOLID: bool>(
-        &mut self,
-        state: &VoxelMaterialState,
-        dofs: &[Dof],
-        weight: f64,
-        trace: f64,
-        offsets: Option<&[f64; 4]>,
-    ) -> Result<f64, VoxelMaterialError> {
-        let response = Response::<4>::new::<SOLID>(state, dofs, weight, trace, offsets)?;
-        self.add_response::<SOLID, 4>(state, dofs.iter().map(Target::from), &response)?;
-        Ok(response.strain)
+        let response = Response::<4>::new::<SOLID>(state, dofs, weight, trace)?;
+        self.add_response::<SOLID, 4>(state, dofs.iter().map(Target::from), &response)
     }
 
     /// Add the parts of one strain to the shared fields and totals. These
@@ -576,7 +550,7 @@ impl MaterialViscosityWorkspace {
             }
             self.assemble_quadratic_outer(state, &mut cancelled)
         } else {
-            self.assemble_exterior_shear(state, region, &mut cancelled)
+            self.assemble_exterior_shear(state, region, None, &mut cancelled)
         }
     }
 
@@ -590,6 +564,8 @@ impl MaterialViscosityWorkspace {
         self.constrained_solid_shear_n = [0.; 3];
         self.domain_wall_force_n = [[[0.0; 3]; 2]; 3];
         self.prescribed_power = 0.0;
+        self.implicit_power = 0.;
+        self.implicit_slack = 0.;
     }
 
     fn spectral_bound(&self) -> f64 {
@@ -646,6 +622,7 @@ impl MaterialViscosityWorkspace {
         &self,
         state: &VoxelMaterialState,
         region: Region,
+        near: Option<&Marks>,
         (a, b): (usize, usize),
         p: [usize; 3],
     ) -> Result<Strain<4>, VoxelMaterialError> {
@@ -662,10 +639,9 @@ impl MaterialViscosityWorkspace {
         cells[2][b] = previous_b;
         cells[3][a] = previous_a;
         cells[3][b] = previous_b;
-        if cells
-            .into_iter()
-            .any(|p| region.covered(p) || state.solid_cell(p))
-        {
+        if cells.into_iter().any(|p| {
+            region.covered(p) || state.solid_cell(p) || near.is_some_and(|near| near.cell(p))
+        }) {
             return Ok(Strain::Skipped);
         }
         // On cut cells take the harmonic mean of integrated
@@ -717,14 +693,14 @@ impl MaterialViscosityWorkspace {
         &mut self,
         state: &VoxelMaterialState,
         region: Region,
-        moving: Option<super::moving::Walls<'_>>,
+        near: Option<&Marks>,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), VoxelMaterialError> {
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
         if self.gpu.is_some() {
-            return self.assemble_cuda(state, region, moving, cancelled);
+            return self.assemble_cuda(state, region, near, cancelled);
         }
-        if let Some(walls) = moving
+        if let Some(near) = near
             && matches!(region, Region::Whole)
             && state.periodic.0 == [false; 3]
             && state.strips.is_none()
@@ -732,16 +708,16 @@ impl MaterialViscosityWorkspace {
             && self.eddy.is_none()
             && self.sst.is_none()
         {
-            return self.assemble_around_walls(state, walls, cancelled);
+            return self.assemble_around_walls(state, near, cancelled);
         }
-        self.assemble_every_strain(state, region, moving, cancelled)
+        self.assemble_every_strain(state, region, near, cancelled)
     }
 
     fn assemble_every_strain(
         &mut self,
         state: &VoxelMaterialState,
         region: Region,
-        moving: Option<super::moving::Walls<'_>>,
+        near: Option<&Marks>,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), VoxelMaterialError> {
         for a in &mut self.ku {
@@ -761,31 +737,20 @@ impl MaterialViscosityWorkspace {
             |this, i| {
                 let p = super::coordinate(&this.grid, i);
                 let mut strains = [Strain::<2>::Skipped; 3];
-                if region.covered(p) || state.solid_cell(p) {
+                if region.covered(p) || state.solid_cell(p) || near.is_some_and(|near| near.cell(p))
+                {
                     return Ok(strains);
                 }
                 for (d, strain) in strains.iter_mut().enumerate() {
                     let (dofs, weight) = this.normal_strain(state, region, p, d)?;
-                    *strain = if moving.is_some() && dofs.iter().any(|dof| dof.mass == 0.) {
-                        Strain::MovingWall
-                    } else {
-                        Strain::new(state, &dofs, weight)?
-                    };
+                    *strain = Strain::new(state, &dofs, weight)?;
                 }
                 Ok(strains)
             },
-            |this, i, strains| {
-                for (d, strain) in strains.iter().enumerate() {
-                    match (strain, moving) {
-                        (Strain::Ready(targets, response), _) => {
-                            this.add_response::<false, 2>(state, *targets, response)?;
-                        }
-                        (Strain::MovingWall, Some(wall)) => {
-                            let p = super::coordinate(&this.grid, i);
-                            let (dofs, weight) = this.normal_strain(state, region, p, d)?;
-                            this.rigid_normal(state, wall, &dofs, weight)?;
-                        }
-                        _ => (),
+            |this, _, strains| {
+                for strain in &strains {
+                    if let Strain::Ready(targets, response) = strain {
+                        this.add_response::<false, 2>(state, *targets, response)?;
                     }
                 }
                 Ok(())
@@ -801,7 +766,7 @@ impl MaterialViscosityWorkspace {
                 cancelled,
                 |this, i| {
                     let p = [i % dims[0], i / dims[0] % dims[1], i / (dims[0] * dims[1])];
-                    this.shear_strain(state, region, (a, b), p)
+                    this.shear_strain(state, region, near, (a, b), p)
                 },
                 |this, _, strain| {
                     if let Strain::Ready(targets, response) = &strain {
@@ -817,6 +782,7 @@ impl MaterialViscosityWorkspace {
         &mut self,
         state: &VoxelMaterialState,
         region: Region,
+        near: Option<&Marks>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<(), VoxelMaterialError> {
         let grid = state.geometry();
@@ -837,7 +803,10 @@ impl MaterialViscosityWorkspace {
                         return Err(VoxelMaterialError::Cancelled);
                     }
                     fluid[d] = side * (counts[d] - 1);
-                    if region.covered(fluid) || state.solid_cell(fluid) {
+                    if region.covered(fluid)
+                        || state.solid_cell(fluid)
+                        || near.is_some_and(|near| near.cell(fluid))
+                    {
                         continue;
                     }
                     let stiffness = panel_stiffness(state, normal, fluid)?;
@@ -1094,11 +1063,13 @@ impl MaterialViscosityWorkspace {
             power,
         } = total;
         self.power_roundoff.absorb(power)?;
-        let power_work_error = (work + self.prescribed_power - self.dissipation).abs();
+        let power_work_error =
+            (work + self.prescribed_power - self.dissipation - self.implicit_power).abs();
         let power_budget = std::mem::take(&mut self.power_roundoff).budget(
             128 * self.grid.cell_len(),
             upper(upper(self.strain_work_scale + absolute_work)? + self.dissipation)?,
         )?;
+        let power_budget = upper(power_budget + self.implicit_slack)?;
         if power_work_error > power_budget {
             return Err(VoxelMaterialError::Balance {
                 stage: "strain work",
@@ -1109,11 +1080,18 @@ impl MaterialViscosityWorkspace {
         let dissipated = energy_roundoff.product(dt, self.dissipation)?;
         let prescribed_work_j = energy_roundoff.product(dt, self.prescribed_power)?;
         let energy_change = checked(checked(after - before)? - prescribed_work_j)?;
-        let identity_error = checked(energy_change + dissipated - update_energy)?.abs();
+        let implicit_damping_j = energy_roundoff.product(dt, self.implicit_power)?;
+        let lost = checked(dissipated + implicit_damping_j)?;
+        let identity_error = checked(energy_change + lost - update_energy)?.abs();
         let propagated = upper(energy_roundoff.product(dt, power_budget)?)?;
         let direct_arithmetic_budget = energy_roundoff.budget(
             128 * self.grid.cell_len(),
-            before + after + dissipated + update_energy + prescribed_work_j.abs(),
+            before
+                + after
+                + dissipated
+                + update_energy
+                + prescribed_work_j.abs()
+                + implicit_damping_j.abs(),
         )?;
         let arithmetic_budget = upper(direct_arithmetic_budget + propagated)?;
         if self.quadratic_outer {
@@ -1153,7 +1131,7 @@ impl MaterialViscosityWorkspace {
                 strip_source_work_j: 0.,
                 strip_reset_work_j: 0.,
                 explicit_correction_j: update_energy,
-                implicit_damping_j: 0.,
+                implicit_damping_j,
                 work_error: power_work_error,
                 work_budget: power_budget,
                 identity_error,

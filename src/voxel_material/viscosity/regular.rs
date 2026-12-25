@@ -6,14 +6,13 @@
 //! every bit, but all threads can work on their own faces. The strains that
 //! touch any other face still take the general way.
 use super::{
-    Dof, MaterialViscosityWorkspace as Workspace, Region, Response, Strain, Target,
+    Dof, Marks, MaterialViscosityWorkspace as Workspace, Region, Response, Strain, Target,
     VoxelMaterialError as Error, VoxelMaterialState as State, WorkRoundoff, checked, multiply,
     upper, viscous_value,
 };
 use crate::Axis;
 use crate::voxel_material::{
     face_mass,
-    moving::Walls,
     ordered::{in_order, in_rows},
     regular::{Irregular, Run, merge},
 };
@@ -311,9 +310,13 @@ impl Rows<'_> {
                     let link = &shared.shear[slot];
                     slot += 1;
                     if let Some(link) = link
-                        && let Strain::Ready(_, response) =
-                            self.stress
-                                .shear_strain(self.state, Region::Whole, (a, b), edge)?
+                        && let Strain::Ready(_, response) = self.stress.shear_strain(
+                            self.state,
+                            Region::Whole,
+                            None,
+                            (a, b),
+                            edge,
+                        )?
                     {
                         part.add(&response, 0.25)?;
                         *force = viscous_value(*force + response.force[link.own])?;
@@ -332,7 +335,7 @@ impl Rows<'_> {
         force: &mut f64,
         part: &mut Part,
     ) -> Result<(), Error> {
-        let response = Response::<2>::new::<false>(self.state, dofs, weight, 0., None)?;
+        let response = Response::<2>::new::<false>(self.state, dofs, weight, 0.)?;
         part.add(&response, 0.5 * link.shares)?;
         *force = viscous_value(*force + response.force[link.own])?;
         Ok(())
@@ -425,18 +428,18 @@ impl Workspace {
     pub(super) fn assemble_around_walls(
         &mut self,
         state: &State,
-        walls: Walls<'_>,
+        near: &Marks,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), Error> {
         let cut = state.cut_cell_geometry().ok_or(Error::GeometryMismatch)?;
         let general = General {
-            irregular: Irregular::new(state, cut)?,
+            irregular: Irregular::new(state, cut, Some(near.cells()))?,
             counts: self.grid.counts(),
         };
         for axis in Axis::ALL {
             self.collect_rows(state, axis, &general, cancelled)?;
         }
-        self.add_general(state, walls, &general, cancelled)
+        self.add_general(state, near, &general, cancelled)
     }
 
     fn collect_rows(
@@ -504,7 +507,7 @@ impl Workspace {
     fn add_general(
         &mut self,
         state: &State,
-        walls: Walls<'_>,
+        near: &Marks,
         general: &General,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), Error> {
@@ -525,12 +528,12 @@ impl Workspace {
                 ];
                 general.strains(samples, n[0], |x, bits| push(&mut list, (row + x, bits)))?;
                 if list.len() >= BATCH {
-                    self.add_normal(state, walls, &list, cancelled)?;
+                    self.add_normal(state, near, &list, cancelled)?;
                     list.clear();
                 }
             }
         }
-        self.add_normal(state, walls, &list, cancelled)?;
+        self.add_normal(state, near, &list, cancelled)?;
         for (a, b) in PAIRS {
             list.clear();
             let mut dims = n;
@@ -550,12 +553,12 @@ impl Workspace {
                     general
                         .strains(samples, dims[0], |x, bits| push(&mut list, (row + x, bits)))?;
                     if list.len() >= BATCH {
-                        self.add_shear(state, (a, b), dims, &list, cancelled)?;
+                        self.add_shear(state, near, (a, b), dims, &list, cancelled)?;
                         list.clear();
                     }
                 }
             }
-            self.add_shear(state, (a, b), dims, &list, cancelled)?;
+            self.add_shear(state, near, (a, b), dims, &list, cancelled)?;
         }
         Ok(())
     }
@@ -563,7 +566,7 @@ impl Workspace {
     fn add_normal(
         &mut self,
         state: &State,
-        walls: Walls<'_>,
+        near: &Marks,
         list: &[Found],
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), Error> {
@@ -575,7 +578,7 @@ impl Workspace {
                 let (cell, bits) = list[i];
                 let p = crate::voxel_material::coordinate(&this.grid, cell);
                 let mut strains = [Strain::<2>::Skipped; 3];
-                if state.solid_cell(p) {
+                if state.solid_cell(p) || near.cell(p) {
                     return Ok(strains);
                 }
                 for (d, strain) in strains.iter_mut().enumerate() {
@@ -583,27 +586,14 @@ impl Workspace {
                         continue;
                     }
                     let (dofs, weight) = this.normal_strain(state, Region::Whole, p, d)?;
-                    *strain = if dofs.iter().any(|dof| dof.mass == 0.) {
-                        Strain::MovingWall
-                    } else {
-                        Strain::new(state, &dofs, weight)?
-                    };
+                    *strain = Strain::new(state, &dofs, weight)?;
                 }
                 Ok(strains)
             },
             |this, i, strains| {
-                let (cell, bits) = list[i];
                 for (d, strain) in strains.iter().enumerate() {
-                    match strain {
-                        Strain::Ready(targets, response) => {
-                            this.add_shares(state, targets, response, bits >> (2 * d) & 3)?;
-                        }
-                        Strain::MovingWall => {
-                            let p = crate::voxel_material::coordinate(&this.grid, cell);
-                            let (dofs, weight) = this.normal_strain(state, Region::Whole, p, d)?;
-                            this.rigid_normal(state, walls, &dofs, weight)?;
-                        }
-                        Strain::Skipped => (),
+                    if let Strain::Ready(targets, response) = strain {
+                        this.add_shares(state, targets, response, list[i].1 >> (2 * d) & 3)?;
                     }
                 }
                 Ok(())
@@ -614,6 +604,7 @@ impl Workspace {
     fn add_shear(
         &mut self,
         state: &State,
+        near: &Marks,
         pair: (usize, usize),
         dims: [usize; 3],
         list: &[Found],
@@ -626,7 +617,7 @@ impl Workspace {
             |this, i| {
                 let i = list[i].0;
                 let p = [i % dims[0], i / dims[0] % dims[1], i / (dims[0] * dims[1])];
-                this.shear_strain(state, Region::Whole, pair, p)
+                this.shear_strain(state, Region::Whole, Some(near), pair, p)
             },
             |this, i, strain| {
                 if let Strain::Ready(targets, response) = &strain {

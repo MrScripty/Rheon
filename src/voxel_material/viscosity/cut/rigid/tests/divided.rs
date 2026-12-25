@@ -56,29 +56,28 @@ fn divided_plate_shear_acts_on_the_wetted_side_only() {
         let report = ws
             .apply_rigid_wall(&mut state, Walls(&[wall]), Some(&data), DT, || false)
             .unwrap();
-        // Only the liquid side has nonzero viscosity. Its anchor lies in
-        // the next layer, one cell from the plate midplane.
-        let distance = 0.875 * H;
+        // Only the liquid side has nonzero viscosity. Its layer inside the
+        // divided voxels is 0.375 voxels thick, with the speed in its middle.
+        let distance = 0.1875 * H;
         let area = 0.25;
-        let stress = MU * speed / distance;
         let shear = report.cut_wall_shear.unwrap();
+        let stress = shear.peak_magnitude_pa;
+        let share = stress / (MU * speed / distance);
+        assert!((0.9..1.).contains(&share), "{share}");
         let y = shear.y_plus.unwrap();
         near(y.defined_area_m2, area);
         near(y.total_area_m2, 2. * area + 4. * 0.5 * 0.25 * H);
-        near(y.mean, distance * (stress * RHO).sqrt() / MU);
-        near(shear.mean_magnitude_pa, stress * area / y.total_area_m2);
-        near(shear.peak_magnitude_pa, stress);
+        let mean = distance * (stress * RHO).sqrt() / MU;
+        assert!((y.mean / mean - 1.).abs() < 0.05);
+        let mean = shear.mean_magnitude_pa * y.total_area_m2;
+        assert!((mean / (stress * area) - 1.).abs() < 0.05);
         near(
             shear.peak_centroid_m[1],
             if above { 3.625 * H } else { 3.375 * H },
         );
-        near(report.wall_reaction.force_n[0], -area * stress);
-        near(
-            report.wall_reaction.torque_n_m[2],
-            (if above { H } else { -H }) * area * stress,
-        );
-        near(report.prescribed_work_j, DT * area * stress * speed);
-        near(report.dissipation, area * stress * speed);
+        let force = report.wall_reaction.force_n[0];
+        assert!((-force / mean - 1.).abs() < 0.05);
+        near(report.prescribed_work_j, -DT * force * speed);
         assert!(report.identity_error <= report.arithmetic_budget);
         assert!(report.work_error <= report.work_budget);
     }
