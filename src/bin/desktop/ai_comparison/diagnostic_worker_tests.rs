@@ -153,7 +153,7 @@ fn cancel_in_native_warmup_closes_actual_zero_attempt_prefix() {
 #[test]
 fn cancellation_during_real_prediction_retains_dispatched_request_and_drains_child() {
     let p = package(
-        "import time,os\n(path.parent/'called').write_text(str(os.getpid()))\ntime.sleep(20)",
+        "import time,os\n(path.parent/'called').write_text(str(os.getpid())+chr(10))\ntime.sleep(20)",
     );
     let mut w = super::super::worker::Worker::start_with_policy(
         scene(),
@@ -164,11 +164,14 @@ fn cancellation_during_real_prediction_retains_dispatched_request_and_drains_chi
     .unwrap();
     let called = p.root.join("called");
     let end = Instant::now() + Duration::from_secs(6);
-    while !called.exists() {
-        assert!(Instant::now() < end);
+    // The file exists for a moment before the child writes to it.
+    let pid = loop {
+        match std::fs::read_to_string(&called) {
+            Ok(text) if text.ends_with('\n') => break text.trim().parse().unwrap(),
+            _ => assert!(Instant::now() < end),
+        }
         std::thread::sleep(Duration::from_millis(5));
-    }
-    let pid = std::fs::read_to_string(called).unwrap().parse().unwrap();
+    };
     #[cfg(target_os = "linux")]
     super::super::cpu_contract_tests::assert_child_liveness(pid, true);
     w.cancel();
