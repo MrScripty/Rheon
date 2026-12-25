@@ -19,26 +19,36 @@ An extra `cuda` moves the pressure iterations to the GPU. The example uses
 
 | Angle | Voxels per chord | Drag | Friction part | Lift |
 | ---: | ---: | ---: | ---: | ---: |
-| 0° | 16 | 0.184 | 0.133 | 0 |
-| 0° | 24 | 0.189 | 0.138 | 0 |
-| 0° | 32 | 0.203 | 0.137 | 0 |
+| 0° | 16 | 0.225 | 0.174 | 0 |
+| 0° | 24 | 0.209 | 0.152 | 0 |
+| 0° | 32 | 0.203 | 0.151 | 0 |
+| 0° | 48 | 0.187 | 0.139 | 0 |
 | 0° | Published | 0.168 to 0.176 | | 0 |
-| 8° | 32 | 0.219 | 0.131 | 0.391 |
+| 8° | 24 | 0.236 | 0.140 | 0.389 |
+| 8° | 32 | 0.231 | 0.141 | 0.340 |
+| 8° | 48 | 0.217 | 0.129 | 0.343 |
+| 8° | 64 | 0.210 | 0.123 | 0.349 |
 | 8° | Published | 0.195 to 0.199 | | 0.381 to 0.396 |
 
 The published values are those of three solvers for 0° and two for 8° in
-[this paper](https://arxiv.org/pdf/2007.07347), Tables III and IV.
+[this paper](https://arxiv.org/pdf/2007.07347), Tables III and IV. The runs took
+12 seconds up to 32 voxels, 9 at 48 and 8 at 64. At 64 voxels the lift was still
+falling.
 
-- The lift lies within the published range.
-- The drag is too high, by 15% or more at 0° and by 10% to 12% at 8°.
-- The drag does not approach the published value between 16 and 32 voxels. The
-  smaller error on the coarsest grid is a coincidence.
+- The drag falls towards the published range on finer grids. It is 5% or more
+  too high at 0° and 48 voxels, and at 8° and 64 voxels.
+- The lift at 8° is 8% to 13% too low from 48 voxels. It does not approach the
+  published range on these grids. The cause is not known.
+- The former [wall friction](voxel-pipe.md#friction-at-a-wall) gave a drag of
+  0.203 at 0° and 0.219 at 8° with 32 voxels, and a lift of 0.391. This lift
+  matched because the fluid slipped along the wall, not because the flow was
+  right. The drag at 0° then rose from 16 to 32 voxels.
 
-Do not use the drag of a thin wing on such grids for design.
+Do not use the lift or drag of a thin wing on such grids for design.
 
 ## Where the extra drag comes from
 
-These runs use a smaller stream of 5 × 4 chords, 4 seconds and 0°. Compared with
+These runs predate the current wall friction. They use a smaller stream of 5 × 4 chords, 4 seconds and 0°. Compared with
 the runs above this adds 2% to the drag at 16 voxels and 4% at 32. They come
 from a modified copy of the example.
 

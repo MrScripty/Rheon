@@ -47,6 +47,10 @@ large. The kinetic energy still grows with the resolution, by 13% at its peak,
 so it is not converged. Single steps have torque peaks of 4 to 6 N m, which
 are partly noise from grid faces that open and close.
 
+The table predates the current [wall friction](voxel-pipe.md#friction-at-a-wall).
+With it the first swing at 48 voxels/m takes 2.06 W and an RMS torque of
+1.15 N m.
+
 There is no turbulence model, no laundry and no measurement to compare with.
 Treat the figures as a check of the solver and not as a prediction for a
 particular machine.
