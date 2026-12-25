@@ -364,13 +364,6 @@ impl Runs {
 }
 
 impl TransportWorkspace {
-    fn whole_rows(&self) -> bool {
-        #[cfg(test)]
-        return !self.general_rows;
-        #[cfg(not(test))]
-        true
-    }
-
     pub(super) fn sweep_momentum(
         &mut self,
         state: &State,

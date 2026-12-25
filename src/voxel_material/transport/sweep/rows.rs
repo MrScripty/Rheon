@@ -11,7 +11,7 @@ use crate::voxel_material::{
 use crate::{Axis, CutCellGeometry};
 
 pub(super) const LANES: usize = 64;
-type Lanes = [f64; LANES];
+pub(super) type Lanes = [f64; LANES];
 
 /// Faces that are regular in both states of a step.
 pub(super) struct Regular {

@@ -174,6 +174,20 @@ impl<'a> Graph<'a> {
             .map(|a| (a.patch, self.panels[a.patch], a.high))
     }
 
+    /// Voxels in a range that have patches or separate parts.
+    pub fn touched(&self, cells: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        let first = self.incident.partition_point(|a| a.owner < cells.start);
+        let split = self.separated.partition_point(|&i| i < cells.start);
+        let owners = self.incident[first..].iter().map(|a| a.owner);
+        let end = cells.end;
+        owners.take_while(move |&i| i < end).chain(
+            self.separated[split..]
+                .iter()
+                .copied()
+                .take_while(move |&i| i < end),
+        )
+    }
+
     pub fn reset_affected(&self, values: &mut [Vec<f64>; 3]) {
         for p in &self.panels {
             if let Some(i) = p.face {
