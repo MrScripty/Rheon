@@ -82,7 +82,8 @@ compares the donor and limited momentum transport of moving solids. A
 [wing section](../../docs/implementation/voxel-wing.md) shows that a uniform grid
 overestimates the drag and underestimates the lift of a thin wing. A
 [jug](../../docs/implementation/voxel-pour.md) pours water into a cup.
-A [pipe that widens](../../docs/implementation/voxel-pipe.md) and a cylinder that
+A [centrifugal pump](../../docs/implementation/voxel-pump.md) reports its head and
+efficiency. A [pipe that widens](../../docs/implementation/voxel-pipe.md) and a cylinder that
 turns in a bore check wall friction against exact solutions.
 [Whole rows](../../docs/implementation/voxel-whole-rows.md) of plain voxels skip the
 general treatment next to walls.
