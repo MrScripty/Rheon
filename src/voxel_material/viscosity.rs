@@ -14,6 +14,7 @@ mod eddy;
 pub use eddy::ChannelEddyViscosity;
 mod interface;
 mod outer;
+mod regular;
 pub mod sst;
 mod wale;
 use super::ordered::in_order;
@@ -466,6 +467,17 @@ impl MaterialViscosityWorkspace {
         targets: impl IntoIterator<Item = Target>,
         response: &Response<N>,
     ) -> Result<(), VoxelMaterialError> {
+        self.add_some::<SOLID, N>(state, targets, response, |_| true)
+    }
+
+    /// Like [Self::add_response], but only for the chosen targets.
+    fn add_some<const SOLID: bool, const N: usize>(
+        &mut self,
+        state: &VoxelMaterialState,
+        targets: impl IntoIterator<Item = Target>,
+        response: &Response<N>,
+        chosen: impl Fn(usize) -> bool,
+    ) -> Result<(), VoxelMaterialError> {
         if response.empty {
             return Ok(());
         }
@@ -476,6 +488,9 @@ impl MaterialViscosityWorkspace {
             self.prescribed_power = checked(self.prescribed_power + response.trace_work)?;
         }
         for (i, target) in targets.into_iter().enumerate() {
+            if !chosen(i) {
+                continue;
+            }
             let (d, k, value) = (usize::from(target.axis), target.index, response.force[i]);
             if target.fixed {
                 if SOLID {
@@ -685,6 +700,26 @@ impl MaterialViscosityWorkspace {
         if self.gpu.is_some() {
             return self.assemble_cuda(state, region, moving, cancelled);
         }
+        if let Some(walls) = moving
+            && matches!(region, Region::Whole)
+            && state.periodic.0 == [false; 3]
+            && state.strips.is_none()
+            && state.developed_axis.is_none()
+            && self.eddy.is_none()
+            && self.sst.is_none()
+        {
+            return self.assemble_around_walls(state, walls, cancelled);
+        }
+        self.assemble_every_strain(state, region, moving, cancelled)
+    }
+
+    fn assemble_every_strain(
+        &mut self,
+        state: &VoxelMaterialState,
+        region: Region,
+        moving: Option<super::moving::Walls<'_>>,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<(), VoxelMaterialError> {
         for a in &mut self.ku {
             a.fill(0.0);
         }

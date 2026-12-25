@@ -155,6 +155,66 @@ pub(super) fn in_blocks<A: Send, B: Send, P: Send>(
     Ok(())
 }
 
+/// Like [in_blocks] for whole or partial rows along x. `visit` receives the
+/// position of the first element of its piece.
+pub(super) fn in_rows<A: Send, B: Send, P: Send>(
+    dims: [usize; 3],
+    a: &mut [A],
+    b: &mut [B],
+    cancelled: &mut impl FnMut() -> bool,
+    init: impl Fn() -> P + Sync,
+    visit: impl Fn(&mut P, [usize; 3], &mut [A], &mut [B]) -> Result<(), Error> + Sync,
+    mut merge: impl FnMut(P) -> Result<(), Error>,
+) -> Result<(), Error> {
+    const ROWS: usize = 8 * BLOCK;
+    assert_eq!(a.len(), b.len(), "paired outputs");
+    let [nx, ny, _] = dims;
+    let run = |mut first: usize, mut a: &mut [A], mut b: &mut [B]| {
+        let mut part = init();
+        while !a.is_empty() {
+            let x = first % nx;
+            let len = (nx - x).min(a.len());
+            let (row_a, rest_a) = a.split_at_mut(len);
+            let (row_b, rest_b) = b.split_at_mut(len);
+            visit(
+                &mut part,
+                [x, first / nx % ny, first / (nx * ny)],
+                row_a,
+                row_b,
+            )?;
+            (a, b) = (rest_a, rest_b);
+            first += len;
+        }
+        Ok::<_, Error>(part)
+    };
+    #[cfg(feature = "parallel")]
+    let mut parts: [Option<Result<P, Error>>; BLOCKS] = std::array::from_fn(|_| None);
+    let batch = ROWS * BLOCKS;
+    for (k, (a, b)) in a.chunks_mut(batch).zip(b.chunks_mut(batch)).enumerate() {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let first = k * batch;
+        #[cfg(feature = "parallel")]
+        if a.len() > ROWS && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            a.par_chunks_mut(ROWS)
+                .zip(b.par_chunks_mut(ROWS))
+                .zip(&mut parts[..])
+                .enumerate()
+                .for_each(|(j, ((a, b), part))| *part = Some(run(first + j * ROWS, a, b)));
+            for part in parts.iter_mut().filter_map(Option::take) {
+                merge(part?)?;
+            }
+            continue;
+        }
+        for (j, (a, b)) in a.chunks_mut(ROWS).zip(b.chunks_mut(ROWS)).enumerate() {
+            merge(run(first + j * ROWS, a, b)?)?;
+        }
+    }
+    Ok(())
+}
+
 /// Set every value from its index.
 pub(super) fn fill<T: Send>(
     values: &mut [T],
