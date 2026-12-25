@@ -334,6 +334,9 @@ pub(crate) struct TransportWorkspace {
     pub(super) flux_tree: Option<FluxTree>,
     /// Correct the donor speeds of the sweep of a moving cut.
     pub(super) limited_sweep: bool,
+    /// Send every face of a moving sweep through the general transport.
+    #[cfg(test)]
+    pub(super) general_rows: bool,
     pub(super) local: Option<subcycle::LocalTransport>,
     uncovered: Option<UncoveredOpenFaces>,
 }
@@ -461,6 +464,8 @@ impl TransportWorkspace {
             gas_tag: None,
             flux_tree: None,
             limited_sweep: false,
+            #[cfg(test)]
+            general_rows: false,
             local: None,
             uncovered: None,
         })
