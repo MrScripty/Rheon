@@ -139,6 +139,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("choose 24 to 256 cells, up to 1000 rpm, up to 200 turns and a thickness of 0.02 to 0.5 inches".into());
     }
     let (diameter, height) = (diameter * INCH, height * INCH);
+    let speed = rpm / 60.;
+    let omega = TAU * speed;
     let h = TANK / f64::from(n);
     let grid = GridGeometry::new([u64::from(n); 3], [h; 3], [0.; 3])?;
     let rotor = paddle(diameter, height, thickness * INCH, 0.13)?;
@@ -151,12 +153,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &vec![1.; grid.cell_len()],
         VoxelMaterialConfig {
             gravity: [0.; 3],
-            pressure: PressureSettings {
-                relative_residual: 1e-9,
-                absolute_residual: 1e-12,
-                divergence_limit: 1e-5,
-                max_iterations: 2000,
-            },
+            pressure: PressureSettings::for_flow(0.5 * diameter * omega, h),
             memory_limit: 12 << 30,
         },
         VoxelMaterialPhysics {
@@ -173,8 +170,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     if device {
         tank.enable_cuda_viscosity(16 << 30)?;
     }
-    let speed = rpm / 60.;
-    let omega = TAU * speed;
     let motion = RigidWallVelocity {
         translation_m_s: [0.; 3],
         angular_velocity_rad_s: [0., omega, 0.],

@@ -162,6 +162,17 @@ periodic connections wrap across each level. The hierarchy is rebuilt from the
 current prepared operator for each nontrivial solve. The finest operator, full
 residual test and corrected face divergence test remain authoritative.
 
+Set the limits of a solve with `PressureSettings::for_flow(speed, spacing)`.
+They follow the rate at which the flow crosses a voxel. A fixed limit such as
+1e-5 1/s can be far stricter than any flow needs. A `MovingCutTank` whose
+bodies are at rest starts the solve at the end of a step from the last
+pressure, scaled to fit best. It also keeps the flow of the last step for the
+transport as long as that flow meets the divergence limit. Neither changes the
+conditions a solution has to meet. Moving bodies start from zero, because the
+last pressure saved only a few percent of the iterations in a
+[pump](../../docs/implementation/voxel-pump.md). See the
+[measurements](../../docs/implementation/voxel-solve-limits.md).
+
 In a sealed Water/Air box, a fixed pressure origin deep in the water can
 leave large offsets in air. Rounding then hides small pressure differences
 where the correction divides by a low density. Multigrid instead pins

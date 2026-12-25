@@ -57,7 +57,7 @@ retry, which explains part of its number of steps.
 
 - The error in `divergence` is a volume flux divided by the volume of the
   voxel. In a sliver it can exceed 1e-5 1/s although the flux is at rounding.
-  Set `divergence_limit` to about 1e-3 1/s for moving walls with sharp edges.
+  Choose the limit [from the flow](voxel-solve-limits.md).
 - A sliver that no face opens to is still rejected, and so is a voxel that a
   solid divides in a way the solver cannot partition.
 - The search used one shape and no water. It cannot show that no pose fails.

@@ -52,4 +52,5 @@ of the wheel, both after 4.8 turns.
 
 The five turns took 3032 steps and 97 minutes with four CPU threads and the
 pressure on an RTX 5090 Laptop. This is 0.11 million voxels per second. Each
-pressure solve needs about 53 iterations.
+pressure solve needed about 53 iterations. The example has since got
+[looser limits](voxel-solve-limits.md) and needs about 38.

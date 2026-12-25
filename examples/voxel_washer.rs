@@ -22,6 +22,8 @@ const TUB_HEIGHT: [f64; 2] = [0.04, 0.42];
 const WATER_LEVEL: f64 = 0.25;
 const SWING: f64 = FRAC_PI_2;
 const FREQUENCY: f64 = 0.75;
+/// Speed of the vane tips in the middle of a swing.
+const PEAK_SPEED: f64 = 0.165 * 0.5 * SWING * TAU * FREQUENCY;
 
 /// Closed surface of revolution about the vertical axis of the tub. The
 /// profile runs counterclockwise in (radius, height) from the lower to the
@@ -191,12 +193,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &initial,
         VoxelMaterialConfig {
             gravity: [0., -9.81, 0.],
-            pressure: PressureSettings {
-                relative_residual: 1e-9,
-                absolute_residual: 1e-12,
-                divergence_limit: 1e-5,
-                max_iterations: 2000,
-            },
+            pressure: PressureSettings::for_flow(PEAK_SPEED, 1. / f64::from(n)),
             memory_limit: 12 << 30,
         },
         VoxelMaterialPhysics::default(),

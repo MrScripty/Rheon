@@ -175,6 +175,15 @@ extern "C" int rheon_cuda_pcg_start(Pcg* p, const double* const* fields, const d
     return precondition(*p, true);
 }
 
+// Replaces the zero pressure of a started solve.
+extern "C" int rheon_cuda_pcg_seed(Pcg* p, const double* pressure) {
+    DeviceScope scope(p->device);
+    if (scope.status) return scope.status;
+    int code = cudaMemcpyAsync(p->pressure(), pressure, p->vector_size(),
+                               cudaMemcpyHostToDevice, p->stream);
+    return finish(*p, code);
+}
+
 // Without columns only the first count is read.
 extern "C" int rheon_cuda_pcg_correct(Pcg* p, const int* counts, const int* const* integers,
                                       const double* const* reals) {

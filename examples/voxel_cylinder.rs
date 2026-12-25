@@ -91,12 +91,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &vec![1.; grid.cell_len()],
         VoxelMaterialConfig {
             gravity: [0.; 3],
-            pressure: PressureSettings {
-                relative_residual: 1e-8,
-                absolute_residual: 1e-12,
-                divergence_limit: 1e-5,
-                max_iterations: 2000,
-            },
+            pressure: PressureSettings::for_flow(1., h),
             memory_limit: 12 << 30,
         },
         physics,

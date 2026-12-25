@@ -31,6 +31,8 @@ mod pockets;
 mod shell;
 #[path = "voxel_moving_cut/sliver.rs"]
 mod sliver;
+#[path = "voxel_moving_cut/still.rs"]
+mod still;
 #[path = "voxel_moving_cut/tag.rs"]
 mod tag;
 #[path = "voxel_moving_cut/through.rs"]

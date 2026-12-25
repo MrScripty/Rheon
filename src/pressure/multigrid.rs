@@ -678,4 +678,71 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+
+    #[test]
+    fn a_solve_can_start_from_an_earlier_pressure() {
+        use crate::{PressureSettings, PressureWorkspace};
+        let grid = GridGeometry::new([12, 10, 8], [0.1; 3], [0.0; 3]).unwrap();
+        let density = Axis::ALL.map(|axis| vec![1000.; grid.face_len(axis)]);
+        for sealed in [true, false] {
+            let mut op = PressureOperator::with_periodic_face_densities(
+                &grid,
+                density.each_ref().map(Vec::as_slice),
+                PeriodicAxes([false; 3]),
+            )
+            .unwrap();
+            if !sealed {
+                op = op.with_open_faces(Some(OpenPressureBoundary {
+                    profile: None,
+                    pressure: [[None; 2], [None, Some(0.)], [None; 2]],
+                    normal_velocity: [[0.; 2]; 3],
+                }));
+            }
+            let mut weights = Axis::ALL.map(|axis| vec![0.0; grid.face_len(axis)]);
+            let mut diagonal = vec![0.0; grid.cell_len()];
+            let prepared = op
+                .prepare_box(weights.each_mut().map(Vec::as_mut_slice), &mut diagonal)
+                .unwrap();
+            let mut rhs = vec![0.0; grid.cell_len()];
+            (rhs[3], rhs[900]) = (1.0, -1.0);
+            let settings = PressureSettings {
+                relative_residual: 1e-9,
+                absolute_residual: 0.0,
+                divergence_limit: f64::MAX,
+                max_iterations: 100,
+            };
+            let mut workspace = PressureWorkspace::with_multigrid(&grid, 1 << 30).unwrap();
+            let mut solve = |start: Option<&[f64]>, rhs: &[f64]| {
+                if let Some(earlier) = start {
+                    workspace.start_from(earlier);
+                }
+                let report = workspace
+                    .solve_rhs(&prepared, rhs, 1.0, settings, || false)
+                    .unwrap();
+                (workspace.pressure().to_vec(), report.iterations)
+            };
+            let (cold, full) = solve(None, &rhs);
+            assert!(full > 5);
+            // Neither the size nor, in a sealed box, the level matters.
+            let level = if sealed { 7. } else { 0. };
+            let earlier = cold.iter().map(|p| 3. * p + level).collect::<Vec<_>>();
+            assert_eq!(solve(Some(&earlier), &rhs).1, 0);
+            // The earlier pressure serves a single solve.
+            assert_eq!(solve(None, &rhs), (cold.clone(), full));
+            // A useless start does no harm.
+            assert_eq!(
+                solve(Some(&vec![0.; rhs.len()]), &rhs),
+                (cold.clone(), full)
+            );
+            let mut changed = rhs.clone();
+            (changed[3], changed[4]) = (0.99, 0.01);
+            let (a, short) = solve(Some(&cold), &changed);
+            let (b, long) = solve(None, &changed);
+            assert!(short < long, "{short} and {long}");
+            let size = b.iter().fold(0_f64, |m, p| m.max(p.abs()));
+            for (a, b) in a.iter().zip(&b) {
+                assert!((a - b).abs() < 1e-7 * size, "{a} and {b}");
+            }
+        }
+    }
 }

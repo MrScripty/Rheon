@@ -1,7 +1,7 @@
 use super::{PressureBackend, VoxelMaterialError, allocate, capacity, check_limit, payload};
 use crate::pressure::{
-    Stall, check_rhs_compatibility, full_pressure_report, pressure_threshold, residual_l2,
-    residual_report, validate_pressure_settings,
+    Stall, Start, check_rhs_compatibility, fit_start, full_pressure_report, pressure_threshold,
+    residual_l2, residual_report, validate_pressure_settings,
 };
 use crate::{
     GridGeometry, OperatorError, PressureError, PressureOperator, PressureReport, PressureSettings,
@@ -16,6 +16,7 @@ pub(super) struct CudaPressure {
     dirichlet: Vec<f64>,
     pressure: Vec<f64>,
     residual: Vec<f64>,
+    start: Start,
     allocated_bytes: usize,
 }
 
@@ -53,12 +54,27 @@ impl CudaPressure {
             dirichlet,
             pressure,
             residual,
+            start: Start::Zero,
             allocated_bytes,
         })
     }
 
     pub(super) fn allocated_bytes(&self) -> usize {
         self.allocated_bytes
+    }
+
+    /// See [crate::pressure::PressureWorkspace::start_from].
+    pub(super) fn start_from(&mut self, earlier: &[f64]) {
+        if self.device.is_multigrid() {
+            self.pressure.copy_from_slice(earlier);
+            self.start = Start::Earlier;
+        }
+    }
+
+    pub(super) fn start_projected(&mut self) {
+        if self.device.is_multigrid() {
+            self.start = Start::Projected;
+        }
     }
 
     pub(super) fn pressure(&self) -> &[f64] {
@@ -77,6 +93,7 @@ impl CudaPressure {
         let system = PressureSystem {
             operator,
             resident_cut: false,
+            start: std::mem::take(&mut self.start),
             rhs,
             dt,
             settings,
@@ -183,6 +200,7 @@ impl CudaPressure {
         let system = PressureSystem {
             operator: &operator,
             resident_cut: true,
+            start: Start::Zero,
             rhs,
             dt,
             settings,
@@ -228,6 +246,7 @@ pub(super) struct CutScratch<'a> {
 struct PressureSystem<'a> {
     operator: &'a PressureOperator<'a>,
     resident_cut: bool,
+    start: Start,
     rhs: &'a [f64],
     dt: f64,
     settings: PressureSettings,
@@ -236,8 +255,9 @@ struct PressureSystem<'a> {
 
 impl PressureSystem<'_> {
     // Both upload and device assembly share every acceptance and restart
-    // check. The recurrence's initial residual equals the full RHS because
-    // pressure is initialized to zero. Only the gauge is eliminated.
+    // check. The recurrence begins with the true residual of its first
+    // pressure, which is zero on the device unless it gets an earlier one.
+    // Only the gauge is eliminated.
     fn solve<'s>(
         self,
         pressure: &mut [f64],
@@ -248,6 +268,7 @@ impl PressureSystem<'_> {
         let Self {
             operator,
             resident_cut,
+            start,
             rhs,
             dt,
             settings,
@@ -269,7 +290,12 @@ impl PressureSystem<'_> {
             report.true_residual_l2 <= threshold
                 && report.predicted_divergence_max <= settings.divergence_limit
         };
-        pressure.fill(0.0);
+        let gauge = operator.has_gauge().then_some(reference);
+        if start == Start::Earlier {
+            fit_start(operator, rhs, pressure, residual, gauge)?;
+        } else {
+            pressure.fill(0.0);
+        }
         let mut report = if resident_cut {
             // Device assembly validated each graph row before downloading
             // the RHS, including all prescribed pressure terms. K is linear
@@ -279,16 +305,20 @@ impl PressureSystem<'_> {
         } else {
             full_pressure_report(operator, rhs, pressure, residual, dt, 0)?
         };
-        if qualifies(report) {
+        if qualifies(report) || start.suffices(report, settings) {
             return Ok(report);
         }
         let count = settings.max_iterations;
         if count > 0 {
-            let gauge = operator.has_gauge().then_some(reference);
             if let Some(i) = gauge {
                 residual[i] = 0.;
             }
             let mut solver = begin(residual, gauge)?;
+            if start == Start::Earlier {
+                solver
+                    .start_from(pressure)
+                    .map_err(|e| recurrence_error(e, 0))?;
+            }
             let mut stall = Stall::default();
             for iteration in 1..=count {
                 if cancelled() {
