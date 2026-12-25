@@ -28,7 +28,10 @@ impl Regular {
         end: &CutCellGeometry,
     ) -> Result<Self, Error> {
         Ok(Self {
-            maps: [Irregular::new(state, start)?, Irregular::new(next, end)?],
+            maps: [
+                Irregular::new(state, start, None)?,
+                Irregular::new(next, end, None)?,
+            ],
             closed: state
                 .open_boundaries()
                 .0

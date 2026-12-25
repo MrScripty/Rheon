@@ -4,6 +4,9 @@ pub(super) struct WetWall {
     pub patch: CutCellWall,
     pub body: Option<usize>,
     pub fraction: f64,
+    /// Part of a divided voxel that touches the patch, and its volume.
+    pub part: usize,
+    pub volume: f64,
 }
 
 /// Wall patches at one pose by index. Replaces a divided cell's original
@@ -52,6 +55,8 @@ impl<'a> WetWalls<'a> {
                 patch,
                 body: cut.wall_body(i),
                 fraction: self.state.liquid_fraction[patch.cell],
+                part: 0,
+                volume: cut.fluid_volumes()[patch.cell],
             }));
         }
         let data = self.divided.ok_or(Error::GeometryMismatch)?;
@@ -69,6 +74,8 @@ impl<'a> WetWalls<'a> {
             patch: wall.shear_point(),
             body: cut.cell_body(owner.cell),
             fraction: data.fraction[row][owner.part],
+            part: owner.part,
+            volume: data.geometry.cells()[row].volume_m3[owner.part],
         }))
     }
 }
