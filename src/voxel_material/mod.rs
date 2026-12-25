@@ -13,6 +13,7 @@ pub(crate) mod ordered;
 pub use moving::{FluidFragment, FragmentAperture, FragmentConnection, MovingTransportReport};
 mod pressure;
 mod pressure_work;
+mod regular;
 mod solid_load;
 mod solid_motion;
 mod span;

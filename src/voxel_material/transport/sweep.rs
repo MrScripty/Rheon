@@ -3,6 +3,7 @@
 mod branches;
 mod momentum;
 mod phase;
+mod rows;
 pub(in crate::voxel_material) use phase::fragment_plane;
 
 use super::{

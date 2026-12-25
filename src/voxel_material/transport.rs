@@ -11,6 +11,7 @@ pub(super) use interface_momentum::InterfaceFaces;
 use interface_momentum::Schedule;
 mod impulse;
 pub(super) mod phase;
+mod phase_flux;
 mod reflux;
 pub(super) use reflux::InterfaceAdvection;
 mod stages;
@@ -334,6 +335,9 @@ pub(crate) struct TransportWorkspace {
     pub(super) flux_tree: Option<FluxTree>,
     /// Correct the donor speeds of the sweep of a moving cut.
     pub(super) limited_sweep: bool,
+    /// Send every face of a moving sweep through the general transport.
+    #[cfg(test)]
+    pub(super) general_rows: bool,
     pub(super) local: Option<subcycle::LocalTransport>,
     uncovered: Option<UncoveredOpenFaces>,
 }
@@ -461,6 +465,8 @@ impl TransportWorkspace {
             gas_tag: None,
             flux_tree: None,
             limited_sweep: false,
+            #[cfg(test)]
+            general_rows: false,
             local: None,
             uncovered: None,
         })
@@ -772,71 +778,6 @@ impl TransportWorkspace {
             correction_sum,
             sum(self.residual.iter().map(|v| v.abs()))?,
         ))
-    }
-    fn build_phase_mass_flux(
-        &mut self,
-        state: &VoxelMaterialState,
-        donors: PhaseDonors<'_>,
-    ) -> Result<(), VoxelMaterialError> {
-        let counts = self.grid.counts();
-        let contrast = state.materials.liquid().density() - state.materials.gas().density();
-        for axis in Axis::ALL {
-            let d = axis.index();
-            let dims = self.grid.face_counts(axis);
-            super::ordered::in_order(
-                self,
-                dims.into_iter().product(),
-                &mut || false,
-                |this, face| {
-                    let p = [
-                        face % dims[0],
-                        face / dims[0] % dims[1],
-                        face / (dims[0] * dims[1]),
-                    ];
-                    if state.periodic.0[d] && p[d] == counts[d] {
-                        return Ok(None);
-                    }
-                    let q = this.q[d][face];
-                    let diffusive = this
-                        .diffusion
-                        .map_or(Ok(0.0), |mix| mix.volume_flux(state, axis, p))?;
-                    if q == 0.0 && diffusive == 0.0 {
-                        return Ok(Some((0.0, 0.0)));
-                    }
-                    let advected = if q == 0.0 {
-                        0.0
-                    } else {
-                        let upstream = donor(state, axis, p, q)?;
-                        let fraction =
-                            donors.trace(&this.grid, this.phase_scheme, axis, p, q, upstream);
-                        scalar(q * fraction)?
-                    };
-                    let phase = if diffusive == 0.0 {
-                        advected
-                    } else {
-                        checked(advected + diffusive)?
-                    };
-                    let gas = multiply(state.materials.gas().density(), q)?;
-                    let mass = checked(gas + scalar(contrast * phase)?)?;
-                    if diffusive == 0.0
-                        && (mass == 0.0 || mass.is_sign_positive() != q.is_sign_positive())
-                    {
-                        return Err(VoxelMaterialError::ArithmeticFailure);
-                    }
-                    Ok(Some((phase, mass)))
-                },
-                |this, face, rates| {
-                    if let Some((phase, mass)) = rates {
-                        this.h[d][face] = phase;
-                        this.j[d][face] = mass;
-                    }
-                    Ok(())
-                },
-            )?;
-            state.periodic.copy_seam(&self.grid, axis, &mut self.h[d]);
-            state.periodic.copy_seam(&self.grid, axis, &mut self.j[d]);
-        }
-        Ok(())
     }
     fn advect_phase(
         &mut self,

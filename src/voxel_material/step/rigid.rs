@@ -4,6 +4,8 @@ mod carried;
 mod fill;
 mod free;
 mod load;
+#[cfg(test)]
+mod rows_tests;
 mod tag;
 use super::{
     MaterialPair, MomentumTransport, OccupiedSolid, PressureBackend, ProjectionReport, SolidMotion,

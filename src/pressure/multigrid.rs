@@ -408,19 +408,25 @@ fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &
     let (level, rest) = levels
         .split_first_mut()
         .expect("voxel grids have at least four cells per axis");
-    update_cells(level.counts, &mut level.rhs, |p, _, out| {
-        let first = p.map(|v| 2 * v);
-        let end: [usize; 3] = std::array::from_fn(|d| (first[d] + 2).min(counts[d]));
-        let mut value = 0.0;
-        for k in first[2]..end[2] {
-            for j in first[1]..end[1] {
-                for i in first[0]..end[0] {
-                    let i = index(counts, [i, j, k]);
-                    value += rhs[i] - ax[i];
+    let [nx, ny, nz] = counts;
+    update_rows(level.counts, &mut level.rhs, |_, p, out| {
+        // Up to four rows of the finer level, in storage order.
+        let [_, j, k] = p.map(|v| 2 * v);
+        let rows = [[j, k], [j + 1, k], [j, k + 1], [j + 1, k + 1]].map(|[j, k]| {
+            let start = nx * (j + ny * k);
+            (j < ny && k < nz).then(|| (&rhs[start..][..nx], &ax[start..][..nx]))
+        });
+        for (i, out) in out.iter_mut().enumerate() {
+            let first = 2 * (p[0] + i);
+            let mut value = 0.0;
+            for (rhs, ax) in rows.iter().flatten() {
+                value += rhs[first] - ax[first];
+                if first + 1 < nx {
+                    value += rhs[first + 1] - ax[first + 1];
                 }
             }
+            *out = value;
         }
-        *out = value;
     });
     // The first sweep starts from zero.
     let coarsest = rest.is_empty();
@@ -447,9 +453,12 @@ fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &
         level.relax_color(1);
         level.relax_color(0);
     }
-    let (coarse, values) = (level.counts, &level.x);
-    update_cells(counts, x, |p, _, v| {
-        *v += CORRECTION * values[parent(coarse, p)];
+    let ([nx, ny, _], values) = (level.counts, &level.x);
+    update_rows(counts, x, |_, [i, j, k], out| {
+        let row = &values[nx * (j / 2 + ny * (k / 2))..][..nx];
+        for (at, v) in out.iter_mut().enumerate() {
+            *v += CORRECTION * row[(i + at) / 2];
+        }
     });
 }
 
