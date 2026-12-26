@@ -83,7 +83,7 @@ and uses the speed of the wall. In the same stream this changed:
 
 | Angle | Voxels per chord | Drag before | after | Lift before | after |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0° | 32 | @OLD0@ | 0.179 | 0 | 0 |
+| 0° | 32 | 0.192 | 0.179 | 0 | 0 |
 | 8° | 32 | 0.218 | 0.205 | 0.330 | 0.356 |
 | 8° | 64 | 0.202 | 0.197 | 0.342 | 0.360 |
 
@@ -99,9 +99,11 @@ and uses the speed of the wall. In the same stream this changed:
 ## Known imbalance
 
 At 16 voxels per chord the steady load on the wing is 0.187, but the stream
-loses a momentum of only 0.179. The load is 5% larger. The probable cause is
-that the pressure accelerates the fluid in a cut voxel by its mean volume, while
-the load uses the open areas. This is not confirmed. Friction in partly covered
+loses a momentum of only 0.179. The load is 5% larger. The cause is not
+known. Transport moves the fluid in a cut voxel by its mean volume where that is
+smaller than the open area times the voxel width, while the load uses the open
+areas. Using the open areas in both did not help. At 32 voxels and 8° the drag then
+rose from 0.205 to 0.208, away from the direct solution. Friction in partly covered
 voxels also lost momentum until it used the [same mass as
 transport](voxel-pipe.md#friction-at-a-wall). The imbalance was not measured
 again since.
