@@ -503,6 +503,12 @@ impl<'a> PressureOperator<'a> {
         }
     }
 
+    /// A moving tank adds long sums in blocks, on any thread. The established
+    /// methods keep their serial sums to the bit.
+    pub(crate) fn sums_in_blocks(&self) -> bool {
+        self.sweep_end.is_some()
+    }
+
     pub(crate) fn prepared_diagonal(&self) -> Result<&[f64], OperatorError> {
         self.prepared_box
             .as_ref()
@@ -541,6 +547,32 @@ impl<'a> PressureOperator<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The weights of [Self::visit_box_edges] along one axis.
+    #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+    fn lower_weights(&self, axis: Axis, out: &mut [f64]) -> Result<(), OperatorError> {
+        let d = axis.index();
+        let prepared = self.prepared_box.as_ref();
+        let weights = prepared
+            .ok_or(OperatorError::InvalidPressureDomain)?
+            .face_weights[d];
+        crate::parallel::try_for_each_chunk_mut(
+            out,
+            crate::observation::CalculationStage::FieldUpdate,
+            2048,
+            |start, out| {
+                crate::parallel::for_each_row_mut(out, start, self.grid.counts(), |_, p, out| {
+                    let face = self.grid.face_unchecked(axis, p);
+                    out.copy_from_slice(&weights[face..face + out.len()]);
+                    if p[d] == 0 && !self.periodic.0[d] {
+                        let edge = if d == 0 { 1 } else { out.len() };
+                        out[..edge].fill(0.);
+                    }
+                    Ok(())
+                })
+            },
+        )
     }
 
     pub(crate) fn clear_solid_pressure(&self, values: &mut [f64]) {
@@ -599,14 +631,11 @@ impl<'a> PressureOperator<'a> {
         if dirichlet.len() != diagonal.len() || lower.iter().any(|w| w.len() != diagonal.len()) {
             return Err(OperatorError::LengthMismatch);
         }
-        self.visit_box_edges(|p, weights| {
-            let i = self.grid.cell_unchecked(p);
-            for d in 0..3 {
-                lower[d][i] = weights[d];
-            }
-        })?;
-        dirichlet.fill(0.0);
-        self.for_each_dry(|i| dirichlet[i] = 1.);
+        for (axis, lower) in Axis::ALL.into_iter().zip(&mut lower) {
+            self.lower_weights(axis, lower)?;
+        }
+        crate::parallel::for_each_mut(dirichlet, 0, |_, value| *value = 0.);
+        self.set_dry(dirichlet, |_| 1.);
         if eliminate_origin {
             // Eliminate the six edges incident to cell zero. Its residual
             // stays zero, so retaining the prepared diagonal is harmless.
@@ -736,15 +765,16 @@ impl<'a> PressureOperator<'a> {
             .and_then(|b| b.elimination)
             .map_or(0., |elimination| elimination.scaled_residual(residual, dt));
         if self.flat_columns.is_none() && !matches!(self.solid, Some(SolidView::Cut(_))) {
-            residual.iter().fold(0.0_f64, |a, b| a.max(b.abs())) * dt / self.grid.cell_volume()
+            let size = |cell: usize| residual[cell].abs();
+            crate::parallel::maximum(0., residual.len(), size) * dt / self.grid.cell_volume()
         } else {
-            residual
-                .iter()
-                .enumerate()
-                .filter(|(cell, _)| self.is_wet(*cell))
-                .fold(local, |a, (cell, b)| {
-                    a.max(b.abs() * dt / self.row_volume(cell))
-                })
+            crate::parallel::maximum(local, residual.len(), |cell| {
+                if self.is_wet(cell) {
+                    residual[cell].abs() * dt / self.row_volume(cell)
+                } else {
+                    0.
+                }
+            })
         }
     }
     pub(crate) fn neighbor_weight(&self, axis: Axis, p: [usize; 3]) -> f64 {
@@ -1554,14 +1584,14 @@ impl<'a> PressureOperator<'a> {
             if velocity[d].len() != self.grid.face_len(axis) {
                 return Err(OperatorError::LengthMismatch);
             }
-            if velocity[d].iter().any(|v| !v.is_finite()) {
+            if !crate::parallel::all(velocity[d], |v| v.is_finite()) {
                 return Err(OperatorError::NonFiniteInput);
             }
             let [nx, ny, nz] = self.grid.face_counts(axis);
-            for k in 0..nz {
-                for j in 0..ny {
-                    for i in 0..nx {
-                        let p = [i, j, k];
+            crate::parallel::check_each(ny * nz, nx, |row| {
+                for i in 0..nx {
+                    {
+                        let p = [i, row % ny, row / ny];
                         // A spanning solid blocks both copies of a periodic
                         // seam, even when the two supplied speeds agree.
                         if self.solid.is_some_and(|solid| solid.blocks_face(axis, p)) {
@@ -1612,7 +1642,8 @@ impl<'a> PressureOperator<'a> {
                         }
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
         Ok(())
     }

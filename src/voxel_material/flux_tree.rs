@@ -28,7 +28,32 @@ impl Connections<'_> {
                 cut.open_areas(axis)[cut.geometry().face_unchecked(axis, p)] == 0.
             })
     }
+
+    /// The ways out of a voxel, one bit for the low and one for the high face
+    /// of each axis, and whether it is full.
+    fn ways(self, grid: &GridGeometry, p: [usize; 3], outlet_span: Option<usize>) -> u8 {
+        let mut bits = 0;
+        for (d, axis) in Axis::ALL.into_iter().enumerate() {
+            if outlet_span == Some(d) {
+                continue;
+            }
+            // A cut can close an entire face even if both cells retain fluid.
+            let mut above = p;
+            above[d] += 1;
+            let low = p[d] > 0 && !self.blocked(axis, p);
+            let high = above[d] < grid.counts()[d] && !self.blocked(axis, above);
+            bits |= (u8::from(low) | u8::from(high) << 1) << (2 * d);
+        }
+        if self.full(grid, grid.cell_unchecked(p)) {
+            bits |= FULL;
+        }
+        bits
+    }
 }
+
+/// Marks of a voxel beside the six [Connections::ways] out of it.
+const FULL: u8 = 1 << 6;
+const VISITED: u8 = 1 << 7;
 
 #[derive(Clone, Copy)]
 pub(super) struct FluxTreeCell {
@@ -121,12 +146,7 @@ impl FluxTree {
         visited
             .try_reserve_exact(grid.cell_len())
             .map_err(|_| VoxelMaterialError::AllocationFailed)?;
-        visited.resize(grid.cell_len(), false);
-        // Fragment rows drain separately to a genuine fluid neighbor.
-        // Keep the bulk tree off those cells and their subfaces.
-        for &i in separated {
-            visited[i] = true;
-        }
+        visited.resize(grid.cell_len(), 0);
         check_limit(
             cells.capacity() * size_of::<FluxTreeCell>() + visited.capacity(),
             limit,
@@ -137,10 +157,33 @@ impl FluxTree {
             (SolidView::Step(_), Some(_)) => Some(Axis::Z.index()),
             _ => None,
         };
+        let marked: Result<(), std::convert::Infallible> = crate::parallel::try_for_each_chunk_mut(
+            &mut visited,
+            crate::observation::CalculationStage::FieldUpdate,
+            2048,
+            |start, marks| {
+                crate::parallel::for_each_row_mut(marks, start, counts, |_, [x, y, z], marks| {
+                    for (i, mark) in marks.iter_mut().enumerate() {
+                        *mark = connections.ways(grid, [x + i, y, z], outlet_span);
+                    }
+                    Ok(())
+                })
+            },
+        );
+        match marked {
+            Ok(()) => (),
+            Err(never) => match never {},
+        }
+        // Fragment rows drain separately to a genuine fluid neighbor.
+        // Keep the bulk tree off those cells and their subfaces.
+        for &i in separated {
+            visited[i] |= VISITED;
+        }
         let mut root = [0; 3];
         if let Some((axis, 1)) = sink {
             root[axis.index()] = counts[axis.index()] - 1;
         }
+        let strides = [1, counts[0], counts[0] * counts[1]];
         let mut depth = 0;
         // A shortest path through a sliver can concentrate the rounding
         // residual of a whole column into a tiny volume. Grow the full-cell
@@ -148,7 +191,7 @@ impl FluxTree {
         // The second pass starts with every existing node as a source, so
         // summing the two depths bounds every path to the root.
         let full_first = matches!(solid, SolidView::Cut(_));
-        let mut grow = |cells: &mut Vec<FluxTreeCell>, visited: &mut [bool], start: usize| {
+        let mut grow = |cells: &mut Vec<FluxTreeCell>, visited: &mut [u8], start: usize| {
             let mut levels = 0;
             for full_only in [true, false] {
                 if (full_only && !full_first) || cells.len() == fluid_count {
@@ -158,15 +201,7 @@ impl FluxTree {
                 while first < cells.len() {
                     let level_end = cells.len();
                     for i in first..level_end {
-                        append_children(
-                            grid,
-                            connections,
-                            visited,
-                            cells,
-                            i,
-                            full_only,
-                            outlet_span,
-                        );
+                        append_children(strides, visited, cells, i, full_only);
                     }
                     if cells.len() > level_end {
                         levels += 1;
@@ -189,7 +224,7 @@ impl FluxTree {
             for k in 0..counts[s] {
                 let mut point = root;
                 point[s] = k;
-                visited[grid.cell_unchecked(point)] = true;
+                visited[grid.cell_unchecked(point)] |= VISITED;
                 cells.push(node(point, at));
             }
             grow(&mut cells, &mut visited, 0);
@@ -197,19 +232,20 @@ impl FluxTree {
             // A solid that passes through a wall can cover the corner.
             let wet = |i: usize| connections.wet(i);
             let corner = grid.cell_unchecked(root);
-            let mut start = if wet(corner) && !visited[corner] {
+            let mut start = if wet(corner) && visited[corner] & VISITED == 0 {
                 Some((corner, at))
             } else if sink.is_none() {
                 let mut all = 0..grid.cell_len();
-                all.find(|&i| wet(i) && !visited[i]).map(|i| (i, at))
+                all.find(|&i| wet(i) && visited[i] & VISITED == 0)
+                    .map(|i| (i, at))
             } else {
                 None
             };
             while cells.len() < fluid_count {
                 // A closed tank has one region.
-                let next = start
-                    .take()
-                    .or_else(|| outlets(grid, open).find(|&(i, _)| wet(i) && !visited[i]));
+                let next = start.take().or_else(|| {
+                    outlets(grid, open).find(|&(i, _)| wet(i) && visited[i] & VISITED == 0)
+                });
                 let Some((cell, at)) = next else {
                     break;
                 };
@@ -217,7 +253,7 @@ impl FluxTree {
                 if cells.is_empty() {
                     root = point;
                 }
-                visited[cell] = true;
+                visited[cell] |= VISITED;
                 let first = cells.len();
                 cells.push(node(point, at));
                 grow(&mut cells, &mut visited, first);
@@ -261,35 +297,27 @@ fn outlets(
 }
 
 fn append_children(
-    grid: &GridGeometry,
-    connections: Connections<'_>,
-    visited: &mut [bool],
+    strides: [usize; 3],
+    visited: &mut [u8],
     cells: &mut Vec<FluxTreeCell>,
     parent: usize,
     full_only: bool,
-    outlet_span: Option<usize>,
 ) {
-    let cell = coordinate(grid, cells[parent].index as usize);
-    let counts = grid.counts();
-    for axis in Axis::ALL {
-        let d = axis.index();
-        if outlet_span == Some(d) {
-            continue;
-        }
+    let cell = cells[parent].index as usize;
+    let ways = visited[cell];
+    for (d, axis) in Axis::ALL.into_iter().enumerate() {
         for high in [false, true] {
-            if (high && cell[d] + 1 == counts[d]) || (!high && cell[d] == 0) {
+            if ways >> (2 * d + usize::from(high)) & 1 == 0 {
                 continue;
             }
-            let mut neighbor = cell;
-            neighbor[d] = if high { cell[d] + 1 } else { cell[d] - 1 };
-            let index = grid.cell_unchecked(neighbor);
-            if full_only && !connections.full(grid, index) {
-                continue;
-            }
-            // A cut can close an entire face even if both cells retain fluid.
-            let face = if high { neighbor } else { cell };
-            if !visited[index] && !connections.blocked(axis, face) {
-                visited[index] = true;
+            let index = if high {
+                cell + strides[d]
+            } else {
+                cell - strides[d]
+            };
+            let mark = &mut visited[index];
+            if *mark & VISITED == 0 && (!full_only || *mark & FULL != 0) {
+                *mark |= VISITED;
                 cells.push(FluxTreeCell {
                     index: index as u32,
                     axis,

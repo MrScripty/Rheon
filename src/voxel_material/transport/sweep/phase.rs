@@ -13,11 +13,10 @@ use super::{
 use crate::Axis;
 use crate::voxel_material::{
     coordinate,
-    ordered::in_order,
+    ordered::{fold, in_order},
     roundoff,
     transport::{
-        COURANT_LIMIT, Donor, PhaseDonors, donor, geometric, net_open_volume, phase, phase_volumes,
-        scalar,
+        COURANT_LIMIT, Donor, PhaseDonors, donor, geometric, net_open_volume, phase, scalar,
     },
 };
 pub(super) use work::Work;
@@ -632,8 +631,8 @@ impl TransportWorkspace {
         report: &mut MovingTransportReport,
     ) -> Result<(), Error> {
         report.open_exchange = self.exchange_from(state, sweep.velocity, sweep.dt, |_| true)?;
-        let before = phase_volumes(state, state.liquid_fraction())?;
-        report.phase_volumes = phase_volumes(next, next.liquid_fraction())?;
+        let before = swept_volumes(state)?;
+        report.phase_volumes = swept_volumes(next)?;
         let domain = state.domain_volume();
         for (d, initial) in before.into_iter().enumerate() {
             let (net, moved) = net_open_volume(&report.open_exchange, d)?;
@@ -652,4 +651,42 @@ impl TransportWorkspace {
         }
         Ok(())
     }
+}
+
+/// Volume of the liquid and the gas. Blocks of voxels can run on any thread.
+fn swept_volumes(state: &State) -> Result<[f64; 2], Error> {
+    let cut = state.cut_cell_geometry().ok_or(Error::GeometryMismatch)?;
+    let mut parts = Vec::new();
+    fold(
+        state.geometry().cell_len(),
+        &mut || false,
+        || [phase::Total::default(), phase::Total::default()],
+        |[liquid, gas], i| {
+            let volume = cut.fluid_volumes()[i];
+            if volume > 0. {
+                let volume = volume * state.size(coordinate(state.geometry(), i));
+                let fraction = state.liquid_fraction()[i];
+                liquid.add(volume * fraction)?;
+                gas.add(volume * (1. - fraction))?;
+            }
+            Ok(())
+        },
+        |part| {
+            parts.push([part[0].value()?, part[1].value()?]);
+            Ok(())
+        },
+    )?;
+    let total = |phase: usize| checked(phase::phase_sum(parts.iter().map(|p| p[phase]))?);
+    let out = [total(0)?, total(1)?];
+    for (phase, total) in out.into_iter().enumerate() {
+        // The volume of a tiny share must not vanish.
+        if total == 0. {
+            let left = |f: f64| if phase == 0 { f } else { 1. - f };
+            let cells = cut.fluid_volumes().iter().zip(state.liquid_fraction());
+            if cells.into_iter().any(|(&v, &f)| v > 0. && left(f) > 0.) {
+                return Err(Error::ArithmeticFailure);
+            }
+        }
+    }
+    Ok(out)
 }

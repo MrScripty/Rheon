@@ -85,6 +85,38 @@ pub(crate) fn all<T: Sync>(values: &[T], test: impl Fn(&T) -> bool + Sync) -> bo
     values.iter().all(test)
 }
 
+/// First error of `test` in the order of the items, as in a serial loop. Each
+/// item costs `weight` cheap operations.
+pub(crate) fn check_each<E: Send>(
+    count: usize,
+    weight: usize,
+    test: impl Fn(usize) -> Result<(), E> + Sync,
+) -> Result<(), E> {
+    let _ = weight;
+    #[cfg(feature = "parallel")]
+    if count.saturating_mul(weight) >= MIN_PARALLEL_VALUES && rayon::current_num_threads() > 1 {
+        return (0..count)
+            .into_par_iter()
+            .with_min_len(CHUNK_VALUES.div_ceil(weight.max(1)))
+            .find_map_first(|i| test(i).err())
+            .map_or(Ok(()), Err);
+    }
+    (0..count).try_for_each(test)
+}
+
+/// Largest of `first` and all values, without those that are not a number.
+pub(crate) fn maximum(first: f64, count: usize, value: impl Fn(usize) -> f64 + Sync) -> f64 {
+    #[cfg(feature = "parallel")]
+    if count >= MIN_PARALLEL_VALUES && rayon::current_num_threads() > 1 {
+        return (0..count)
+            .into_par_iter()
+            .with_min_len(CHUNK_VALUES)
+            .map(&value)
+            .reduce(|| first, f64::max);
+    }
+    (0..count).map(value).fold(first, f64::max)
+}
+
 pub(crate) fn for_each_mut<T: Send>(
     values: &mut [T],
     offset: usize,
@@ -148,6 +180,30 @@ pub(crate) fn for_each_pair_mut<T: Send, U: Send>(
 #[cfg(test)]
 mod row_tests {
     use super::*;
+
+    #[test]
+    fn checks_and_maxima_match_a_serial_loop() {
+        let count = 100_000;
+        let test = |i: usize| if i % 30_011 == 30_010 { Err(i) } else { Ok(()) };
+        let value = |i: usize| {
+            if i == 5 {
+                f64::NAN
+            } else {
+                ((i * 7919) % 100_003) as f64
+            }
+        };
+        let run = || (check_each(count, 1, test), maximum(3., count, value));
+        assert_eq!(run().0, Err(30_010));
+        assert_eq!(run().1, (0..count).map(value).fold(3., f64::max));
+        assert_eq!(check_each(10, 1, test), Ok(()));
+        assert_eq!(maximum(3., 0, value), 3.);
+        #[cfg(feature = "parallel")]
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+            assert_eq!(pool.unwrap().install(run), run());
+        }
+    }
+
     #[test]
     fn row_fragments_cover_partial_first_and_last_rows_without_gaps() {
         let mut values = vec![usize::MAX; 31];

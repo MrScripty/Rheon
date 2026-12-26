@@ -80,6 +80,7 @@ limited method and 60 seconds unless noted:
 | 12 | 12, all equal | 110,592 | 1.547 | 0.261 | 0.171 |
 | 24 | 12, growing by 1.1 | 60,800 | 1.447 | 0.250 | 0.163 |
 | 60 | 12, growing by 1.1 | 84,424 | 1.399 | 0.239 | 0.160 |
+| 60 | 24, growing by 1.1, 40 s | 209,024 | 1.367 | 0.253 | 0.164 |
 | | Published | | 1.34 to 1.38 | 0.23 to 0.25 | 0.165 to 0.167 |
 
 These runs used no slopes next to walls:
@@ -93,10 +94,12 @@ These runs used no slopes next to walls:
 
 - Most of the excess drag at a width of 12 comes from the walls. From 12 to 60
   diameters it falls by 0.15.
-- In the wide stream with 12 voxels per diameter the drag is 1% above the published
-  range, the lift inside it and the Strouhal number 3% below.
-- The run with 24 voxels covers 40 seconds and its values are those of the two
-  periods after 20 seconds. It has not been repeated with slopes next to walls.
+- In the wide stream with 24 voxels per diameter the drag lies inside the published
+  range. The lift is 1% above it and the Strouhal number 1% below.
+- With 12 voxels the drag is 1% above the range, the lift inside it and the Strouhal
+  number 3% below.
+- The runs with 24 voxels cover 40 seconds and their values are those of the two
+  periods after 20 seconds.
 - Growing voxels change the drag and the lift by less than 0.3% at a width of 24.
   Equal voxels would take 2.8 million voxels at a width of 60 with 12 per
   diameter.

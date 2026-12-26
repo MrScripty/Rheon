@@ -19,6 +19,8 @@ use crate::voxel_material::{
 
 /// Faces per vectorized piece of a row.
 const LANES: usize = 64;
+/// The same for faces near wider layers, which need more coefficients.
+const WIDE: usize = 32;
 /// Strains of the general kind collected before they are evaluated.
 const BATCH: usize = 1 << 15;
 /// Pairs of axes with a shear strain, in the order of the assembly.
@@ -52,7 +54,6 @@ struct Link<const N: usize> {
 struct Shared {
     normal: [Link<2>; 2],
     shear: [Option<Link<4>>; 4],
-    normal_weight: f64,
     shear_weight: f64,
     bound: f64,
 }
@@ -138,7 +139,6 @@ impl Shared {
                 volume: 1.,
             }; 2],
             shear: [None; 4],
-            normal_weight,
             shear_weight,
             bound: 0.,
         };
@@ -239,6 +239,122 @@ impl Shared {
     }
 }
 
+/// One strain of faces whose layers along x differ. See [Link].
+struct WideLink<const N: usize, const L: usize> {
+    offsets: [(usize, isize); N],
+    coefficients: [[f64; L]; N],
+    pull: [f64; L],
+    /// Share of the loss times the volume of the strain.
+    share: [f64; L],
+}
+
+/// The coefficients of [Shared] for faces whose layers along x differ.
+struct Wide<const L: usize> {
+    normal: [WideLink<2, L>; 2],
+    shear: [Option<WideLink<4, L>>; 4],
+    bound: [f64; L],
+}
+
+#[inline(always)]
+fn lanes<const L: usize>(value: impl Fn(usize) -> f64) -> [f64; L] {
+    std::array::from_fn(value)
+}
+
+/// [upper] for a normal positive value or zero.
+#[inline(always)]
+fn above(x: f64) -> f64 {
+    let next = f64::from_bits(x.to_bits() + 1);
+    if x == 0. { 0. } else { next }
+}
+
+/// Whether all values are normal and positive. The general rules accept these.
+#[inline(always)]
+fn sound<const L: usize>(values: &[f64; L]) -> bool {
+    let mut sound = true;
+    for &x in values {
+        sound &= (f64::MIN_POSITIVE..f64::MAX).contains(&x);
+    }
+    sound
+}
+
+/// Add the shares of one strain to a piece of a row, as [collect] does.
+#[inline(always)]
+fn collect_wide<const N: usize, const L: usize>(
+    link: &WideLink<N, L>,
+    speeds: [&[f64; L]; N],
+    force: &mut [f64; L],
+    squares: &mut [f64; L],
+    scales: &mut [f64; L],
+) -> bool {
+    let mut odd = false;
+    for i in 0..L {
+        let mut strain = 0.;
+        let mut size = 0.;
+        for (u, c) in speeds.iter().zip(&link.coefficients) {
+            let term = c[i] * u[i];
+            strain += term;
+            size += term.abs();
+            odd |= (term.abs() < 1e-280) & (u[i] != 0.);
+        }
+        odd |= ((strain.abs() < 1e-140) & (strain != 0.)) | (size >= 1e140) | size.is_nan();
+        force[i] += link.pull[i] * strain;
+        squares[i] += link.share[i] * (strain * strain);
+        scales[i] += link.share[i] * (size * size);
+    }
+    !odd
+}
+
+/// The limit that [bounds] gives for the sample `own`. The coefficients are
+/// their absolute values. Clears `sound` if a value needs the general rules.
+#[inline(always)]
+fn limit<const N: usize, const L: usize>(
+    weight: &[f64; L],
+    sizes: [&[f64; L]; N],
+    masses: [&[f64; L]; N],
+    fixed: [bool; N],
+    own: usize,
+    good: &mut bool,
+) -> [f64; L] {
+    let mut sum = [0.; L];
+    let mut mine = [0.; L];
+    for k in 0..N {
+        if fixed[k] {
+            continue;
+        }
+        let ratio = lanes::<L>(|i| {
+            let root = masses[k][i].sqrt();
+            // A positive normal root has a smaller neighbor.
+            sizes[k][i] / f64::from_bits(root.to_bits().wrapping_sub(1))
+        });
+        *good &= sound(masses[k]) & sound(sizes[k]) & sound(&ratio);
+        let alpha = ratio.map(above);
+        sum = lanes(|i| above(sum[i] + alpha[i]));
+        if k == own {
+            mine = alpha;
+        }
+    }
+    let part = lanes::<L>(|i| weight[i] * mine[i]);
+    let product = lanes::<L>(|i| above(part[i]) * sum[i]);
+    *good &= sound(&sum) & sound(&part) & sound(&product);
+    product.map(above)
+}
+
+/// A size of the layers along axis `a` for the lanes of a row. Unused lanes
+/// repeat the last one.
+#[inline(always)]
+fn along<const L: usize>(
+    a: usize,
+    q: [usize; 3],
+    count: usize,
+    size: impl Fn(usize) -> f64,
+) -> [f64; L] {
+    if a == 0 {
+        lanes(|i| size(q[0] + i.min(count - 1)))
+    } else {
+        [size(q[a]); L]
+    }
+}
+
 /// Everything a thread needs to work on a row of faces.
 struct Rows<'a> {
     stress: &'a Workspace,
@@ -247,11 +363,11 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
-    /// End of the faces from `x` on, up to `stop`, whose strains have the same
-    /// sizes along x. Wider layers differ from each other.
-    fn alike(&self, x: usize, stop: usize) -> usize {
+    /// End of the faces from `x` on, up to `stop`, whose strains all have the
+    /// same sizes along x or all lie near wider layers, and whether they have.
+    fn alike(&self, x: usize, stop: usize) -> (usize, bool) {
         let Some(stretch) = &self.state.stretch else {
-            return stop;
+            return (stop, true);
         };
         let widths = stretch.widths(0);
         // The faces two layers away have the last masses that matter.
@@ -259,11 +375,215 @@ impl Rows<'_> {
             let around = &widths[x.saturating_sub(2)..(x + 2).min(widths.len())];
             around.iter().all(|w| *w == 1.)
         };
-        if equal(x) {
-            (x + 1..stop).find(|&x| !equal(x)).unwrap_or(stop)
-        } else {
-            x + 1
+        let same = equal(x);
+        let end = (x + 1..stop).find(|&x| equal(x) != same);
+        (end.unwrap_or(stop), same)
+    }
+
+    /// The coefficients of up to `L` faces with layers of any width. They
+    /// agree in every bit with [Shared]. None if a value needs its checks.
+    fn wide<const L: usize>(&self, p: [usize; 3], count: usize) -> Option<Wide<L>> {
+        let state = self.state;
+        let stretch = state.stretch.as_deref()?;
+        let grid = state.geometry();
+        let counts = grid.counts();
+        let d = self.axis.index();
+        let inverse = grid.spacing().map(|h| 1. / h);
+        let stride = |a: usize, along: usize| -> isize {
+            let [nx, ny, _] = grid.face_counts(Axis::ALL[a]);
+            [1, nx, nx * ny][along] as isize
+        };
+        let fraction = state.liquid_fraction()[grid.cell_unchecked(p)];
+        let mu = state.materials.viscosity(fraction);
+        let shear_weight = mu * grid.cell_volume();
+        let normal_weight = 2. * shear_weight;
+        let unit = state.materials.density(fraction) * grid.cell_volume();
+        let mut good = sound(&[mu, shear_weight, normal_weight, unit])
+            && sound(&inverse)
+            && sound(&grid.spacing());
+
+        // Widths and gaps by lane, from the layer of `q` on.
+        let width =
+            |a: usize, q: [usize; 3]| -> [f64; L] { along(a, q, count, |i| stretch.width(a, i)) };
+        let gap =
+            |a: usize, q: [usize; 3]| -> [f64; L] { along(a, q, count, |i| stretch.gap(a, i)) };
+        let size = |q: [usize; 3]| {
+            let [x, y, z] = [width(0, q), width(1, q), width(2, q)];
+            lanes::<L>(|i| x[i] * y[i] * z[i])
+        };
+        let mass = |a: usize, q: [usize; 3]| {
+            let [g, b, c] = [gap(a, q), width((a + 1) % 3, q), width((a + 2) % 3, q)];
+            lanes::<L>(|i| unit * (g[i] * (b[i] * c[i])) * (1. - 16. * f64::EPSILON))
+        };
+
+        let mut bound = [0.; L];
+        let mut normal = |own: usize| {
+            let first = if own == 1 { -stride(d, d) } else { 0 };
+            let mut cell = p;
+            cell[d] -= own;
+            let mut next = cell;
+            next[d] += 1;
+            let volume = size(cell);
+            let w = width(d, cell);
+            let a = lanes::<L>(|i| inverse[d] / w[i]);
+            let weight = lanes::<L>(|i| normal_weight * volume[i]);
+            let pull = lanes::<L>(|i| weight[i] * a[i]);
+            let fixed = [own == 1 && p[d] == 1, own == 0 && p[d] + 1 == counts[d]];
+            // The mass of a fixed sample does not matter.
+            let at = |q: [usize; 3], fixed: bool| if fixed { [1.; L] } else { mass(d, q) };
+            let masses = [at(cell, fixed[0]), at(next, fixed[1])];
+            good &= sound(&volume) & sound(&a) & sound(&weight) & sound(&pull);
+            let limits = limit(&weight, [&a, &a], masses.each_ref(), fixed, own, &mut good);
+            bound = lanes(|i| above(bound[i] + limits[i]));
+            let shares = if fixed == [false; 2] { 1. } else { 2. };
+            WideLink {
+                offsets: [(d, first), (d, first + stride(d, d))],
+                coefficients: [a.map(|a| -a), a],
+                pull: if own == 0 { pull.map(|x| -x) } else { pull },
+                share: volume.map(|v| shares * v),
+            }
+        };
+        let normal = [normal(1), normal(0)];
+        let mut shear = [const { None }; 4];
+        let mut slot = 0;
+        for (a, b) in PAIRS {
+            if d != a && d != b {
+                continue;
+            }
+            let other = if d == a { b } else { a };
+            for upper_edge in [false, true] {
+                let edge = p[other] + usize::from(upper_edge);
+                slot += 1;
+                if other != 0 && (edge == 0 || edge == counts[other]) {
+                    continue;
+                }
+                let mut at = p;
+                at[other] = edge;
+                let c = 3 - a - b;
+                let [ga, gb, wc] = [gap(a, at), gap(b, at), width(c, at)];
+                let volume = lanes::<L>(|i| ga[i] * gb[i] * wc[i]);
+                let ca = lanes::<L>(|i| inverse[b] / gb[i]);
+                let cb = lanes::<L>(|i| inverse[a] / ga[i]);
+                let weight = lanes::<L>(|i| shear_weight * volume[i]);
+                let [mut below_a, mut below_b] = [at; 2];
+                below_a[b] -= 1;
+                below_b[a] -= 1;
+                let masses = [mass(a, below_a), mass(a, at), mass(b, below_b), mass(b, at)];
+                let own = 2 * usize::from(d == b) + usize::from(!upper_edge);
+                let sizes = [&ca, &ca, &cb, &cb];
+                let pull = lanes::<L>(|i| weight[i] * sizes[own][i]);
+                good &= sound(&volume) & sound(&ca) & sound(&cb) & sound(&weight) & sound(&pull);
+                let fixed = [false; 4];
+                let limits = limit(&weight, sizes, masses.each_ref(), fixed, own, &mut good);
+                bound = lanes(|i| above(bound[i] + limits[i]));
+                let step = |axis: usize| {
+                    if upper_edge { stride(axis, other) } else { 0 }
+                };
+                shear[slot - 1] = Some(WideLink {
+                    offsets: [
+                        (a, step(a) - stride(a, b)),
+                        (a, step(a)),
+                        (b, step(b) - stride(b, a)),
+                        (b, step(b)),
+                    ],
+                    coefficients: [ca.map(|c| -c), ca, cb.map(|c| -c), cb],
+                    pull: if own.is_multiple_of(2) {
+                        pull.map(|x| -x)
+                    } else {
+                        pull
+                    },
+                    share: volume,
+                });
+            }
         }
+        (good && sound(&bound)).then_some(Wide {
+            normal,
+            shear,
+            bound,
+        })
+    }
+
+    /// Collect a regular run near wider layers.
+    fn run_wide(
+        &self,
+        p: [usize; 3],
+        force: &mut [f64],
+        bound: &mut [f64],
+        part: &mut Part,
+    ) -> Result<(), Error> {
+        let pieces = force.chunks_mut(WIDE).zip(bound.chunks_mut(WIDE));
+        for (k, (force, bound)) in pieces.enumerate() {
+            let mut q = p;
+            q[0] += k * WIDE;
+            let wide = self.wide::<WIDE>(q, force.len());
+            if let Some(wide) = wide
+                && self.wide_piece(&wide, q, force, part)?
+            {
+                bound.copy_from_slice(&wide.bound[..force.len()]);
+                #[cfg(test)]
+                for i in 0..force.len() {
+                    let ([mut one], [mut limit]) = ([0.], [0.]);
+                    let [f, b] = [&mut one, &mut limit].map(std::slice::from_mut);
+                    self.run([q[0] + i, q[1], q[2]], f, b, &mut Part::default())?;
+                    let fast = [force[i], bound[i]].map(f64::to_bits);
+                    assert_eq!(fast, [one, limit].map(f64::to_bits), "face {q:?} + {i}");
+                }
+                continue;
+            }
+            for (i, (force, bound)) in force.iter_mut().zip(bound).enumerate() {
+                let mut q = q;
+                q[0] += i;
+                let [force, bound] = [force, bound].map(std::slice::from_mut);
+                self.run(q, force, bound, part)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Collect up to `L` faces near wider layers. Returns false without a
+    /// result if a value leaves the range of [collect].
+    fn wide_piece<const L: usize>(
+        &self,
+        wide: &Wide<L>,
+        p: [usize; 3],
+        force: &mut [f64],
+        part: &mut Part,
+    ) -> Result<bool, Error> {
+        let grid = self.state.geometry();
+        let count = force.len();
+        let base = [0, 1, 2].map(|a| grid.face_unchecked(Axis::ALL[a], p) as isize);
+        let load = |(a, offset): (usize, isize)| {
+            let first = (base[a] + offset) as usize;
+            let mut out = [0.; L];
+            out[..count].copy_from_slice(&self.state.velocity[a][first..first + count]);
+            out
+        };
+        let mut sum = [0.; L];
+        let mut squares = [[0.; L]; 2];
+        let mut scales = [[0.; L]; 2];
+        let mut plain = true;
+        for link in &wide.normal {
+            let u = link.offsets.map(load);
+            let (s, t) = (&mut squares[0], &mut scales[0]);
+            plain &= collect_wide(link, u.each_ref(), &mut sum, s, t);
+        }
+        for link in wide.shear.iter().flatten() {
+            let u = link.offsets.map(load);
+            let (s, t) = (&mut squares[1], &mut scales[1]);
+            plain &= collect_wide(link, u.each_ref(), &mut sum, s, t);
+        }
+        if !plain {
+            return Ok(false);
+        }
+        force.copy_from_slice(&sum[..count]);
+        self.finish(
+            p,
+            force,
+            [&squares[0], &squares[1]],
+            [&scales[0], &scales[1]],
+            part,
+        )?;
+        Ok(true)
     }
 
     /// Collect a regular run that starts at face `p`.
@@ -326,12 +646,34 @@ impl Rows<'_> {
             return self.careful(shared, p, force, part);
         }
         force.copy_from_slice(&sum[..count]);
+        self.finish(
+            p,
+            force,
+            [&squares[0], &squares[1]],
+            [&scales[0], &scales[1]],
+            part,
+        )
+    }
+
+    /// Check the forces of a piece at `p` and add its loss.
+    fn finish(
+        &self,
+        p: [usize; 3],
+        force: &[f64],
+        squares: [&[f64]; 2],
+        scales: [&[f64]; 2],
+        part: &mut Part,
+    ) -> Result<(), Error> {
+        let count = force.len();
         for f in force {
             viscous_value(*f)?;
         }
+        let grid = self.state.geometry();
+        let fraction = self.state.liquid_fraction()[grid.cell_unchecked(p)];
+        let shear = self.state.materials.viscosity(fraction) * grid.cell_volume();
         // Each sample of a strain owns an equal share of its loss.
-        let shares = [0.5 * shared.normal_weight, 0.25 * shared.shear_weight];
-        for ((share, squares), scales) in shares.into_iter().zip(&squares).zip(&scales) {
+        let shares = [0.5 * (2. * shear), 0.25 * shear];
+        for ((share, squares), scales) in shares.into_iter().zip(squares).zip(scales) {
             let loss: f64 = squares[..count].iter().sum();
             let scale: f64 = scales[..count].iter().sum();
             part.dissipation = checked(part.dissipation + share * loss)?;
@@ -543,14 +885,14 @@ impl Workspace {
                 for &(a, b) in runs.iter().chain(&[(end, end)]) {
                     let stop = a.min(end);
                     while x < stop {
-                        let end = rows.alike(x, stop);
-                        let part_of_row = x - first..end - first;
-                        rows.run(
-                            [x, j, k],
-                            &mut force[part_of_row.clone()],
-                            &mut bound[part_of_row],
-                            part,
-                        )?;
+                        let (end, equal) = rows.alike(x, stop);
+                        let force = &mut force[x - first..end - first];
+                        let bound = &mut bound[x - first..end - first];
+                        if equal {
+                            rows.run([x, j, k], force, bound, part)?;
+                        } else {
+                            rows.run_wide([x, j, k], force, bound, part)?;
+                        }
                         x = end;
                     }
                     x = x.max(b);

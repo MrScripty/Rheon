@@ -235,9 +235,19 @@ pub(crate) fn validate_pressure_settings(
 pub(crate) fn check_rhs_compatibility(
     operator: &PressureOperator<'_>,
     rhs: &[f64],
+    blocks: bool,
 ) -> Result<(), PressureError> {
-    let sum = compensated_sum(rhs.iter().copied());
-    let sum_abs = compensated_sum(rhs.iter().map(|v| v.abs()));
+    let [sum, sum_abs] = if blocks {
+        [
+            block_sum(rhs.len(), |i| rhs[i]),
+            block_sum(rhs.len(), |i| rhs[i].abs()),
+        ]
+    } else {
+        [
+            compensated_sum(rhs.iter().copied()),
+            compensated_sum(rhs.iter().map(|v| v.abs())),
+        ]
+    };
     let rounding_budget = (64.0 * f64::EPSILON) * sum_abs;
     if !sum.is_finite() || !sum_abs.is_finite() {
         return Err(PressureError::Breakdown { iteration: 0 });
@@ -251,15 +261,20 @@ pub(crate) fn check_rhs_compatibility(
     Ok(())
 }
 
-pub(crate) fn residual_l2(residual: &[f64]) -> f64 {
-    dot(residual, residual).sqrt()
+pub(crate) fn residual_l2(residual: &[f64], blocks: bool) -> f64 {
+    if blocks {
+        block_sum(residual.len(), |i| residual[i] * residual[i]).sqrt()
+    } else {
+        dot(residual, residual).sqrt()
+    }
 }
 
 pub(crate) fn pressure_threshold(
     rhs: &[f64],
     settings: PressureSettings,
+    blocks: bool,
 ) -> Result<f64, PressureError> {
-    let rhs_l2 = residual_l2(rhs);
+    let rhs_l2 = residual_l2(rhs, blocks);
     let threshold = settings
         .absolute_residual
         .max(settings.relative_residual * rhs_l2);
@@ -324,8 +339,8 @@ pub(crate) fn residual_report(
     dt: f64,
     iterations: usize,
 ) -> Result<PressureReport, PressureError> {
-    let l2 = residual_l2(residual);
-    let maximum = residual.iter().fold(0.0_f64, |a, b| a.max(b.abs()));
+    let l2 = residual_l2(residual, operator.sums_in_blocks());
+    let maximum = crate::parallel::maximum(0., residual.len(), |i| residual[i].abs());
     let divergence = operator.scaled_residual_divergence(residual, dt);
     if !l2.is_finite() || !divergence.is_finite() {
         return Err(PressureError::Breakdown {
@@ -906,7 +921,8 @@ impl PressureWorkspace {
         if cancelled() {
             return Err(PressureError::Cancelled { iterations: 0 });
         }
-        check_rhs_compatibility(operator, &self.rhs)?;
+        let blocks = operator.sums_in_blocks();
+        check_rhs_compatibility(operator, &self.rhs, blocks)?;
         if start == Start::Earlier {
             let gauge = operator.has_gauge().then(|| self.sealed_reference());
             let (rhs, product) = (&self.rhs, &mut self.product);
@@ -926,7 +942,7 @@ impl PressureWorkspace {
         if start != Start::Earlier {
             self.pressure.fill(0.0);
         }
-        let threshold = pressure_threshold(&self.rhs, settings)?;
+        let threshold = pressure_threshold(&self.rhs, settings, blocks)?;
         let accepted = |report: PressureReport| {
             report.true_residual_l2 <= threshold
                 && report.predicted_divergence_max <= settings.divergence_limit
@@ -1007,7 +1023,7 @@ impl PressureWorkspace {
                 let replacement_l2 =
                     if let Some(cell) = gauge.filter(|_| seeded || self.multigrid.is_some()) {
                         self.product[cell] = 0.0;
-                        residual_l2(&self.product[first..])
+                        residual_l2(&self.product[first..], blocks)
                     } else {
                         report.true_residual_l2
                     };
