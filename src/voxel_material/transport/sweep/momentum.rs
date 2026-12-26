@@ -268,6 +268,8 @@ struct Excess {
     momentum: f64,
     /// Fluid that carries it in kg.
     mass: f64,
+    /// Fluid at rest joins the flow through the face itself.
+    mixes: bool,
 }
 
 /// The wall sets the speed on a blocked face, but the fluid there still has
@@ -281,9 +283,15 @@ fn hand_over(next: &mut State, a: Axis, excess: &[Excess]) -> Result<f64, Error>
     let mut kept = 0.;
     for item in excess {
         let p = position(dims, item.face);
-        let mut open = [(0, 0.); 6];
+        let mut open = [(0, 0.); 7];
         let mut total = 0.;
-        for (k, slot) in open.iter_mut().enumerate() {
+        if next.interior_face(a, p) {
+            let mass = dual_mass(next, a, p) * moving_share(&[next], a, p);
+            open[6] = (item.face, mass);
+            total = mass;
+        }
+        let around = if item.mixes { 0 } else { 6 };
+        for (k, slot) in open[..around].iter_mut().enumerate() {
             let (b, high) = (k / 2, k % 2 == 1);
             let length = if b == d { n } else { dims[b] };
             let mut q = p;
@@ -622,17 +630,44 @@ impl TransportWorkspace {
                 Vec::new,
                 |found, i| {
                     let p = position(dims, i);
-                    if !state.periodic.active_face(d, p[d], n) || next.face_active(a, p) {
+                    if !state.periodic.active_face(d, p[d], n) {
                         return Ok(());
                     }
+                    let active = next.face_active(a, p);
+                    let mut mixes = false;
                     let (momentum, mass) = if weights[i] == 0. {
+                        if active {
+                            return Ok(());
+                        }
                         let (momentum, incoming) = dual.received(i, p, initial, weights, values)?;
                         (momentum, dual_mass(state, a, p) + incoming)
                     } else {
-                        let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
-                        let speed = sweep.momentum_wall.get(end.face_body(a, i))?.speed(d, x)?;
-                        let mass = dual_mass(next, a, p) * moving_share(&[state, next], a, p);
-                        (mass * (end_speed(i, values[i])? - speed), mass)
+                        // Shares that move at the start, on average and at
+                        // the end. The rest keeps the speed of the wall.
+                        let first = if state.face_active(a, p) {
+                            moving_share(&[state], a, p)
+                        } else {
+                            0.
+                        };
+                        let last = if active { moving_share(&[next], a, p) } else { 0. };
+                        let mean = moving_share(&[state, next], a, p);
+                        if first == 1. && last == 1. && mean == 1. {
+                            return Ok(());
+                        }
+                        let body = end.face_body(a, i).or_else(|| cut.face_body(a, i));
+                        let speed = if body.is_some() {
+                            let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
+                            sweep.momentum_wall.get(body)?.speed(d, x)?
+                        } else {
+                            0.
+                        };
+                        let [old, new] = [state, next].map(|s| dual_mass(s, a, p));
+                        let stops = (first - mean) * old;
+                        let ends = new - (1. - mean) * old - last * new;
+                        let relative = end_speed(i, values[i])? - speed;
+                        let momentum = stops * (initial[i] - speed) + ends * relative;
+                        mixes = active && momentum * relative < 0.;
+                        (momentum, stops.abs() + ends.abs())
                     };
                     if checked(momentum)? != 0. {
                         found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
@@ -640,6 +675,7 @@ impl TransportWorkspace {
                             face: i,
                             momentum,
                             mass,
+                            mixes,
                         });
                     }
                     Ok(())

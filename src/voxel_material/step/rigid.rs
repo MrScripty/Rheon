@@ -4,6 +4,8 @@ mod carried;
 mod fill;
 mod free;
 mod load;
+#[allow(missing_docs)]
+pub mod probe;
 #[cfg(test)]
 mod rows_tests;
 mod tag;
@@ -115,6 +117,9 @@ pub struct CrossingBodies<'a> {
 }
 
 impl MovingCutTank {
+    pub fn probe(n: u32, courant: f64) {
+        probe::run(n, courant)
+    }
     /// Adopt a fresh isothermal cut-cell simulation configured with
     /// [SolidMotion::Fixed] on the world grid. Requires donor momentum
     /// and host transport. The pressure and viscosity backends are retained.
@@ -1020,6 +1025,8 @@ fn attempt(
         }
     }
     drop(carried);
+    probe::log(&sim.state, &sim.state.velocity, wall.0[0]);
+    probe::log(&sim.state, sweep.velocity, wall.0[0]);
     let transport = sim
         .transport
         .sweep(
@@ -1040,6 +1047,7 @@ fn attempt(
         )
         .map_err(|err| aggregate(err, transport_used, limit))?;
     drop((patches, pressure));
+    probe::log(&sim.candidate, &sim.candidate.velocity, wall.0[0]);
     let mut reference = sim.reference_volumes;
     let mut budgets = sim.accumulated_budgets;
     let mut cumulative_phase_errors_m3 = [0.; 2];
@@ -1076,6 +1084,7 @@ fn attempt(
         dt,
         || cancelled(Stage::Viscosity),
     )?;
+    probe::log(&sim.candidate, &sim.candidate.velocity, wall.0[0]);
     if cancelled(Stage::Gravity) {
         return Err(Error::Cancelled);
     }
@@ -1150,6 +1159,7 @@ fn attempt(
         trial.pressure.copy_from_slice(projected.pressure());
         projected.report()
     };
+    probe::log(trial, &trial.velocity, wall.0[0]);
     let fragments = interval.map(|data| &data.next);
     let endpoint_courant = endpoint_courant(trial, fragments, dt)?;
     let loads = load::measure(
