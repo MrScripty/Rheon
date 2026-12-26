@@ -15,6 +15,8 @@ mod phase;
 pub use phase::{PhaseInput, PhaseOutput};
 mod projection;
 pub use projection::{PreparedProjection, ProjectionInput};
+mod sweep;
+pub use sweep::{SweepInput, SweepWorkspace};
 
 /// One symmetric edge per axis per cell. A zero edge denotes no coupling.
 /// The lower edge of coordinate zero connects to the last cell on that axis.

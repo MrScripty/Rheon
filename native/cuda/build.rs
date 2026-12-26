@@ -17,6 +17,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/correction.cuh");
     println!("cargo:rerun-if-changed=src/cut_strain.cuh");
     println!("cargo:rerun-if-changed=src/cut_momentum.cuh");
+    println!("cargo:rerun-if-changed=src/sweep.cuh");
     println!("cargo:rerun-if-changed=src/cut_phase.cuh");
     println!("cargo:rerun-if-changed=src/cut_projection.cuh");
     for variable in ["RHEON_NVCC", "RHEON_CUDA_HOST_CXX", "RHEON_CUDA_LIB_DIR"] {

@@ -118,6 +118,8 @@ impl MovingCutTank {
     /// Adopt a fresh isothermal cut-cell simulation configured with
     /// [SolidMotion::Fixed] on the world grid. Requires donor momentum
     /// and host transport. The pressure and viscosity backends are retained.
+    /// Tanks built from meshes with [PressureBackend::CudaMultigrid] also move
+    /// the momentum of open fluid on the GPU.
     /// No local subcycling, refinement, diffusion, thermal coupling,
     /// interfacial tension, ramped inlets or alternative traction rules.
     pub fn new(mut sim: Simulation) -> Result<Self, Error> {
@@ -407,6 +409,10 @@ impl MovingCutTank {
             Some(OccupiedSolid::Cut(cut)),
         )?;
         let mut tank = Self::new(sim)?;
+        #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+        if backend == PressureBackend::CudaMultigrid {
+            tank.sim.transport.sweep_device = Some(Default::default());
+        }
         budget.used = tank.allocated_bytes();
         tank.fragments = Some(Fragments::initial(tank.state(), &mut budget)?);
         tank.sim.allocated_bytes = budget.used;

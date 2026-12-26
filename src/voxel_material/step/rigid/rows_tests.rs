@@ -181,3 +181,66 @@ fn rows_carry_momentum_like_the_general_way_through_wider_voxels() {
         compare(|| stretched(tank(surface, false)), method, 3);
     }
 }
+
+/// The GPU takes most of the whole rows and changes no bit of the result.
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_carries_momentum_like_the_host() {
+    let surface = |[x, y, _]: [usize; 3]| match y {
+        0..9 => 1.,
+        9..15 if x < 12 => 1.,
+        _ => 0.,
+    };
+    // Without room on the GPU the host takes over.
+    let compare = |make: &dyn Fn() -> MovingCutTank, method, full| {
+        let mut pair = [make(), make()];
+        let mut device = crate::voxel_material::transport::SweepDevice::default();
+        device.full = full;
+        pair[1].sim.transport.sweep_device = Some(device);
+        for tank in &mut pair {
+            tank.set_momentum_transport(method).unwrap();
+        }
+        let mut center = CENTER;
+        for step in 0..4 {
+            let motion = RigidWallVelocity {
+                pivot_m: center,
+                translation_m_s: [0.7, 0.1, -0.2],
+                angular_velocity_rad_s: [0.5, -1., 3.],
+            };
+            let reports = pair
+                .each_mut()
+                .map(|tank| tank.step_up_to(0.9 * H, |_| motion, |_| false).unwrap());
+            for (x, v) in center.iter_mut().zip(motion.translation_m_s) {
+                *x += reports[0].dt * v;
+            }
+            let [a, b] = reports.map(|r| format!("{r:?}"));
+            assert_eq!(a, b, "{method:?}, step {step}");
+            let [host, gpu] = pair.each_ref().map(|tank| tank.state());
+            for axis in Axis::ALL {
+                let pairs = host.velocity(axis).iter().zip(gpu.velocity(axis));
+                let other = pairs
+                    .enumerate()
+                    .find(|(_, (a, b))| a.to_bits() != b.to_bits());
+                assert_eq!(other, None, "{method:?}, step {step}, {axis:?}");
+            }
+            assert_eq!(host.liquid_fraction(), gpu.liquid_fraction());
+            assert_eq!(host.pressure(), gpu.pressure());
+        }
+        let device = pair[1].sim.transport.sweep_device.as_ref().unwrap();
+        let faces = Axis::ALL.map(|a| pair[1].state().velocity(a).len());
+        let share = device.moved as f64 / (4 * faces.iter().sum::<usize>()) as f64;
+        println!("{method:?}: {share:.2} of the faces on the GPU");
+        assert!(if full { share == 0. } else { share > 0.4 }, "{share}");
+    };
+    for method in [
+        MomentumTransport::LimitedLinear,
+        MomentumTransport::DonorCell,
+    ] {
+        compare(&|| tank(|_| 1., true), method, false);
+        compare(&|| tank(surface, false), method, false);
+        compare(&|| tank(surface, false), method, true);
+        compare(&|| stretched(tank(|_| 1., true)), method, false);
+        compare(&|| stretched(tank(surface, false)), method, false);
+    }
+}
