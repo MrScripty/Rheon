@@ -409,9 +409,11 @@ impl TransportWorkspace {
         };
         // The device takes the whole rows, if there are any.
         let mut device = device.filter(|_| regular.is_some());
-        if let Some(device) = &mut device {
+        if let Some(some) = &mut device {
             let errors = (sweep.dt, report.max_volume_error_m3);
-            device.begin(state, next, &self.j, errors, self.limited_sweep)?;
+            if !some.begin(state, next, &self.j, errors, self.limited_sweep)? {
+                device = None;
+            }
         }
         for a in Axis::ALL {
             let d = a.index();

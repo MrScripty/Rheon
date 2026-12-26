@@ -5,10 +5,12 @@ use super::momentum::Dual;
 use crate::voxel_material::{VoxelMaterialState as State, gamma, moving_share};
 use rheon_cuda::{SweepInput, SweepWorkspace};
 
-/// Allocated with the first step.
+/// Allocated with the first step. Without room on the GPU the host moves all
+/// of the momentum, with the same result.
 #[derive(Default)]
 pub(in crate::voxel_material) struct Device {
     native: Option<SweepWorkspace>,
+    pub(in crate::voxel_material) full: bool,
     /// Number of speeds that the host did not have to compute.
     #[cfg(test)]
     pub(in crate::voxel_material) moved: usize,
@@ -19,7 +21,7 @@ fn failure(e: rheon_cuda::Error) -> Error {
 }
 
 impl Device {
-    /// Copy the fields that all axes share.
+    /// Copy the fields that all axes share. False without room for them.
     pub(super) fn begin(
         &mut self,
         state: &State,
@@ -27,11 +29,20 @@ impl Device {
         flux: &[Vec<f64>; 3],
         (dt, max_volume_error_m3): (f64, f64),
         limited: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        if self.full {
+            return Ok(false);
+        }
         let grid = state.geometry();
         let device = match &mut self.native {
             Some(device) => device,
-            empty => empty.insert(SweepWorkspace::new(grid.counts()).map_err(failure)?),
+            empty => match SweepWorkspace::new(grid.counts()) {
+                Ok(device) => empty.insert(device),
+                Err(_) => {
+                    self.full = true;
+                    return Ok(false);
+                }
+            },
         };
         let [liquid, gas] = [state.materials.liquid(), state.materials.gas()].map(|m| m.density());
         let stretch = state.stretch.as_deref();
@@ -51,7 +62,8 @@ impl Device {
                 layers: stretch
                     .map(|s| [[0, 1, 2].map(|d| s.widths(d)), [0, 1, 2].map(|d| s.gaps(d))]),
             })
-            .map_err(failure)
+            .map_err(failure)?;
+        Ok(true)
     }
 
     /// Weights and new speeds of the controls whose weight is NaN. The rest

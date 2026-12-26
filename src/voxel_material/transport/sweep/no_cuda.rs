@@ -13,7 +13,7 @@ impl Device {
         _: &[Vec<f64>; 3],
         _: (f64, f64),
         _: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         match *self {}
     }
 

@@ -192,9 +192,12 @@ fn gpu_carries_momentum_like_the_host() {
         9..15 if x < 12 => 1.,
         _ => 0.,
     };
-    let compare = |make: &dyn Fn() -> MovingCutTank, method| {
+    // Without room on the GPU the host takes over.
+    let compare = |make: &dyn Fn() -> MovingCutTank, method, full| {
         let mut pair = [make(), make()];
-        pair[1].sim.transport.sweep_device = Some(Default::default());
+        let mut device = crate::voxel_material::transport::SweepDevice::default();
+        device.full = full;
+        pair[1].sim.transport.sweep_device = Some(device);
         for tank in &mut pair {
             tank.set_momentum_transport(method).unwrap();
         }
@@ -228,15 +231,16 @@ fn gpu_carries_momentum_like_the_host() {
         let faces = Axis::ALL.map(|a| pair[1].state().velocity(a).len());
         let share = device.moved as f64 / (4 * faces.iter().sum::<usize>()) as f64;
         println!("{method:?}: {share:.2} of the faces on the GPU");
-        assert!(share > 0.15, "{method:?} {share}");
+        assert!(if full { share == 0. } else { share > 0.4 }, "{share}");
     };
     for method in [
         MomentumTransport::LimitedLinear,
         MomentumTransport::DonorCell,
     ] {
-        compare(&|| tank(|_| 1., true), method);
-        compare(&|| tank(surface, false), method);
-        compare(&|| stretched(tank(|_| 1., true)), method);
-        compare(&|| stretched(tank(surface, false)), method);
+        compare(&|| tank(|_| 1., true), method, false);
+        compare(&|| tank(surface, false), method, false);
+        compare(&|| tank(surface, false), method, true);
+        compare(&|| stretched(tank(|_| 1., true)), method, false);
+        compare(&|| stretched(tank(surface, false)), method, false);
     }
 }

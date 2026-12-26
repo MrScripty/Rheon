@@ -14,8 +14,8 @@ rows along X.
 | Cut geometry | Voxels that no wall enters, behind three open faces |
 
 Closed ends across Y and Z can lie within a row. Periodic axes, the ends along
-X, developed flow, turbulence models and the GPU keep the general code. So does
-any piece of a row in which a number is too small or too large.
+X, developed flow, turbulence models and friction on the GPU keep the general
+code. So does any piece of a row in which a number is too small or too large.
 
 ## Results stay the same
 
@@ -59,3 +59,30 @@ printed results were identical.
 Another program used the same GPU, which explains the wide range of the waves.
 In that tank the main thread now spends 24% of the time on the solves on the GPU,
 mostly waiting, and 2% on the geometry.
+
+## Momentum on the GPU
+
+With `PressureBackend::CudaMultigrid` the GPU also moves the momentum of the whole
+rows, on uniform and on growing layers. The host marks these faces and treats the
+rest. The GPU hands back any face next to one that it cannot decide, or whose
+numbers are too small or too large.
+
+Speeds, pressures, fractions and reports agree with the host in every bit. A test
+compares four steps in a channel and below a water surface, with both transport
+methods. The GPU took 52% to 78% of all faces there.
+
+The arrays need about 64 bytes per voxel on the GPU, on top of the pressure solve.
+Without room for them the host moves all of the momentum.
+
+Three runs each on four CPU threads, in turns with the version before. The
+printed results were identical. Other programs kept the laptop busy, so the CPU
+time says more than the time on the clock.
+
+| Scene | CPU time before (s) | CPU time after (s) | Clock before (s) | Clock after (s) |
+| --- | --- | --- | --- | --- |
+| Floating box, 200 voxels/m, 631,000 voxels, first 60 lines | 66, 69, 80 | 53, 56, 58 | 36, 37, 44 | 26, 36, 38 |
+| Wing, 32 voxels per chord, 1 s | 11.8, 11.9, 13.6 | 11.0, 11.8, 12.0 | 5.1, 5.2, 5.9 | 5.1, 5.4, 5.4 |
+| [Pump](voxel-pump.md), 48 voxels, 0.01 s | 12.9, 13.9, 20.5 | 12.9, 15.3, 15.7 | 5.9, 6.3, 9.2 | 6.1, 7.1, 7.5 |
+
+Only the largest scene gains. In the small ones the difference is within the
+noise. Every step still copies all arrays to the GPU and back.
