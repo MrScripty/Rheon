@@ -289,17 +289,19 @@ impl PressureSystem<'_> {
             reference,
         } = self;
         operator.validate_cells(rhs)?;
-        for (i, &value) in rhs.iter().enumerate() {
-            if !operator.is_wet(i) && value != 0.0 {
-                return Err(OperatorError::NonZeroAirRhs { cell: i }.into());
+        crate::parallel::check_each(rhs.len(), 1, |i| {
+            if !operator.is_wet(i) && rhs[i] != 0.0 {
+                return Err(OperatorError::NonZeroAirRhs { cell: i });
             }
-        }
+            Ok(())
+        })?;
         validate_pressure_settings(dt, settings)?;
         if cancelled() {
             return Err(PressureError::Cancelled { iterations: 0 }.into());
         }
-        check_rhs_compatibility(operator, rhs)?;
-        let threshold = pressure_threshold(rhs, settings)?;
+        let blocks = operator.sums_in_blocks();
+        check_rhs_compatibility(operator, rhs, blocks)?;
+        let threshold = pressure_threshold(rhs, settings, blocks)?;
         let qualifies = |report: PressureReport| {
             report.true_residual_l2 <= threshold
                 && report.predicted_divergence_max <= settings.divergence_limit
@@ -360,7 +362,7 @@ impl PressureSystem<'_> {
                     if let Some(i) = gauge {
                         residual[i] = 0.0;
                     }
-                    replace = residual_l2(residual) > threshold;
+                    replace = residual_l2(residual, blocks) > threshold;
                 }
                 if iteration == count {
                     break;

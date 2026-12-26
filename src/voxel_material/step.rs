@@ -1518,6 +1518,9 @@ impl VoxelMaterialSimulation {
         for axis in Axis::ALL {
             let d = axis.index();
             let gravity = self.config.gravity[d];
+            if gravity == 0. {
+                continue;
+            }
             let [nx, ny, _] = self.candidate.grid.face_counts(axis);
             let mut velocity = std::mem::take(&mut self.candidate.velocity[d]);
             let state = &self.candidate;

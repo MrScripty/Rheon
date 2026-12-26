@@ -810,7 +810,7 @@ impl MaterialProjectionWorkspace {
                 dt,
                 pressure.iterations,
             ) && report.true_residual_l2
-                <= crate::pressure::pressure_threshold(&self.rhs, settings)?
+                <= crate::pressure::pressure_threshold(&self.rhs, settings, false)?
                 && report.predicted_divergence_max <= settings.divergence_limit
             {
                 pressure = report;

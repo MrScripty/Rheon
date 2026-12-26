@@ -323,8 +323,8 @@ impl ChannelPressure {
         if cancelled() {
             return Err(PressureError::Cancelled { iterations: 0 }.into());
         }
-        check_rhs_compatibility(operator, rhs)?;
-        let threshold = pressure_threshold(rhs, settings)?;
+        check_rhs_compatibility(operator, rhs, false)?;
+        let threshold = pressure_threshold(rhs, settings, false)?;
         self.pressure.fill(0.);
         self.residual.copy_from_slice(rhs);
         let mut report = residual_report(operator, rhs, dt, 0)?;

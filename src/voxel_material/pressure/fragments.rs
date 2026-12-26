@@ -2,7 +2,6 @@
 use super::{MaterialProjectionWorkspace, SweepProjection};
 use crate::cut_cell::{MAX_PARTS, fragments::FragmentGeometry};
 use crate::voxel_material::moving::Walls;
-use crate::voxel_material::ordered::fill;
 use crate::voxel_material::{VoxelMaterialError as Error, VoxelMaterialState as State};
 use crate::{CutCellGeometry, PressureSettings};
 
@@ -241,7 +240,7 @@ impl MaterialProjectionWorkspace {
         if endpoint
             && state.open.is_empty()
             && matches!(
-                crate::pressure::check_rhs_compatibility(&base, &self.rhs),
+                crate::pressure::check_rhs_compatibility(&base, &self.rhs, true),
                 Err(PressureError::IncompatibleRhs { .. })
             )
         {
@@ -371,9 +370,7 @@ impl MaterialProjectionWorkspace {
         let local = graph.correct(&sweep, views, &mut cancel)?;
         let aggregate = if endpoint {
             // Sum rates before division by a possibly tiny wet volume.
-            fill(&mut self.divergence, &mut cancel, |i| {
-                sweep.imbalance(i, rates)
-            })?;
+            sweep.balances(rates, &mut self.divergence, &mut cancel)?;
             wall.add_displacement(
                 state,
                 &mut self.divergence,

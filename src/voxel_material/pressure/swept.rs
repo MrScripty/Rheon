@@ -1,6 +1,7 @@
 //! Pressure impulse for transport between two poses in a fixed grid.
 mod birth;
 mod openings;
+mod rows;
 use super::{
     FragmentInput, MaterialProjectionWorkspace, PressureSolver, ProjectionReport,
     RigidWallVelocity, SweepProjection, open_boundary, projection_error,
@@ -13,7 +14,7 @@ use crate::voxel_material::{
     divide,
     moving::Walls,
     multiply,
-    ordered::{fill, fold, in_blocks},
+    ordered::{in_rows, update},
     roundoff, sum,
 };
 use crate::{Axis, CutCellGeometry, PressureError, PressureOperator, PressureSettings};
@@ -178,8 +179,10 @@ impl Sweep<'_> {
         let grid = self.state.geometry();
         let mut changed = 0;
         let mut residual = Compensated::default();
-        fill(rhs, cancelled, |i| {
-            divide(self.imbalance(i, rates)?, self.dt)
+        self.balances(rates, rhs, cancelled)?;
+        update(rhs, cancelled, |_, value| {
+            *value = divide(*value, self.dt)?;
+            Ok(())
         })?;
         for i in 0..grid.cell_len() {
             let (a, b) = self.volumes(i);
@@ -328,57 +331,56 @@ impl Sweep<'_> {
             let count = grid.counts()[d];
             let shift = self.displacement(d)?;
             let length = count + usize::from(!periodic.0[d]);
-            let dims = std::array::from_fn(|a| if a == d { 1 } else { grid.counts()[a] });
-            let lines = dims.into_iter().product::<usize>();
-            let point = |line: usize, n: usize| {
-                let [nx, ny, _]: [usize; 3] = dims;
-                let mut p = [line % nx, line / nx % ny, line / (nx * ny)];
-                p[d] = n;
-                p
-            };
+            let [nx, ny, nz] = grid.face_counts(axis);
             let fields = (&mut rates[d], &mut field[d]);
-            if let Some(delta) = shift {
-                // Each area depends on the volumes lower in its line.
-                for line in 0..lines {
-                    if line % 32 == 0 && cancelled() {
-                        return Err(Error::Cancelled);
-                    }
-                    let mut prefix = 0.;
-                    for n in 0..length {
-                        let p = point(line, n);
-                        if n != 0 {
-                            let mut low = p;
-                            low[d] = n - 1;
-                            let (a, b) = self.volumes(grid.cell_unchecked(low));
-                            prefix = checked(prefix + (a - b))?;
-                        }
-                        let axial = (n != 0 && n != count).then_some((delta, prefix));
-                        let i = grid.face_unchecked(axis, p);
-                        [fields.0[i], fields.1[i]] =
-                            self.face_flow(axis, p, axial, pressure, cancelled)?;
-                    }
-                }
-            } else {
-                let [nx, ny, _] = grid.face_counts(axis);
-                in_blocks(
-                    fields.0,
-                    fields.1,
-                    cancelled,
-                    || (),
-                    |(), i, rate, value| {
-                        let p = [i % nx, i / nx % ny, i / (nx * ny)];
-                        // The seam repeats the first plane.
-                        if p[d] < length {
-                            [*rate, *value] =
-                                self.face_flow(axis, p, None, pressure, &mut || false)?;
-                        }
-                        Ok(())
-                    },
-                    Ok,
-                )?;
+            if shift.is_some() {
+                self.uncovered(axis, fields.0)?;
             }
+            in_rows(
+                [nx, ny, nz],
+                fields.0,
+                fields.1,
+                cancelled,
+                || (),
+                |(), p, rates, values| {
+                    // The seam repeats the first plane.
+                    let count = match d {
+                        0 => rates.len().min(length.saturating_sub(p[0])),
+                        _ if p[d] < length => rates.len(),
+                        _ => 0,
+                    };
+                    let (rates, values) = (&mut rates[..count], &mut values[..count]);
+                    self.face_row(axis, p, shift, pressure, rates, values)
+                },
+                Ok,
+            )?;
             periodic.copy_seam(grid, axis, &mut rates[d]);
             periodic.copy_seam(grid, axis, &mut field[d]);
+        }
+        Ok(())
+    }
+
+    /// Volume that an axial translation uncovers lower in the line of each
+    /// face. The area of the face follows from it.
+    fn uncovered(&self, axis: Axis, out: &mut [f64]) -> Result<(), Error> {
+        let grid = self.state.geometry();
+        let d = axis.index();
+        let [nx, ny, nz] = grid.face_counts(axis);
+        let below = [1, nx, nx * ny][d];
+        for k in 0..nz {
+            for j in 0..ny {
+                let row = grid.face_unchecked(axis, [0, j, k]);
+                for x in 0..nx {
+                    let mut low = [x, j, k];
+                    out[row + x] = if low[d] == 0 {
+                        0.
+                    } else {
+                        low[d] -= 1;
+                        let (a, b) = self.volumes(grid.cell_unchecked(low));
+                        checked(out[row + x - below] + (a - b))?
+                    };
+                }
+            }
         }
         Ok(())
     }
@@ -525,27 +527,7 @@ impl Sweep<'_> {
         rates: &[Vec<f64>; 3],
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<f64, Error> {
-        let mut peak: f64 = 0.;
-        fold(
-            self.state.geometry().cell_len(),
-            cancelled,
-            || 0f64,
-            |peak, i| {
-                let (old, next) = self.volumes(i);
-                let volume = old.max(next);
-                if volume > 0. {
-                    let grid = self.state.geometry();
-                    let volume = volume * self.state.size(coordinate(grid, i));
-                    *peak = peak.max(divide(self.imbalance(i, rates)?.abs(), volume)?);
-                }
-                Ok(())
-            },
-            |part| {
-                peak = peak.max(part);
-                Ok(())
-            },
-        )?;
-        Ok(peak)
+        self.worst_balance(rates, cancelled)
     }
 }
 
