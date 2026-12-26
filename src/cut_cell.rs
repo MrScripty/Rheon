@@ -710,13 +710,21 @@ impl Fields {
             w.convert_to_si(scale)?;
         }
         for (area, scale) in self.areas.iter_mut().zip(scale.face) {
-            for value in area {
-                let m2 = *value * scale;
-                if *value > 0.0 && !m2.is_normal() {
-                    return Err(CutCellError::InsufficientPrecision);
-                }
-                *value = m2;
-            }
+            crate::parallel::try_for_each_chunk_mut(
+                area,
+                crate::observation::CalculationStage::FieldUpdate,
+                2048,
+                |_, area| {
+                    for value in area {
+                        let m2 = *value * scale;
+                        if *value > 0.0 && !m2.is_normal() {
+                            return Err(CutCellError::InsufficientPrecision);
+                        }
+                        *value = m2;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         let peak = budget.used;
         budget.used -= ids.capacity() * size_of::<u32>();
@@ -733,6 +741,28 @@ impl Fields {
         let wet = cells.len() - self.dry.len();
         let mut queue = Vec::<u32>::new();
         budget.reserve(&mut queue, wet)?;
+        crate::parallel::try_for_each_chunk_mut(
+            cells,
+            crate::observation::CalculationStage::FieldUpdate,
+            2048,
+            |start, cells| {
+                crate::parallel::for_each_row_mut(cells, start, counts, |_, [x, y, z], cells| {
+                    for (i, cell) in cells.iter_mut().enumerate() {
+                        let p = [x + i, y, z];
+                        cell.ways = 0;
+                        for (d, axis) in Axis::ALL.into_iter().enumerate() {
+                            let mut above = p;
+                            above[d] += 1;
+                            let open = |q| self.areas[d][grid.face_unchecked(axis, q)] != 0.0;
+                            let low = p[d] > 0 && open(p);
+                            let high = above[d] < counts[d] && open(above);
+                            cell.ways |= (u8::from(low) | u8::from(high) << 1) << (2 * d);
+                        }
+                    }
+                    Ok::<_, CutCellError>(())
+                })
+            },
+        )?;
         // The fluid is one region, or every region reaches an outlet.
         let outlets = self.exterior.outlets;
         let divided = outlets != Crossed::default();
@@ -750,30 +780,22 @@ impl Fields {
                 cells[i].visited = true;
             }
         }
+        let strides = [1, counts[0], counts[0] * counts[1]];
         let mut head = 0;
         while head < queue.len() {
-            let p = coordinate(counts, queue[head] as usize);
+            let i = queue[head] as usize;
             head += 1;
-            for axis in Axis::ALL {
-                let d = axis.index();
-                for positive in [false, true] {
-                    if (positive && p[d] + 1 == counts[d]) || (!positive && p[d] == 0) {
+            let ways = cells[i].ways;
+            for (d, stride) in strides.into_iter().enumerate() {
+                for (positive, j) in [(0, i.wrapping_sub(stride)), (1, i + stride)] {
+                    if ways >> (2 * d + positive) & 1 == 0 || cells[j].visited {
                         continue;
                     }
-                    let mut neighbor = p;
-                    neighbor[d] = if positive { p[d] + 1 } else { p[d] - 1 };
-                    let face = if positive { neighbor } else { p };
-                    if self.areas[d][grid.face_unchecked(axis, face)] == 0.0 {
-                        continue;
-                    }
-                    let j = grid.cell_unchecked(neighbor);
                     if self.volumes[j] == 0.0 {
                         return Err(CutCellError::InsufficientPrecision);
                     }
-                    if !cells[j].visited {
-                        cells[j].visited = true;
-                        queue.push(j as u32);
-                    }
+                    cells[j].visited = true;
+                    queue.push(j as u32);
                 }
             }
         }
@@ -903,6 +925,8 @@ struct Cell {
     crossed: u16,
     interior: Option<MeshPolicy>,
     visited: bool,
+    /// Open faces inside the grid, a low and a high bit for each axis.
+    ways: u8,
 }
 
 impl Cell {

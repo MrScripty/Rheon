@@ -1,7 +1,7 @@
 //! Donor tails can become subnormal even when mass, density and volume rates
 //! are well resolved. Keep gradual underflow in the dimensionless scalar and
 //! its reductions. No fraction cutoff or change to the mixture mass gates.
-use super::super::{VoxelMaterialError as Error, checked, compensated, gamma, upper};
+use super::super::{Compensated, VoxelMaterialError as Error, checked, compensated, gamma, upper};
 use crate::{Axis, GridGeometry};
 
 // Compressive minmod trace for a straight, open, uncut duct. Only the
@@ -43,6 +43,19 @@ pub(in crate::voxel_material) fn phase_sum(
     values: impl Iterator<Item = f64>,
 ) -> Result<f64, Error> {
     compensated(values.map(Ok), scalar)
+}
+
+/// Compensated sum of terms that can be subnormal.
+#[derive(Default)]
+pub(super) struct Total(Compensated);
+
+impl Total {
+    pub(super) fn add(&mut self, value: f64) -> Result<(), Error> {
+        self.0.add_with(value, &scalar)
+    }
+    pub(super) fn value(&self) -> Result<f64, Error> {
+        scalar(self.0.total + self.0.correction)
+    }
 }
 
 pub(super) fn scalar(x: f64) -> Result<f64, Error> {
