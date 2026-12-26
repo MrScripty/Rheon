@@ -48,7 +48,7 @@ reversing duct use [OscillatingInlet::with_interface_substeps](step/ramp.rs).
 For prescribed motion in a stationary grid with open boundaries use
 [MovingCutTank](step/rigid.rs) and the
 [rotating bracket example](../../examples/voxel_moving_inlet.rs). It can also
-carry one [free rigid body](../../docs/implementation/voxel-free-body.md).
+carry [free rigid bodies](../../docs/implementation/voxel-free-body.md).
 Its voxels can [grow towards the outer walls](../../docs/implementation/voxel-stretched-grid.md)
 for a body in a wide stream.
 The [geometric phase update](transport/geometric.rs) estimates a
@@ -81,8 +81,8 @@ piston rod can. A [piston](../../docs/implementation/voxel-piston.md) fills its
 duct and pushes water through a slit. A
 [cylinder that sheds vortices](../../docs/implementation/voxel-cylinder.md)
 compares the donor and limited momentum transport of moving solids. A
-[wing section](../../docs/implementation/voxel-wing.md) shows that a uniform grid
-overestimates the drag and underestimates the lift of a thin wing. A
+[wing section](../../docs/implementation/voxel-wing.md) comes within 2% of the drag
+and 5% of the lift of an independent solution. A
 [jug](../../docs/implementation/voxel-pour.md) pours water into a cup.
 A [centrifugal pump](../../docs/implementation/voxel-pump.md) reports its head and
 efficiency. A [pipe that widens](../../docs/implementation/voxel-pipe.md) and a cylinder that
@@ -91,6 +91,8 @@ turns in a bore check wall friction against exact solutions.
 general treatment next to walls.
 [Waves in a tank](../../docs/implementation/voxel-waves.md) check the height,
 length and power of the waves that a piston makes against theory.
+[A box that floats in waves](../../docs/implementation/voxel-float.md) checks the
+motion of a free body in them.
 The default simulation and its recordings retain donor phase transport.
 
 In an empty tank with two free-slip ends, [exactly repeated planes](span.rs)

@@ -773,14 +773,14 @@ impl MovingCutTank {
         walls: &[RigidWallVelocity],
         cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<MovingCutStep, Error> {
-        self.step_with(dt, walls, None, cancelled)
+        self.step_with(dt, walls, &mut [], cancelled)
     }
 
     fn step_with(
         &mut self,
         dt: f64,
         walls: &[RigidWallVelocity],
-        free: Option<&mut free::FreeTrial>,
+        free: &mut [free::FreeTrial],
         mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<MovingCutStep, Error> {
         let sim = &mut self.sim;
@@ -840,7 +840,7 @@ impl MovingCutTank {
             memory.used,
             interval
                 .as_mut()
-                .filter(|parts| parts.active() || free.is_some() || stretched),
+                .filter(|parts| parts.active() || !free.is_empty() || stretched),
             free,
             &mut cancelled,
         );
@@ -917,7 +917,7 @@ fn attempt(
     dt: f64,
     used: usize,
     mut interval: Option<&mut Interval>,
-    free: Option<&mut free::FreeTrial>,
+    free: &mut [free::FreeTrial],
     cancelled: &mut impl FnMut(Stage) -> bool,
 ) -> Result<Accepted, Error> {
     let time = checked(sim.state.time() + dt)?;
@@ -930,17 +930,17 @@ fn attempt(
         .checked_add(1)
         .ok_or(Error::ClockOverflow)?;
     let limit = sim.config.memory_limit;
-    // A free body may shift to a resolvable pose. Only its physical
-    // velocity carries momentum and drags the fluid along.
-    let shift = free
-        .as_ref()
-        .map_or([0.; 3], |body| body.shift_velocity(dt));
+    // A free body without others may shift to a resolvable pose. Only its
+    // physical velocity carries momentum and drags the fluid along.
+    let shift = match &*free {
+        [body] if wall.0.len() == 1 => body.shift_velocity(dt),
+        _ => [0.; 3],
+    };
     let mut slots = [RigidWallVelocity::STATIONARY; crate::cut_cell::MAX_CUT_BODIES];
     let slots = &mut slots[..wall.0.len()];
     slots.copy_from_slice(wall.0);
     let mut carried = None;
     if shift != [0.; 3] {
-        // A free body is the only body in its tank.
         for (v, s) in slots[0].translation_m_s.iter_mut().zip(shift) {
             *v -= s;
         }
@@ -1089,38 +1089,45 @@ fn attempt(
         data.next.add_predictor(trial)?;
         let input = data.next.input(false, limit - used);
         let settings = sim.config.pressure;
-        let out = if let Some(body) = free {
-            let gravity = sim.config.gravity;
-            let pivot = endpoint.0[0].pivot_m;
-            let head = coupling::hydrostatic_defect(trial, Some(input), 0, pivot, gravity)?;
-            let mut wall = body.predict(
-                dt,
-                gravity,
-                viscosity.wall_reaction,
-                next.solid_centroid_m(),
-                [sweep_loads[0], head],
-            )?;
-            let velocity = [wall.velocity];
-            let out = sim
-                .projection
-                .project_free_body(
-                    trial,
-                    input,
-                    Walls(&velocity),
-                    &mut wall,
-                    (dt, settings),
-                    || cancelled(Stage::Projection),
-                )
-                .map_err(|e| aggregate(e, used, limit))?;
-            body.finish(&wall);
-            poses[0] = wall.velocity;
-            out
-        } else {
+        let out = if free.is_empty() {
             sim.projection
                 .project_fragment_wall(trial, input, endpoint, dt, settings, || {
                     cancelled(Stage::Projection)
                 })
                 .map_err(|e| aggregate(e, used, limit))?
+        } else {
+            let gravity = sim.config.gravity;
+            let mut bodies = Vec::with_capacity(free.len());
+            for body in free.iter_mut() {
+                let id = body.id;
+                let pivot = endpoint.0[id].pivot_m;
+                let head = coupling::hydrostatic_defect(trial, Some(input), id, pivot, gravity)?;
+                let wall = body.predict(
+                    dt,
+                    gravity,
+                    sim.viscosity.body_reactions()[id],
+                    next.solid_centroid_m(),
+                    [sweep_loads[id], head],
+                )?;
+                poses[id] = wall.velocity;
+                bodies.push(wall);
+            }
+            let out = sim
+                .projection
+                .project_free_bodies(
+                    trial,
+                    input,
+                    Walls(&poses[..count]),
+                    &mut bodies,
+                    (dt, settings),
+                    || cancelled(Stage::Projection),
+                )
+                .map_err(|e| aggregate(e, used, limit))?;
+            for (body, wall) in free.iter_mut().zip(&bodies) {
+                body.finish(wall);
+                poses[wall.id] = wall.velocity;
+            }
+            out
         };
         data.next.publish(&out.patches, &out.pressure);
         for axis in Axis::ALL {

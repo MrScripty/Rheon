@@ -24,19 +24,29 @@ pub(super) fn dual_mass(state: &State, a: Axis, p: Point) -> f64 {
 
 /// The same with sizes of the caller's choice.
 pub(super) fn dual_mass_of(state: &State, a: Axis, p: Point, size: impl Fn(Point) -> f64) -> f64 {
+    dual_sum(state, a, p, |i, q| {
+        size(q) * state.wet_volume(i) * state.materials.density(state.liquid_fraction()[i])
+    })
+}
+
+/// Half of the values of the voxels on both sides of a face, by their index
+/// and position.
+fn dual_sum(state: &State, a: Axis, p: Point, value: impl Fn(usize, Point) -> f64) -> f64 {
     let d = a.index();
     let grid = state.geometry();
     let n = grid.counts()[d];
-    let mass = |q| {
-        let i = grid.cell_unchecked(q);
-        size(q) * state.wet_volume(i) * state.materials.density(state.liquid_fraction()[i])
-    };
+    let value = |q| value(grid.cell_unchecked(q), q);
     if !state.periodic.0[d] && face_side(p[d], n).is_some() {
-        return 0.5 * mass(adjacent_cell(grid, a, p));
+        return 0.5 * value(adjacent_cell(grid, a, p));
     }
     let mut low = p;
     low[d] = state.periodic.previous(d, p[d], n);
-    0.5 * (mass(low) + mass(p))
+    0.5 * (value(low) + value(p))
+}
+
+/// Whether two masses or densities differ by less than a factor of two.
+pub(super) fn similar(a: f64, b: f64) -> bool {
+    (a > 0.5 * b) & (a < 2. * b)
 }
 
 pub(super) struct Dual<'a> {
@@ -51,9 +61,9 @@ impl Dual<'_> {
     /// Correction of the speed that `donor` passes to its neighbour
     /// `receiver` on side `high` of axis `a`, together with `mass` in kg.
     /// Half of the monotonized central slope, less the part that the donor
-    /// loses during the step. Both controls and the one upstream need an
-    /// explicit update and at least half of the mass of each other. This
-    /// leaves out walls, slivers and the surface between water and air.
+    /// loses during the step. A face in a wall takes part with the speed of
+    /// the wall. The slope does not reach across the surface between water
+    /// and air, and an implicit donor has none.
     fn correction(
         &self,
         [donor, receiver]: [Point; 2],
@@ -74,18 +84,31 @@ impl Dual<'_> {
         };
         let [q, d, r] = [upstream, donor, receiver].map(|p| grid.face_unchecked(self.axis, p));
         let own = -weights[d];
-        let similar = |i: usize| -weights[i] > 0.5 * own && -weights[i] < 2. * own;
-        if own <= 0. || !similar(q) || !similar(r) {
+        let [behind, ahead] = [initial[d] - initial[q], initial[r] - initial[d]];
+        if own <= 0. || behind * ahead <= 0. {
             return 0.;
         }
-        let [behind, ahead] = [initial[d] - initial[q], initial[r] - initial[d]];
-        if behind * ahead <= 0. {
+        let same = |i: usize, p: Point| {
+            weights[i] == 0. || similar(-weights[i], own) || self.same_fluid(donor, p)
+        };
+        if !same(q, upstream) || !same(r, receiver) {
             return 0.;
         }
         let slope = (0.25 * (behind + ahead).abs())
             .min(behind.abs())
             .min(ahead.abs());
         (slope * (1. - mass / own).max(0.)).copysign(ahead)
+    }
+
+    /// Whether two controls hold fluid of about the same density.
+    fn same_fluid(&self, p: Point, q: Point) -> bool {
+        let [a, b] = [p, q].map(|p| {
+            let volume = dual_sum(self.state, self.axis, p, |i, p| {
+                self.state.size(p) * self.state.wet_volume(i)
+            });
+            (dual_mass(self.state, self.axis, p), volume)
+        });
+        similar(a.0 * b.1, b.0 * a.1)
     }
 
     fn visit(&self, p: Point, mut callback: impl FnMut(Axis, bool, f64)) -> Result<(), Error> {

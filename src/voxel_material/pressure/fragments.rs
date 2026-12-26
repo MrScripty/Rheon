@@ -88,7 +88,7 @@ impl MaterialProjectionWorkspace {
         step: (f64, PressureSettings),
         cancelled: impl FnMut() -> bool,
     ) -> Result<FragmentProjection<'_>, Error> {
-        self.project_fragments(state, Some(next), fragments, wall, None, step, cancelled)
+        self.project_fragments(state, Some(next), fragments, wall, &mut [], step, cancelled)
     }
 
     pub(in crate::voxel_material) fn project_fragment_wall(
@@ -105,24 +105,24 @@ impl MaterialProjectionWorkspace {
             None,
             fragments,
             wall,
-            None,
+            &mut [],
             (dt, settings),
             cancelled,
         )
     }
 
-    /// Solve the end pressure together with the velocity of one body.
-    /// `walls[body.id]` must equal `body.velocity` on entry.
-    pub(in crate::voxel_material) fn project_free_body(
+    /// Solve the end pressure together with the velocities of the free
+    /// `bodies`. `walls[body.id]` must equal `body.velocity` on entry.
+    pub(in crate::voxel_material) fn project_free_bodies(
         &mut self,
         state: &State,
         fragments: FragmentInput<'_>,
         wall: Walls<'_>,
-        body: &mut FreeWall,
+        bodies: &mut [FreeWall],
         step: (f64, PressureSettings),
         cancelled: impl FnMut() -> bool,
     ) -> Result<FragmentProjection<'_>, Error> {
-        self.project_fragments(state, None, fragments, wall, Some(body), step, cancelled)
+        self.project_fragments(state, None, fragments, wall, bodies, step, cancelled)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -132,7 +132,7 @@ impl MaterialProjectionWorkspace {
         target: Option<&CutCellGeometry>,
         data: FragmentInput<'_>,
         wall: Walls<'_>,
-        mut body: Option<&mut FreeWall>,
+        bodies: &mut [FreeWall],
         (dt, settings): (f64, PressureSettings),
         mut cancel: impl FnMut() -> bool,
     ) -> Result<FragmentProjection<'_>, Error> {
@@ -153,25 +153,29 @@ impl MaterialProjectionWorkspace {
             return Err(Error::UnsupportedCutCellPhysics);
         }
         let endpoint = target.is_none();
-        if body.is_some() && (!endpoint || !self.pressure.supports_elimination()) {
+        if !bodies.is_empty() && (!endpoint || !self.pressure.supports_elimination()) {
             return Err(Error::UnsupportedCutCellPhysics);
         }
-        // Separate pockets accelerate the body even before the shared
-        // solve. Move that part into the prescribed wall velocity first.
+        // Separate pockets accelerate the bodies even before the shared
+        // solve. Move that part into the prescribed wall velocities first.
         let mut moved =
             [crate::voxel_material::RigidWallVelocity::STATIONARY; crate::cut_cell::MAX_CUT_BODIES];
         let mut finish = moved;
-        let wall = if let Some(body) = body.as_deref_mut() {
+        let wall = if bodies.is_empty() {
+            wall
+        } else {
             let slots = &mut moved[..wall.0.len()];
             slots.copy_from_slice(wall.0);
             if !data.old.cells().is_empty() {
-                let change = pocket_response(state, old, data, wall, body, dt, &mut cancel)?;
-                body.advance(&change)?;
+                let changes = pocket_response(state, old, data, wall, bodies, dt, &mut cancel)?;
+                for (body, change) in bodies.iter_mut().zip(&changes) {
+                    body.advance(change)?;
+                }
             }
-            slots[body.id] = body.velocity;
+            for body in &*bodies {
+                slots[body.id] = body.velocity;
+            }
             Walls(slots)
-        } else {
-            wall
         };
         let physical_ends = endpoint && !data.homogeneous;
         let sweep = Sweep {
@@ -259,31 +263,18 @@ impl MaterialProjectionWorkspace {
         }
         // Eliminate only the local pressure jumps. The rectangular graph
         // and all existing PCG and multigrid workspaces remain in use.
-        let columns = match body.as_deref() {
-            Some(body) => Some(PartColumns::new(
-                data,
-                &graph.rows,
-                body.id,
-                body.velocity.pivot_m,
-                &mut budget,
-            )?),
-            None => None,
-        };
+        let columns = PartColumns::of(data, &graph.rows, bodies, &mut budget)?;
         let mut elimination = Elimination::new(&mut graph, dt, &mut budget, &mut cancel)?;
         elimination.reduce(&mut self.rhs)?;
-        let local = match &columns {
-            Some(columns) => elimination.body_columns(columns, &mut budget)?,
-            None => Vec::new(),
-        };
-        let coupling = match body.as_deref() {
-            Some(body) => Some(Coupling::new(
-                old,
-                (!pressure.is_empty()).then_some(&elimination),
-                &local,
-                body,
-                &mut budget,
-            )?),
-            None => None,
+        let local = columns
+            .iter()
+            .map(|columns| elimination.body_columns(columns, &mut budget))
+            .collect::<Result<Vec<_>, _>>()?;
+        let coupling = if bodies.is_empty() {
+            None
+        } else {
+            let inner = (!pressure.is_empty()).then_some(&elimination);
+            Some(Coupling::new(old, inner, &local, bodies, &mut budget)?)
         };
         let mut op = base.prepare_swept_box(
             next,
@@ -337,27 +328,27 @@ impl MaterialProjectionWorkspace {
         }
         let report = result.map_err(projection_error)?;
         let solved = self.pressure.pressure();
-        let change = match &coupling {
+        let changes = match &coupling {
             Some(coupling) => coupling.response(solved, dt)?,
-            None => [0.; 6],
+            None => Vec::new(),
         };
         drop(coupling);
-        if let Some(body) = body.as_deref_mut() {
+        finish[..wall.0.len()].copy_from_slice(wall.0);
+        for ((body, change), local) in bodies.iter_mut().zip(&changes).zip(&local) {
             let before = body.motion();
-            body.advance(&change)?;
+            body.advance(change)?;
             let change = difference(body.motion(), before);
-            elimination.shift(&local, &change, dt)?;
-            finish[..wall.0.len()].copy_from_slice(wall.0);
+            elimination.shift(local, &change, dt)?;
             finish[body.id] = body.velocity;
         }
         elimination.recover(solved, &mut pressure)?;
-        let wall = if let (Some(body), Some(columns)) = (body, &columns) {
-            columns.add_source(&mut graph.rows, &change)?;
+        for (change, columns) in changes.iter().zip(&columns) {
+            columns.add_source(&mut graph.rows, change)?;
+        }
+        for (body, columns) in bodies.iter_mut().zip(&columns) {
             body.measure(old, &graph.rows, columns, solved, &pressure)?;
-            Walls(&finish[..wall.0.len()])
-        } else {
-            wall
-        };
+        }
+        let wall = Walls(&finish[..wall.0.len()]);
         let velocity = weights;
         sweep.fill_faces(rates, velocity, Some(solved), &mut cancel)?;
         let views = Views {
@@ -445,16 +436,17 @@ impl MaterialProjectionWorkspace {
     }
 }
 
-/// Velocity change caused by the pockets at a zero shared pressure.
+/// Velocity change of each body caused by the pockets at a zero shared
+/// pressure.
 fn pocket_response(
     state: &State,
     cut: &CutCellGeometry,
     data: FragmentInput<'_>,
     wall: Walls<'_>,
-    body: &FreeWall,
+    bodies: &[FreeWall],
     dt: f64,
     cancel: &mut impl FnMut() -> bool,
-) -> Result<coupling::Motion, Error> {
+) -> Result<Vec<coupling::Motion>, Error> {
     let sweep = Sweep {
         state,
         old: cut,
@@ -470,11 +462,13 @@ fn pocket_response(
         used: 0,
     };
     let mut graph = Graph::new(data, &sweep, true, &mut budget, cancel)?;
-    let pivot = body.velocity.pivot_m;
-    let columns = PartColumns::new(data, &graph.rows, body.id, pivot, &mut budget)?;
+    let columns = PartColumns::of(data, &graph.rows, bodies, &mut budget)?;
     let elimination = Elimination::new(&mut graph, dt, &mut budget, cancel)?;
-    let local = elimination.body_columns(&columns, &mut budget)?;
-    Coupling::new(cut, Some(&elimination), &local, body, &mut budget)?.local_response(
+    let local = columns
+        .iter()
+        .map(|columns| elimination.body_columns(columns, &mut budget))
+        .collect::<Result<Vec<_>, _>>()?;
+    Coupling::new(cut, Some(&elimination), &local, bodies, &mut budget)?.local_response(
         &local,
         elimination.sources(),
         dt,
