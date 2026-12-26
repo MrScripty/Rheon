@@ -407,6 +407,10 @@ impl MovingCutTank {
             Some(OccupiedSolid::Cut(cut)),
         )?;
         let mut tank = Self::new(sim)?;
+        #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+        if backend == PressureBackend::CudaMultigrid {
+            tank.sim.transport.sweep_device = Some(Default::default());
+        }
         budget.used = tank.allocated_bytes();
         tank.fragments = Some(Fragments::initial(tank.state(), &mut budget)?);
         tank.sim.allocated_bytes = budget.used;

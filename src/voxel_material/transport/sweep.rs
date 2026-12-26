@@ -1,6 +1,12 @@
 //! Fluxes on the union of the old and new wet grids. Only transport
 //! observes this union. Accepted states always use one physical pose.
 mod branches;
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+mod cuda;
+pub(in crate::voxel_material) use cuda::Device;
+#[cfg(not(all(feature = "cuda", target_os = "linux", target_arch = "x86_64")))]
+#[path = "sweep/no_cuda.rs"]
+mod cuda;
 mod momentum;
 mod phase;
 mod rows;

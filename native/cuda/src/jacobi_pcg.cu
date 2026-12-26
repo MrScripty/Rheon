@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -243,6 +244,7 @@ extern "C" int rheon_cuda_pcg_read(Pcg* p, double* pressure) {
 
 #include "cut_strain.cuh"
 #include "cut_momentum.cuh"
+#include "sweep.cuh"
 #include "cut_phase.cuh"
 #include "cut_projection.cuh"
 #include "channel.cuh"

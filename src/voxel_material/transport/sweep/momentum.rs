@@ -2,11 +2,11 @@
 //! that changed the contents of the two adjoining half cells.
 use super::rows::{LANES, Regular, Row};
 use super::{
-    Axis, Error, MovingTransportReport, State, Sweep, TransportWorkspace, checked, roundoff,
+    Axis, Device, Error, MovingTransportReport, State, Sweep, TransportWorkspace, checked, roundoff,
 };
 use crate::voxel_material::moving::fragments::Budget;
 use crate::voxel_material::moving_share;
-use crate::voxel_material::ordered::{fold, in_order, in_rows};
+use crate::voxel_material::ordered::{fold, in_blocks, in_order, in_rows};
 use crate::voxel_material::regular::Run;
 use crate::voxel_material::transport::{MomentumFluxes, adjacent_cell, face_side};
 
@@ -372,7 +372,30 @@ impl TransportWorkspace {
         sweep: &mut Sweep<'_>,
         report: &mut MovingTransportReport,
         memory: &mut Budget,
+        cancel: impl FnMut() -> bool,
+    ) -> Result<(), Error> {
+        #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+        {
+            let mut device = self.sweep_device.take();
+            let result =
+                self.sweep_axes(state, next, sweep, report, memory, cancel, device.as_mut());
+            self.sweep_device = device;
+            result
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux", target_arch = "x86_64")))]
+        self.sweep_axes(state, next, sweep, report, memory, cancel, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_axes(
+        &self,
+        state: &State,
+        next: &mut State,
+        sweep: &mut Sweep<'_>,
+        report: &mut MovingTransportReport,
+        memory: &mut Budget,
         mut cancel: impl FnMut() -> bool,
+        device: Option<&mut Device>,
     ) -> Result<(), Error> {
         let grid = state.geometry();
         let cut = state.cut_cell_geometry().ok_or(Error::GeometryMismatch)?;
@@ -384,6 +407,12 @@ impl TransportWorkspace {
         } else {
             Some(Regular::new(state, cut, next, &end)?)
         };
+        // The device takes the whole rows, if there are any.
+        let mut device = device.filter(|_| regular.is_some());
+        if let Some(device) = &mut device {
+            let errors = (sweep.dt, report.max_volume_error_m3);
+            device.begin(state, next, &self.j, errors, self.limited_sweep)?;
+        }
         for a in Axis::ALL {
             let d = a.index();
             let dims = grid.face_counts(a);
@@ -411,8 +440,11 @@ impl TransportWorkspace {
             let weights = &mut sweep.rates[d];
             let weights_len = weights.len();
             let mut implicit = false;
+            let leave_plain = device.is_some();
+            let mut on_device = None;
             let volume_error = report.max_volume_error_m3;
-            let weigh = |part: &mut (bool, f64),
+            let weigh = |next: &State,
+                         part: &mut (bool, f64),
                          i: usize,
                          weight: &mut f64,
                          initial: &mut f64|
@@ -445,33 +477,45 @@ impl TransportWorkspace {
                 }
                 Ok(())
             };
+            let fresh = &*next;
             in_rows(
                 dims,
                 weights,
                 initial,
                 &mut cancel,
-                || ((false, 0f64), Runs::default()),
-                |(part, runs), p, weights, initial| {
+                || ((false, 0f64), Runs::default(), None),
+                |(part, runs, on_device), p, weights, initial| {
                     let row = dims[0] * (p[1] + dims[1] * p[2]) + p[0];
                     runs.split(regular.as_ref(), a, p, weights.len(), dims);
                     for (first, end, plain) in runs.pieces.drain(..) {
                         let own = &mut weights[first..end];
                         if !plain {
                             for (i, weight) in (first..end).zip(own) {
-                                weigh(part, row + i, weight, &mut initial[i])?;
+                                weigh(fresh, part, row + i, weight, &mut initial[i])?;
                             }
                             continue;
                         }
                         let p = [p[0] + first, p[1], p[2]];
+                        if leave_plain {
+                            own.fill(f64::NAN);
+                            *on_device = Some(p);
+                            continue;
+                        }
                         let mut part_of_rest = (false, 0f64);
                         let error = Row::new(&dual, p).weights(
-                            next,
+                            fresh,
                             p,
                             volume_error,
                             own,
                             |offset, weights| {
                                 for (i, weight) in (first + offset..).zip(weights) {
-                                    weigh(&mut part_of_rest, row + i, weight, &mut initial[i])?;
+                                    weigh(
+                                        fresh,
+                                        &mut part_of_rest,
+                                        row + i,
+                                        weight,
+                                        &mut initial[i],
+                                    )?;
                                 }
                                 Ok(())
                             },
@@ -481,13 +525,68 @@ impl TransportWorkspace {
                     }
                     Ok(())
                 },
-                |((part, error), _)| {
+                |((part, error), _, some)| {
                     implicit |= part;
+                    on_device = on_device.or(some);
                     report.dual_mass_error_kg = report.dual_mass_error_kg.max(error);
                     Ok(())
                 },
             )?;
-            next.velocity[d].copy_from_slice(initial);
+            // Faces that still need their explicit update.
+            let mut rest: Vec<usize> = Vec::new();
+            let mut whole = true;
+            if let (Some(device), Some(p)) = (&mut device, on_device) {
+                let mut values = std::mem::take(&mut next.velocity[d]);
+                let arrays = [&mut weights[..], &mut initial[..], &mut values[..]];
+                let moved = device.momentum(&dual, next, p, arrays);
+                next.velocity[d] = values;
+                let error = moved?;
+                report.dual_mass_error_kg = report.dual_mass_error_kg.max(error);
+                let fresh = &*next;
+                in_blocks(
+                    weights,
+                    initial,
+                    &mut cancel,
+                    || (false, 0f64),
+                    |part, i, weight, initial| {
+                        if weight.is_nan() {
+                            weigh(fresh, part, i, weight, initial)?;
+                        }
+                        Ok(())
+                    },
+                    |(part, error)| {
+                        implicit |= part;
+                        report.dual_mass_error_kg = report.dual_mass_error_kg.max(error);
+                        Ok(())
+                    },
+                )?;
+                let (initial, weights) = (&*initial, &*weights);
+                in_blocks(
+                    &mut next.velocity[d],
+                    &mut vec![(); weights_len], // takes no memory
+                    &mut cancel,
+                    Vec::new,
+                    |rest, i, value, ()| {
+                        if value.is_nan() {
+                            *value = initial[i];
+                            if weights[i] < 0. {
+                                rest.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                                rest.push(i);
+                            }
+                        }
+                        Ok(())
+                    },
+                    |part| {
+                        rest.try_reserve(part.len())
+                            .map_err(|_| Error::AllocationFailed)?;
+                        rest.extend(part);
+                        Ok(())
+                    },
+                )?;
+                whole = false;
+            } else {
+                next.velocity[d].copy_from_slice(initial);
+            }
             let values = &mut next.velocity[d];
             if implicit {
                 const LIMIT: usize = 256;
@@ -522,49 +621,50 @@ impl TransportWorkspace {
             }
             // An explicit update reads only exported and initial speeds. Whole
             // rows come first. They return the faces that they leave out.
-            let mut rest: Vec<usize> = Vec::new();
             let (initial, weights) = (&*initial, &*weights);
-            in_rows(
-                dims,
-                &mut values[..],
-                &mut vec![(); weights_len], // takes no memory
-                &mut cancel,
-                || (Vec::new(), Runs::default()),
-                |(rest, runs), p, values, _| {
-                    let row = dims[0] * (p[1] + dims[1] * p[2]) + p[0];
-                    runs.split(regular.as_ref(), a, p, values.len(), dims);
-                    let mut leave = |first: usize, end: usize| {
-                        rest.try_reserve(end - first)
-                            .map_err(|_| Error::AllocationFailed)?;
-                        rest.extend((row + first..row + end).filter(|&i| weights[i] < 0.));
-                        Ok::<_, Error>(())
-                    };
-                    for (first, end, plain) in runs.pieces.drain(..) {
-                        if !plain {
-                            leave(first, end)?;
-                            continue;
-                        }
-                        let kernel = Row::new(&dual, [p[0] + first, p[1], p[2]]);
-                        let mut fresh = [0.; LANES];
-                        for start in (first..end).step_by(LANES) {
-                            let stop = end.min(start + LANES);
-                            let fresh = &mut fresh[..stop - start];
-                            if kernel.update(start - first, initial, weights, fresh) {
-                                values[start..stop].copy_from_slice(fresh);
-                            } else {
-                                leave(start, stop)?;
+            if whole {
+                in_rows(
+                    dims,
+                    &mut values[..],
+                    &mut vec![(); weights_len], // takes no memory
+                    &mut cancel,
+                    || (Vec::new(), Runs::default()),
+                    |(rest, runs), p, values, _| {
+                        let row = dims[0] * (p[1] + dims[1] * p[2]) + p[0];
+                        runs.split(regular.as_ref(), a, p, values.len(), dims);
+                        let mut leave = |first: usize, end: usize| {
+                            rest.try_reserve(end - first)
+                                .map_err(|_| Error::AllocationFailed)?;
+                            rest.extend((row + first..row + end).filter(|&i| weights[i] < 0.));
+                            Ok::<_, Error>(())
+                        };
+                        for (first, end, plain) in runs.pieces.drain(..) {
+                            if !plain {
+                                leave(first, end)?;
+                                continue;
+                            }
+                            let kernel = Row::new(&dual, [p[0] + first, p[1], p[2]]);
+                            let mut fresh = [0.; LANES];
+                            for start in (first..end).step_by(LANES) {
+                                let stop = end.min(start + LANES);
+                                let fresh = &mut fresh[..stop - start];
+                                if kernel.update(start - first, initial, weights, fresh) {
+                                    values[start..stop].copy_from_slice(fresh);
+                                } else {
+                                    leave(start, stop)?;
+                                }
                             }
                         }
-                    }
-                    Ok(())
-                },
-                |(part, _)| {
-                    rest.try_reserve(part.len())
-                        .map_err(|_| Error::AllocationFailed)?;
-                    rest.extend(part);
-                    Ok(())
-                },
-            )?;
+                        Ok(())
+                    },
+                    |(part, _)| {
+                        rest.try_reserve(part.len())
+                            .map_err(|_| Error::AllocationFailed)?;
+                        rest.extend(part);
+                        Ok(())
+                    },
+                )?;
+            }
             in_order(
                 &mut values[..],
                 rest.len(),

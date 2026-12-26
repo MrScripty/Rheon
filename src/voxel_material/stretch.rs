@@ -224,6 +224,11 @@ impl Stretch {
         &self.width[d]
     }
 
+    #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+    pub fn gaps(&self, d: usize) -> &[f64] {
+        &self.gap[d]
+    }
+
     /// Area of a face across `d`.
     pub fn area(&self, d: usize, p: Cell) -> f64 {
         let [a, b] = [(d + 1) % 3, (d + 2) % 3];

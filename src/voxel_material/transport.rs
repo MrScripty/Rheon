@@ -18,6 +18,8 @@ mod stages;
 mod sweep;
 pub(super) use impulse::{CompositeImpulse, DualImpulse};
 pub(super) use stages::TransportStep;
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+pub(super) use sweep::Device as SweepDevice;
 pub(super) use sweep::Sweep;
 pub(super) use sweep::fragment_plane;
 pub(super) mod subcycle;
@@ -338,6 +340,9 @@ pub(crate) struct TransportWorkspace {
     /// Send every face of a moving sweep through the general transport.
     #[cfg(test)]
     pub(super) general_rows: bool,
+    /// Moves the momentum of whole rows in a moving sweep.
+    #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+    pub(super) sweep_device: Option<SweepDevice>,
     pub(super) local: Option<subcycle::LocalTransport>,
     uncovered: Option<UncoveredOpenFaces>,
 }
@@ -474,6 +479,8 @@ impl TransportWorkspace {
             limited_sweep: false,
             #[cfg(test)]
             general_rows: false,
+            #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+            sweep_device: None,
             local: None,
             uncovered: None,
         })
