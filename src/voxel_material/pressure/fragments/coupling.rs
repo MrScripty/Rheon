@@ -1,4 +1,4 @@
-//! One free rigid body in the endpoint pressure solve.
+//! Free rigid bodies in the endpoint pressure solve.
 //!
 //! Columns of G hold the outward volume flux of the body per unit of each
 //! velocity component. The body then receives the pressure impulse
@@ -10,6 +10,9 @@
 //! h = H⁻¹ZᵀG the reduced columns are G̃ = PᵀG − E h, and S = M + hᵀh
 //! replaces M. All added mass is therefore implicit. A light body needs
 //! neither relaxation nor repeated pressure solves.
+//!
+//! A divided voxel and all voxels that share its jumps touch the same body.
+//! Every free body therefore adds a term of its own.
 use super::graph::Row;
 use super::reduction::Elimination;
 use super::{Budget, Error, FragmentInput, MAX_PARTS, Parts, checked, divide, multiply, sum};
@@ -122,9 +125,14 @@ impl Factor {
     }
 }
 
-/// Reduced coupling columns on a sparse, ascending list of cells.
+/// Reduced coupling columns of all free bodies.
 pub(super) struct Coupling<'a> {
     inner: Option<&'a Elimination<'a>>,
+    bodies: Vec<Columns>,
+}
+
+/// Reduced columns of one body on a sparse, ascending list of cells.
+struct Columns {
     cells: Vec<(usize, Motion)>,
     factor: Factor,
 }
@@ -133,7 +141,20 @@ pub(super) struct Coupling<'a> {
 pub(super) struct PartColumns(Vec<[Motion; MAX_PARTS]>);
 
 impl PartColumns {
-    pub(super) fn new(
+    /// Columns of each body.
+    pub(super) fn of(
+        input: FragmentInput<'_>,
+        rows: &[Row],
+        bodies: &[FreeWall],
+        budget: &mut Budget,
+    ) -> Result<Vec<Self>, Error> {
+        let bodies = bodies.iter();
+        bodies
+            .map(|body| Self::new(input, rows, body.id, body.velocity.pivot_m, budget))
+            .collect()
+    }
+
+    fn new(
         input: FragmentInput<'_>,
         rows: &[Row],
         id: usize,
@@ -175,10 +196,47 @@ impl PartColumns {
 }
 
 impl<'a> Coupling<'a> {
-    /// `local` holds h, one entry per jump in elimination order.
+    /// `local` holds h of each body, one entry per jump in elimination order.
     pub(super) fn new(
         cut: &CutCellGeometry,
         inner: Option<&'a Elimination<'a>>,
+        local: &[Vec<Motion>],
+        bodies: &[FreeWall],
+        budget: &mut Budget,
+    ) -> Result<Self, Error> {
+        let bodies = bodies.iter().zip(local);
+        let bodies = bodies.map(|(body, local)| Columns::new(cut, inner, local, body, budget));
+        Ok(Self {
+            inner,
+            bodies: bodies.collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Velocity change of each body caused by the pressures `p` over `dt`
+    /// seconds.
+    pub(super) fn response(&self, p: &[f64], dt: f64) -> Result<Vec<Motion>, Error> {
+        self.bodies.iter().map(|b| b.response(p, dt)).collect()
+    }
+
+    /// Velocity change of each body caused by the jumps alone, before the
+    /// cell solve.
+    pub(super) fn local_response(
+        &self,
+        local: &[Vec<Motion>],
+        source: impl Iterator<Item = f64> + Clone,
+        dt: f64,
+    ) -> Result<Vec<Motion>, Error> {
+        let bodies = self.bodies.iter().zip(local);
+        bodies
+            .map(|(body, local)| body.local_response(local, source.clone(), dt))
+            .collect()
+    }
+}
+
+impl Columns {
+    fn new(
+        cut: &CutCellGeometry,
+        inner: Option<&Elimination<'_>>,
         local: &[Motion],
         body: &FreeWall,
         budget: &mut Budget,
@@ -226,14 +284,12 @@ impl<'a> Coupling<'a> {
             same
         });
         Ok(Self {
-            inner,
             cells,
             factor: Factor::new(inertia, body.free)?,
         })
     }
 
-    /// Velocity change caused by the pressures `p` over `dt` seconds.
-    pub(super) fn response(&self, p: &[f64], dt: f64) -> Result<Motion, Error> {
+    fn response(&self, p: &[f64], dt: f64) -> Result<Motion, Error> {
         let mut impulse = self.load(p);
         for v in &mut impulse {
             *v = multiply(-dt, *v)?;
@@ -241,8 +297,7 @@ impl<'a> Coupling<'a> {
         Ok(self.factor.solve(impulse))
     }
 
-    /// Velocity change caused by the jumps alone, before the cell solve.
-    pub(super) fn local_response(
+    fn local_response(
         &self,
         local: &[Motion],
         source: impl Iterator<Item = f64>,
@@ -273,11 +328,13 @@ impl PressureElimination for Coupling<'_> {
         if let Some(inner) = self.inner {
             inner.subtract(pressure, out)?;
         }
-        let velocity = self.factor.solve(self.load(pressure));
-        for (cell, g) in &self.cells {
-            out[*cell] += dot(g, &velocity);
-            if !out[*cell].is_finite() {
-                return Err(OperatorError::ArithmeticFailure);
+        for body in &self.bodies {
+            let velocity = body.factor.solve(body.load(pressure));
+            for (cell, g) in &body.cells {
+                out[*cell] += dot(g, &velocity);
+                if !out[*cell].is_finite() {
+                    return Err(OperatorError::ArithmeticFailure);
+                }
             }
         }
         Ok(())
@@ -292,12 +349,14 @@ impl PressureElimination for Coupling<'_> {
             inner.columns(out)?;
         }
         // G̃ S⁻¹ G̃ᵀ with S = L Lᵀ has the columns G̃ L⁻ᵀ.
-        for i in (0..6).filter(|&i| self.factor.free[i]) {
-            let column = self.cells.iter();
-            out.push(
-                1.,
-                column.map(|(cell, g)| ([*cell, usize::MAX], self.factor.forward(*g)[i])),
-            )?;
+        for body in &self.bodies {
+            for i in (0..6).filter(|&i| body.factor.free[i]) {
+                let column = body.cells.iter();
+                out.push(
+                    1.,
+                    column.map(|(cell, g)| ([*cell, usize::MAX], body.factor.forward(*g)[i])),
+                )?;
+            }
         }
         Ok(())
     }
