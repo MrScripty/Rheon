@@ -44,6 +44,10 @@ impl MaterialProjectionWorkspace {
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<SweepProjection<'_>, Error> {
         self.check_projection(state, &mut cancelled)?;
+        if state.stretch.is_some() {
+            // Only the solve for divided voxels knows the sizes.
+            return Err(Error::UnsupportedCutCellPhysics);
+        }
         validate_pressure_settings(dt, settings)?;
         state.open.validate(state.periodic.0)?;
         let old = wall.validate(state)?;
@@ -238,19 +242,20 @@ impl Sweep<'_> {
         Ok(())
     }
 
+    // `share` is the part of the distance that lies in the low voxel.
     // The predictor extends pressure inertia only. The transported phase
     // volumes and momenta come entirely from the conservative sweep.
     fn density(
         &self,
-        low: usize,
-        high: usize,
+        [low, high]: [usize; 2],
+        share: f64,
         cancel: &mut impl FnMut() -> bool,
     ) -> Result<f64, Error> {
         let materials = self.state.materials();
         let rho = |i: usize| materials.density(self.state.liquid_fraction()[i]);
         let old = self.old.fluid_volumes();
         Ok(match (old[low] > 0., old[high] > 0.) {
-            (true, true) => 0.5 * rho(low) + 0.5 * rho(high),
+            (true, true) => share * rho(low) + (1. - share) * rho(high),
             (true, false) => rho(low),
             (false, true) => rho(high),
             (false, false) => {
@@ -474,7 +479,14 @@ impl Sweep<'_> {
                 grid.face_position(axis, p).ok_or(Error::GeometryMismatch)?,
             )?
         };
-        let rho_h = multiply(self.density(left, right, cancelled)?, h[d])?;
+        let share = self.state.low_share(d, lo[d], hi[d]);
+        let mut rho_h = multiply(self.density([left, right], share, cancelled)?, h[d])?;
+        if let Some(stretch) = &self.state.stretch {
+            // Solve for the flux per lattice area. See [State::unscale].
+            let scale = stretch.area(d, p);
+            speed *= scale;
+            rho_h *= stretch.gap(d, n) / scale;
+        }
         let value = if let Some(pressure) = pressure {
             let jump = self.pressure_jump(pressure, d, n, left, right);
             speed = checked(speed + divide(multiply(self.dt, jump)?, rho_h)?)?;
@@ -522,6 +534,8 @@ impl Sweep<'_> {
                 let (old, next) = self.volumes(i);
                 let volume = old.max(next);
                 if volume > 0. {
+                    let grid = self.state.geometry();
+                    let volume = volume * self.state.size(coordinate(grid, i));
                     *peak = peak.max(divide(self.imbalance(i, rates)?.abs(), volume)?);
                 }
                 Ok(())

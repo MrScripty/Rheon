@@ -43,7 +43,11 @@ impl MovingCutTank {
             .fragments
             .as_ref()
             .map(|data| (&data.geometry, rows.as_mut_slice()));
-        cut.half_space_fractions(normal, offset_m, trial, parts)
+        let other = |p| {
+            let stretch = sim.state.stretch.as_ref()?;
+            stretch.plane_in_lattice(cut.geometry(), p, (normal, offset_m))
+        };
+        cut.half_space_fractions(normal, offset_m, other, trial, parts)
             .map_err(Error::MovingGeometry)?;
         let check = |v: f64, f: f64| {
             let rho = sim.state.materials().density(f);

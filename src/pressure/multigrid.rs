@@ -1,5 +1,6 @@
 //! Symmetric W-cycle for the integrated, variable-density voxel operator.
-//! P assigns one pressure per 2x2x2 aggregate of fluid cells. Pᵀ sums
+//! P assigns one pressure per 2x2x2 aggregate of fluid cells. Layers that are
+//! already wide for a level stay single, see [pair_layers]. Pᵀ sums
 //! integrated residuals. In PᵀAP internal edges cancel and every crossing
 //! edge retains its original conductance, including periodic seam edges.
 //! Full cells inside a solid have no transfer and no incident edges.
@@ -36,6 +37,7 @@ struct Row {
 
 struct Level {
     counts: [usize; 3],
+    layers: [Layers; 3],
     rows: Vec<Row>,
     rhs: Vec<f64>,
     x: Vec<f64>,
@@ -45,6 +47,83 @@ struct Level {
 pub(super) struct Multigrid {
     pub(super) reference: usize,
     levels: Vec<Level>,
+}
+
+/// How the layers of a level along one axis hold those of the finer one.
+#[derive(Clone)]
+struct Layers {
+    /// First finer layer of each layer, and the end.
+    first: Box<[u32]>,
+    /// Layer that holds each finer one.
+    parent: Box<[u32]>,
+}
+
+impl Layers {
+    fn new(first: Vec<u32>) -> Self {
+        let parent = (0..)
+            .zip(first.windows(2))
+            .flat_map(|(i, w)| std::iter::repeat_n(i, (w[1] - w[0]) as usize))
+            .collect();
+        Self {
+            first: first.into(),
+            parent,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.first.len() - 1
+    }
+
+    fn children(&self, i: usize) -> std::ops::Range<usize> {
+        self.first[i] as usize..self.first[i + 1] as usize
+    }
+
+    /// Whether a finer layer is the first one in its layer.
+    fn leads(&self, child: usize) -> bool {
+        self.first[self.parent[child] as usize] as usize == child
+    }
+}
+
+/// Levels that may leave layers single. Later ones merge every pair, which
+/// bounds the number of levels.
+const GRADED_LEVELS: usize = 12;
+
+/// First finer layer of each coarse one, and the end, for each axis and
+/// level. `widths` holds the layers of the finest level in units of the
+/// smallest.
+///
+/// A level merges neighbors that are still narrow for it. So all of its cells
+/// get about the same width along each axis. Otherwise flat cells would keep
+/// the pressure smooth across their flat side only, where the coarser
+/// levels cannot resolve the rest. Equal layers merge in pairs.
+pub(crate) fn pair_layers(mut widths: [Vec<f64>; 3]) -> Vec<[Vec<u32>; 3]> {
+    let mut levels = Vec::new();
+    let mut target = 1.;
+    while widths.iter().any(|w| w.len() > 2) {
+        target *= 2.;
+        let graded = levels.len() < GRADED_LEVELS;
+        let next = widths.each_ref().map(|widths| {
+            let mut first = vec![0];
+            let mut merged = Vec::new();
+            let mut i = 0;
+            while i < widths.len() {
+                let pair = widths.get(i + 1).map(|w| widths[i] + w);
+                let pair = pair.filter(|w| !graded || *w <= 1.5 * target);
+                merged.push(pair.unwrap_or(widths[i]));
+                i += 1 + usize::from(pair.is_some());
+                first.push(i as u32);
+            }
+            (first, merged)
+        });
+        if (0..3).all(|d| next[d].1.len() == widths[d].len()) {
+            // All layers are still wide for this level.
+            continue;
+        }
+        let [x, y, z] = next;
+        widths = [x.1, y.1, z.1];
+        levels.push([x.0, y.0, z.0]);
+    }
+    levels
 }
 
 fn shapes(counts: [usize; 3]) -> impl Iterator<Item = [usize; 3]> {
@@ -106,25 +185,40 @@ fn update_rows(
     }
 }
 
-fn parent(counts: [usize; 3], p: [usize; 3]) -> usize {
-    index(counts, p.map(|v| v / 2))
+fn parent(layers: &[Layers; 3], p: [usize; 3]) -> usize {
+    let counts = [0, 1, 2].map(|d| layers[d].len());
+    index(counts, [0, 1, 2].map(|d| layers[d].parent[p[d]] as usize))
 }
 
 impl Multigrid {
     pub(super) fn minimum_bytes(counts: [usize; 3]) -> Option<usize> {
+        let mut finer = counts;
         shapes(counts).try_fold(0usize, |total, n| {
+            // The first finer layer of each layer, the end and all parents.
+            let layers = n.iter().chain(&finer).sum::<usize>() + 3;
+            finer = n;
             let cells = n.into_iter().try_fold(1usize, usize::checked_mul)?;
             let data = cells.checked_mul(size_of::<Row>() + 3 * size_of::<f64>())?;
-            total.checked_add(size_of::<Level>())?.checked_add(data)
+            total
+                .checked_add(size_of::<Level>() + layers * size_of::<u32>())?
+                .checked_add(data)
         })
     }
 
     pub(super) fn new(counts: [usize; 3]) -> Result<Self, PressureError> {
+        Self::with_layers(counts.map(|n| vec![1.; n]))
+    }
+
+    /// For layers of different widths, see [pair_layers].
+    pub(super) fn with_layers(widths: [Vec<f64>; 3]) -> Result<Self, PressureError> {
+        let pairs = pair_layers(widths);
         let mut levels = Vec::new();
         levels
-            .try_reserve_exact(shapes(counts).count())
+            .try_reserve_exact(pairs.len())
             .map_err(|_| PressureError::AllocationFailed)?;
-        for counts in shapes(counts) {
+        for first in pairs {
+            let layers = first.map(Layers::new);
+            let counts = layers.each_ref().map(Layers::len);
             let cells = counts.iter().product();
             let mut rows = Vec::new();
             rows.try_reserve_exact(cells)
@@ -132,6 +226,7 @@ impl Multigrid {
             rows.resize(cells, Row::default());
             levels.push(Level {
                 counts,
+                layers,
                 rows,
                 rhs: allocate(cells)?,
                 x: allocate(cells)?,
@@ -152,6 +247,11 @@ impl Multigrid {
                 level.rhs.capacity() * size_of::<f64>(),
                 level.x.capacity() * size_of::<f64>(),
                 level.work.capacity() * size_of::<f64>(),
+                level
+                    .layers
+                    .iter()
+                    .map(|l| (l.first.len() + l.parent.len()) * size_of::<u32>())
+                    .sum(),
             ] {
                 total = total
                     .checked_add(bytes)
@@ -174,7 +274,7 @@ impl Multigrid {
         let [nx, ny, _] = counts;
         op.pressure_faces(|i, weight, _| {
             let p = [i % nx, i / nx % ny, i / (nx * ny)];
-            first.rows[parent(first.counts, p)].boundary += weight;
+            first.rows[parent(&first.layers, p)].boundary += weight;
             Ok(())
         })?;
         first.finish()?;
@@ -236,11 +336,11 @@ impl Multigrid {
 
 impl Level {
     fn add_child(&mut self, p: [usize; 3], lower: [f64; 3], boundary: f64) {
-        let row = &mut self.rows[parent(self.counts, p)];
+        let row = &mut self.rows[parent(&self.layers, p)];
         row.boundary += boundary;
         for d in 0..3 {
             // Skip edges inside one aggregate, including a collapsed seam.
-            if p[d].is_multiple_of(2) && self.counts[d] > 1 {
+            if self.counts[d] > 1 && self.layers[d].leads(p[d]) {
                 row.lower[d] += lower[d];
             }
         }
@@ -408,20 +508,22 @@ fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &
     let (level, rest) = levels
         .split_first_mut()
         .expect("voxel grids have at least four cells per axis");
-    let [nx, ny, nz] = counts;
+    let [nx, ny, _] = counts;
+    let layers = &level.layers;
     update_rows(level.counts, &mut level.rhs, |_, p, out| {
         // Up to four rows of the finer level, in storage order.
-        let [_, j, k] = p.map(|v| 2 * v);
-        let rows = [[j, k], [j + 1, k], [j, k + 1], [j + 1, k + 1]].map(|[j, k]| {
-            let start = nx * (j + ny * k);
-            (j < ny && k < nz).then(|| (&rhs[start..][..nx], &ax[start..][..nx]))
+        let [y, z] = [1, 2].map(|d| layers[d].children(p[d]));
+        let rows = [[0, 0], [1, 0], [0, 1], [1, 1]].map(|[j, k]| {
+            let start = nx * (y.start + j + ny * (z.start + k));
+            (j < y.len() && k < z.len()).then(|| (&rhs[start..][..nx], &ax[start..][..nx]))
         });
         for (i, out) in out.iter_mut().enumerate() {
-            let first = 2 * (p[0] + i);
+            let children = layers[0].children(p[0] + i);
+            let first = children.start;
             let mut value = 0.0;
             for (rhs, ax) in rows.iter().flatten() {
                 value += rhs[first] - ax[first];
-                if first + 1 < nx {
+                if children.len() > 1 {
                     value += rhs[first + 1] - ax[first + 1];
                 }
             }
@@ -454,10 +556,12 @@ fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &
         level.relax_color(0);
     }
     let ([nx, ny, _], values) = (level.counts, &level.x);
+    let layers = &level.layers;
     update_rows(counts, x, |_, [i, j, k], out| {
-        let row = &values[nx * (j / 2 + ny * (k / 2))..][..nx];
-        for (at, v) in out.iter_mut().enumerate() {
-            *v += CORRECTION * row[(i + at) / 2];
+        let [j, k] = [layers[1].parent[j], layers[2].parent[k]].map(|v| v as usize);
+        let row = &values[nx * (j + ny * k)..][..nx];
+        for (v, &parent) in out.iter_mut().zip(&layers[0].parent[i..]) {
+            *v += CORRECTION * row[parent as usize];
         }
     });
 }
@@ -645,6 +749,89 @@ mod tests {
         let [coarse, fine] = [16, 64].map(solve);
         println!("{coarse} and {fine} iterations");
         assert!(fine <= coarse + coarse / 2, "{coarse} to {fine}");
+    }
+
+    #[test]
+    fn layers_pair_up_once_they_are_narrow_for_their_level() {
+        let equal = pair_layers([vec![1.; 9], vec![1.; 4], vec![1.; 2]]);
+        let first = [[0, 2, 4, 6, 8, 9].to_vec(), vec![0, 2, 4], vec![0, 2]];
+        assert_eq!(equal[0], first);
+        assert_eq!(equal.len(), 3);
+        let shapes = shapes([9, 4, 2]).collect::<Vec<_>>();
+        let counts = equal.iter().map(|l| l.each_ref().map(|f| f.len() - 1));
+        assert_eq!(counts.collect::<Vec<_>>(), shapes);
+        // The last layers stay single until the others catch up.
+        let graded = pair_layers([vec![1., 1., 1., 1., 2., 4., 8.], vec![1.; 4], vec![1.; 4]]);
+        assert_eq!(graded[0][0], [0, 2, 4, 5, 6, 7]);
+        assert_eq!(graded[1][0], [0, 2, 4, 5]);
+        assert_eq!(graded[2][0], [0, 2, 3]);
+        // Extreme widths do not add levels without end.
+        let steep = (0..60).map(|i| 1.5_f64.powi(i)).collect::<Vec<_>>();
+        let levels = pair_layers([steep, vec![1.; 1000], vec![1.; 4]]);
+        assert!(levels.len() <= GRADED_LEVELS + 10, "{}", levels.len());
+    }
+
+    #[test]
+    fn uneven_layers_need_few_iterations_and_give_the_same_pressure() {
+        use crate::{PressureSettings, PressureWorkspace};
+        // Flat voxels far from a core of cubes, as in a stream around a wing.
+        let steps = |n: usize, core: std::ops::Range<usize>| {
+            let away =
+                move |i: usize| core.start.saturating_sub(i) + (i + 1).saturating_sub(core.end);
+            (0..n)
+                .map(|i| 1.1_f64.powi(away(i) as i32))
+                .collect::<Vec<_>>()
+        };
+        let widths = [steps(72, 28..44), steps(64, 24..40), vec![1.; 4]];
+        let counts = widths.each_ref().map(Vec::len);
+        let grid = GridGeometry::new(counts.map(|n| n as u64), [1.; 3], [0.; 3]).unwrap();
+        // The conductance of a face goes into the density.
+        let density = [0, 1, 2].map(|d| {
+            let shape = grid.face_counts(Axis::ALL[d]);
+            let mut out = vec![0.; shape.iter().product()];
+            visit_cells(shape, |p, i| {
+                let across = |a: usize| widths[a][p[a].min(counts[a] - 1)];
+                let below = widths[d][p[d].saturating_sub(1)];
+                let gap = 0.5 * (below + across(d));
+                out[i] = gap / (across((d + 1) % 3) * across((d + 2) % 3));
+            });
+            out
+        });
+        let op = PressureOperator::with_periodic_face_densities(
+            &grid,
+            density.each_ref().map(Vec::as_slice),
+            PeriodicAxes([false; 3]),
+        )
+        .unwrap();
+        let mut weights = Axis::ALL.map(|axis| vec![0.0; grid.face_len(axis)]);
+        let mut diagonal = vec![0.0; grid.cell_len()];
+        let prepared = op
+            .prepare_box(weights.each_mut().map(Vec::as_mut_slice), &mut diagonal)
+            .unwrap();
+        let mut rhs = vec![0.0; grid.cell_len()];
+        (rhs[0], rhs[grid.cell_len() / 2 + 36]) = (1.0, -1.0);
+        let settings = PressureSettings {
+            relative_residual: 1e-11,
+            absolute_residual: 0.0,
+            divergence_limit: f64::MAX,
+            max_iterations: 1000,
+        };
+        let mut solve = |graded: bool| {
+            let mut workspace = PressureWorkspace::with_multigrid(&grid, 1 << 30).unwrap();
+            if graded {
+                let widths = widths.each_ref().map(Vec::as_slice);
+                workspace.set_layer_widths(widths, 1 << 30).unwrap();
+            }
+            let report = workspace
+                .solve_rhs(&prepared, &rhs, 1.0, settings, || false)
+                .unwrap();
+            let p = workspace.pressure();
+            (report.iterations, p[7] - p[grid.cell_len() / 2])
+        };
+        let [(plain, p), (graded, q)] = [false, true].map(&mut solve);
+        println!("{plain} and {graded} iterations");
+        assert!(2 * graded < plain, "{graded} of {plain}");
+        assert!((p - q).abs() < 1e-7 * p.abs(), "{p} and {q}");
     }
 
     #[test]

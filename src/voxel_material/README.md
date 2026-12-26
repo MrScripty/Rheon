@@ -49,6 +49,8 @@ For prescribed motion in a stationary grid with open boundaries use
 [MovingCutTank](step/rigid.rs) and the
 [rotating bracket example](../../examples/voxel_moving_inlet.rs). It can also
 carry one [free rigid body](../../docs/implementation/voxel-free-body.md).
+Its voxels can [grow towards the outer walls](../../docs/implementation/voxel-stretched-grid.md)
+for a body in a wide stream.
 The [geometric phase update](transport/geometric.rs) estimates a
 local interface plane, integrates outgoing slabs and limits their joint export
 of each phase. It borrows the candidate velocity buffers for face traces

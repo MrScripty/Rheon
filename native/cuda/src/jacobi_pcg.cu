@@ -126,7 +126,7 @@ int precondition(Pcg& p, bool restart) {
     return finish(p, code);
 }
 
-extern "C" int rheon_cuda_pcg_create(int nx, int ny, int count, int multigrid, Pcg** output) {
+extern "C" int rheon_cuda_pcg_create(int nx, int ny, int count, Pcg** output) {
     *output = nullptr;
     int available = 0;
     cudaError_t code = cudaGetDeviceCount(&available);
@@ -147,9 +147,17 @@ extern "C" int rheon_cuda_pcg_create(int nx, int ny, int count, int multigrid, P
     if (!status) status = blas_code(cublasSetPointerMode(p->blas, CUBLAS_POINTER_MODE_HOST));
     if (!status) status = cudaMalloc(&p->stencil, p->vector_size() * 5);
     if (!status) status = cudaMalloc(&p->vectors, p->vector_size() * 5);
-    if (!status && multigrid) status = p->hierarchy.allocate(p->finest());
     if (!status) *output = p.release();
     return status;
+}
+
+// Turns the solver into multigrid, or replaces its levels.
+extern "C" int rheon_cuda_pcg_levels(Pcg* p, int levels, const int* counts, const int* first,
+                                     size_t length) {
+    DeviceScope scope(p->device);
+    if (scope.status) return scope.status;
+    int code = p->hierarchy.allocate(p->finest(), levels, counts, first, length);
+    return finish(*p, code);
 }
 
 extern "C" void rheon_cuda_pcg_destroy(Pcg* p) {

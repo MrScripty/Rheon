@@ -1,34 +1,33 @@
 //! Vortices behind a round cylinder at a Reynolds number of 100.
-//! Run with `cargo run --release --features parallel --example voxel_cylinder -- 12 limited 100`.
+//! Run with `cargo run --release --features parallel --example voxel_cylinder -- 12 limited 100 48 1.1`.
 use rheon::{
-    CollisionMesh, GridGeometry, MeshPolicy, PressureSettings,
+    CollisionMesh, MeshPolicy, PressureSettings,
     voxel_material::{
         CrossingBodies, Inflow, MaterialPair, MaterialProperties, MomentumTransport, MovingCutTank,
-        OpenFace, PressureBackend, RigidWallVelocity, VoxelMaterialConfig, VoxelMaterialPhysics,
+        OpenFace, PressureBackend, RigidWallVelocity, StretchedGrid, VoxelMaterialConfig,
+        VoxelMaterialPhysics,
     },
 };
 use std::{error::Error, f64::consts::TAU, time::Instant};
 
-/// In cylinder diameters. Speed and density are 1.
-const LENGTH: f64 = 16.;
-const WIDTH: f64 = 12.;
 const LAYERS: u32 = 4;
-const CENTER: [f64; 2] = [5., 6.];
 const REYNOLDS: f64 = 100.;
 /// The cylinder turns back and forth once to start the vortices.
 const KICK: f64 = 4.;
+/// Equal voxels around the cylinder, relative to its centre, if others grow.
+const CORE: [[f64; 2]; 2] = [[-1.5, 6.5], [-2., 2.]];
 
-fn cylinder(sides: usize, depth: f64) -> Result<CollisionMesh, Box<dyn Error>> {
+fn cylinder(sides: usize, center: [f64; 2], depth: f64) -> Result<CollisionMesh, Box<dyn Error>> {
     // The polygon has the area of the circle.
     let step = TAU / sides as f64;
     let radius = 0.5 * (step / step.sin()).sqrt();
     let mut vertices = vec![
-        [CENTER[0], CENTER[1], -depth],
-        [CENTER[0], CENTER[1], 2. * depth],
+        [center[0], center[1], -depth],
+        [center[0], center[1], 2. * depth],
     ];
     for s in 0..sides {
         let (sin, cos) = (step * (s as f64 + 0.3)).sin_cos();
-        let [x, y] = [CENTER[0] + radius * cos, CENTER[1] + radius * sin];
+        let [x, y] = [center[0] + radius * cos, center[1] + radius * sin];
         vertices.extend([[x, y, -depth], [x, y, 2. * depth]]);
     }
     let mut faces = Vec::new();
@@ -51,9 +50,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         [args @ .., last] if last == "cuda" => (args, PressureBackend::CudaMultigrid),
         args => (args, PressureBackend::Multigrid),
     };
-    let [cells, method, seconds] = args else {
-        return Err("expected cells per diameter, donor or limited, seconds and [cuda]".into());
+    let (args, width, growth) = match args {
+        [a, b, c] => ([a, b, c], 12, None),
+        [a, b, c, width] => ([a, b, c], width.parse::<u32>()?, None),
+        [a, b, c, width, growth] => (
+            [a, b, c],
+            width.parse::<u32>()?,
+            Some(growth.parse::<f64>()?),
+        ),
+        _ => {
+            return Err(
+                "expected cells per diameter, donor or limited, seconds, [diameters across the \
+                 stream, [growth of the voxels]] and [cuda]"
+                    .into(),
+            );
+        }
     };
+    let [cells, method, seconds] = args;
     let n = cells.parse::<u32>()?;
     let end = seconds.parse::<f64>()?;
     let method = match method.as_str() {
@@ -64,11 +77,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !(6..=48).contains(&n) || !(10. ..=1000.).contains(&end) {
         return Err("choose 6 to 48 cells per diameter and 10 to 1000 s".into());
     }
+    if !(6..=96).contains(&width) || !width.is_multiple_of(6) {
+        return Err("choose a stream of 6 to 96 diameters, a multiple of 6".into());
+    }
+    // Diameter, speed and density are 1. The cylinder keeps its place relative
+    // to the stream.
+    let width = f64::from(width);
+    let length = width * 4. / 3.;
+    let center = [width * 5. / 12., 0.5 * width];
     let h = 1. / f64::from(n);
     let depth = f64::from(LAYERS) * h;
-    let counts = [LENGTH, WIDTH, depth].map(|length| (length * f64::from(n)).round() as u64);
-    let grid = GridGeometry::new(counts, [h; 3], [0.; 3])?;
-    let mesh = cylinder(96, depth)?;
+    let domain = [[0., length], [0., width], [0., depth]];
+    let grid = match growth {
+        None => StretchedGrid::new(h, domain, domain, 1.1)?,
+        Some(growth) => {
+            let [x, y] = [0, 1].map(|d| CORE[d].map(|side| center[d] + side));
+            StretchedGrid::new(h, [x, y, domain[2]], domain, growth)?
+        }
+    };
+    let mesh = cylinder(96, center, depth)?;
     let inflow = Inflow {
         liquid_fraction: 1.,
         temperature_kelvin: 293.15,
@@ -85,8 +112,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }),
     ];
     let fluid = MaterialProperties::new(1., 1. / REYNOLDS)?;
-    let mut tank = MovingCutTank::new_with_crossing_bodies(
-        grid.clone(),
+    let mut tank = MovingCutTank::new_stretched(
+        &grid,
         MaterialPair::new(fluid, fluid),
         &vec![1.; grid.cell_len()],
         VoxelMaterialConfig {
@@ -116,7 +143,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             RigidWallVelocity {
                 translation_m_s: [0.; 3],
                 angular_velocity_rad_s: [0., 0., spin],
-                pivot_m: [CENTER[0], CENTER[1], 0.],
+                pivot_m: [center[0], center[1], 0.],
             }
         };
         let r = tank.step_up_to(request.min(end - t), motion, |_| false)?;

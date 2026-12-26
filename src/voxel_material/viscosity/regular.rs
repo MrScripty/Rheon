@@ -43,9 +43,12 @@ struct Link<const N: usize> {
     own: usize,
     /// Samples whose share of the loss the face accounts for.
     shares: f64,
+    /// Volume of the strain in units of the lattice.
+    volume: f64,
 }
 
-/// Coefficients that all faces of a regular run share.
+/// Coefficients that all faces of a regular run share. The weights belong to
+/// one voxel of the lattice.
 struct Shared {
     normal: [Link<2>; 2],
     shear: [Option<Link<4>>; 4],
@@ -54,19 +57,19 @@ struct Shared {
     bound: f64,
 }
 
-/// Bounds that the general response finds. All samples have the same mass,
-/// except for those on the end of the domain, which are fixed.
+/// Bounds that the general response finds. Samples on the end of the domain
+/// are fixed.
 fn bounds<const N: usize>(
     weight: f64,
     terms: [f64; N],
-    mass: f64,
+    masses: [f64; N],
     fixed: [bool; N],
 ) -> Result<[f64; N], Error> {
-    let root = mass.sqrt().next_down();
     let mut sum = 0.;
     let mut alpha = [0.; N];
-    for ((a, c), fixed) in alpha.iter_mut().zip(terms).zip(fixed) {
+    for (((a, c), mass), fixed) in alpha.iter_mut().zip(terms).zip(masses).zip(fixed) {
         if !fixed {
+            let root = mass.sqrt().next_down();
             *a = upper(super::divide(c.abs(), root)?)?;
             sum = upper(sum + *a)?;
         }
@@ -81,16 +84,17 @@ fn bounds<const N: usize>(
 /// Add the share of one strain to a piece of a row. Returns false if a value
 /// leaves the range in which plain arithmetic matches the general rules.
 #[inline(always)]
-fn collect<const N: usize>(
+fn collect<const N: usize, const L: usize>(
     link: &Link<N>,
-    speeds: [&[f64; LANES]; N],
+    speeds: [&[f64; L]; N],
     count: usize,
-    force: &mut [f64; LANES],
-    squares: &mut [f64; LANES],
-    scales: &mut [f64; LANES],
+    force: &mut [f64; L],
+    squares: &mut [f64; L],
+    scales: &mut [f64; L],
 ) -> bool {
     let mut odd = false;
     let coefficients = link.terms.map(|t| t.2);
+    let share = link.shares * link.volume;
     for i in 0..count {
         let mut strain = 0.;
         let mut size = 0.;
@@ -102,8 +106,8 @@ fn collect<const N: usize>(
         }
         odd |= ((strain.abs() < 1e-140) & (strain != 0.)) | (size >= 1e140) | size.is_nan();
         force[i] += link.pull * strain;
-        squares[i] += link.shares * (strain * strain);
-        scales[i] += link.shares * (size * size);
+        squares[i] += share * (strain * strain);
+        scales[i] += share * (size * size);
     }
     !odd
 }
@@ -131,6 +135,7 @@ impl Shared {
                 pull: 0.,
                 own: 0,
                 shares: 0.,
+                volume: 1.,
             }; 2],
             shear: [None; 4],
             normal_weight,
@@ -140,12 +145,29 @@ impl Shared {
         if mu == 0. {
             return Ok(out);
         }
-        let a = inverse[d];
+        let stretch = state.stretch.as_deref();
+        // All voxels around a run are full of the same fluid. The factor keeps
+        // the bounds above those with exact masses.
+        let unit = checked(state.materials.density(fraction))? * grid.cell_volume();
+        let mass_at = |axis: usize, face: [usize; 3]| match stretch {
+            // Faces on an end are fixed.
+            Some(s) if (1..counts[axis]).contains(&face[axis]) => {
+                unit * s.dual(axis, face) * (1. - 16. * f64::EPSILON)
+            }
+            _ => mass,
+        };
         // The voxel below the face holds it as its second sample.
         for (link, own) in out.normal.iter_mut().zip([1, 0]) {
             let first = if own == 1 { -stride(d, d) } else { 0 };
+            let mut cell = p;
+            cell[d] -= own;
+            let mut above = cell;
+            above[d] += 1;
+            let (width, volume) = stretch.map_or((1., 1.), |s| (s.width(d, cell[d]), s.size(cell)));
+            let a = inverse[d] / width;
+            let weight = normal_weight * volume;
             let terms = [(d, first, -a), (d, first + stride(d, d), a)];
-            let pull = multiply(normal_weight, terms[own].2)?;
+            let pull = multiply(weight, terms[own].2)?;
             // A sample on a closed end is at rest. It leaves its share.
             let fixed = [own == 1 && p[d] == 1, own == 0 && p[d] + 1 == counts[d]];
             *link = Link {
@@ -153,8 +175,10 @@ impl Shared {
                 pull,
                 own,
                 shares: if fixed == [false; 2] { 1. } else { 2. },
+                volume,
             };
-            let limits = bounds(normal_weight, [-a, a], mass, fixed)?;
+            let masses = [mass_at(d, cell), mass_at(d, above)];
+            let limits = bounds(weight, [-a, a], masses, fixed)?;
             out.bound = upper(out.bound + limits[own])?;
         }
         let mut slot = 0;
@@ -163,9 +187,6 @@ impl Shared {
                 continue;
             }
             let other = if d == a { b } else { a };
-            let [ca, cb] = [inverse[b], inverse[a]];
-            let coefficients = [-ca, ca, -cb, cb];
-            let limits = bounds(shear_weight, coefficients, mass, [false; 4])?;
             for upper_edge in [false, true] {
                 let edge = p[other] + usize::from(upper_edge);
                 slot += 1;
@@ -173,6 +194,25 @@ impl Shared {
                 if edge == 0 || edge == counts[other] {
                     continue;
                 }
+                let mut at = p;
+                at[other] = edge;
+                let (gaps, volume) = stretch.map_or(([1.; 2], 1.), |s| {
+                    let gaps = [s.gap(a, at[a]), s.gap(b, at[b])];
+                    let c = 3 - a - b;
+                    (gaps, gaps[0] * gaps[1] * s.width(c, at[c]))
+                });
+                let [ca, cb] = [inverse[b] / gaps[1], inverse[a] / gaps[0]];
+                let weight = shear_weight * volume;
+                let [mut below_a, mut below_b] = [at; 2];
+                below_a[b] -= 1;
+                below_b[a] -= 1;
+                let masses = [
+                    mass_at(a, below_a),
+                    mass_at(a, at),
+                    mass_at(b, below_b),
+                    mass_at(b, at),
+                ];
+                let limits = bounds(weight, [-ca, ca, -cb, cb], masses, [false; 4])?;
                 // Offset of the edge from this face, in the faces of each axis.
                 let step = |axis: usize| {
                     if upper_edge { stride(axis, other) } else { 0 }
@@ -184,12 +224,13 @@ impl Shared {
                     (b, step(b), cb),
                 ];
                 let own = 2 * usize::from(d == b) + usize::from(!upper_edge);
-                let pull = multiply(shear_weight, terms[own].2)?;
+                let pull = multiply(weight, terms[own].2)?;
                 out.shear[slot - 1] = Some(Link {
                     terms,
                     pull,
                     own,
                     shares: 1.,
+                    volume,
                 });
                 out.bound = upper(out.bound + limits[own])?;
             }
@@ -206,6 +247,25 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
+    /// End of the faces from `x` on, up to `stop`, whose strains have the same
+    /// sizes along x. Wider layers differ from each other.
+    fn alike(&self, x: usize, stop: usize) -> usize {
+        let Some(stretch) = &self.state.stretch else {
+            return stop;
+        };
+        let widths = stretch.widths(0);
+        // The faces two layers away have the last masses that matter.
+        let equal = |x: usize| {
+            let around = &widths[x.saturating_sub(2)..(x + 2).min(widths.len())];
+            around.iter().all(|w| *w == 1.)
+        };
+        if equal(x) {
+            (x + 1..stop).find(|&x| !equal(x)).unwrap_or(stop)
+        } else {
+            x + 1
+        }
+    }
+
     /// Collect a regular run that starts at face `p`.
     fn run(
         &self,
@@ -219,15 +279,20 @@ impl Rows<'_> {
             return Ok(());
         }
         bound.fill(shared.bound);
+        if force.len() == 1 {
+            // Every wider layer is a run of its own.
+            return self.piece::<1>(&shared, p, force, part);
+        }
         for (k, force) in force.chunks_mut(LANES).enumerate() {
             let mut q = p;
             q[0] += k * LANES;
-            self.piece(&shared, q, force, part)?;
+            self.piece::<LANES>(&shared, q, force, part)?;
         }
         Ok(())
     }
 
-    fn piece(
+    /// Collect up to `L` faces of a run.
+    fn piece<const L: usize>(
         &self,
         shared: &Shared,
         p: [usize; 3],
@@ -239,13 +304,13 @@ impl Rows<'_> {
         let base = [0, 1, 2].map(|a| grid.face_unchecked(Axis::ALL[a], p) as isize);
         let load = |(a, offset, _): (usize, isize, f64)| {
             let first = (base[a] + offset) as usize;
-            let mut out = [0.; LANES];
+            let mut out = [0.; L];
             out[..count].copy_from_slice(&self.state.velocity[a][first..first + count]);
             out
         };
-        let mut sum = [0.; LANES];
-        let mut squares = [[0.; LANES]; 2];
-        let mut scales = [[0.; LANES]; 2];
+        let mut sum = [0.; L];
+        let mut squares = [[0.; L]; 2];
+        let mut scales = [[0.; L]; 2];
         let mut plain = true;
         for link in &shared.normal {
             let u = link.terms.map(load);
@@ -270,7 +335,7 @@ impl Rows<'_> {
             let loss: f64 = squares[..count].iter().sum();
             let scale: f64 = scales[..count].iter().sum();
             part.dissipation = checked(part.dissipation + share * loss)?;
-            // Covers the rounding of about 2 * LANES operations.
+            // Covers the rounding of about 2 * L operations.
             let scale = share * scale * (1. + 512. * f64::EPSILON);
             part.work_scale = upper(part.work_scale + scale)?;
         }
@@ -477,14 +542,16 @@ impl Workspace {
                 let mut x = first;
                 for &(a, b) in runs.iter().chain(&[(end, end)]) {
                     let stop = a.min(end);
-                    if stop > x {
-                        let part_of_row = x - first..stop - first;
+                    while x < stop {
+                        let end = rows.alike(x, stop);
+                        let part_of_row = x - first..end - first;
                         rows.run(
                             [x, j, k],
                             &mut force[part_of_row.clone()],
                             &mut bound[part_of_row],
                             part,
                         )?;
+                        x = end;
                     }
                     x = x.max(b);
                 }

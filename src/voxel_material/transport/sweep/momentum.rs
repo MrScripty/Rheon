@@ -19,12 +19,17 @@ fn position([nx, ny, _]: Point, i: usize) -> Point {
 // A closing face can still have nonzero old mass and vice versa. The
 // pressure and stress operators use the actual endpoint face topology.
 pub(super) fn dual_mass(state: &State, a: Axis, p: Point) -> f64 {
+    dual_mass_of(state, a, p, |q| state.size(q))
+}
+
+/// The same with sizes of the caller's choice.
+pub(super) fn dual_mass_of(state: &State, a: Axis, p: Point, size: impl Fn(Point) -> f64) -> f64 {
     let d = a.index();
     let grid = state.geometry();
     let n = grid.counts()[d];
     let mass = |q| {
         let i = grid.cell_unchecked(q);
-        state.wet_volume(i) * state.materials.density(state.liquid_fraction()[i])
+        size(q) * state.wet_volume(i) * state.materials.density(state.liquid_fraction()[i])
     };
     if !state.periodic.0[d] && face_side(p[d], n).is_some() {
         return 0.5 * mass(adjacent_cell(grid, a, p));

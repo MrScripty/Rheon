@@ -122,11 +122,13 @@ impl Plane {
 
 impl CutCellGeometry {
     /// Populate trial storage only. The caller publishes the volume
-    /// average of the controls for cells with a partition.
+    /// average of the controls for cells with a partition. `other` can give
+    /// a cell without solids a plane of its own.
     pub(crate) fn half_space_fractions(
         &self,
         normal: Point,
         offset_m: f64,
+        other: impl Fn([usize; 3]) -> Option<(Point, f64)>,
         cells: &mut [f64],
         parts: Option<(&FragmentGeometry, &mut [[f64; MAX_PARTS]])>,
     ) -> Result<()> {
@@ -140,7 +142,11 @@ impl CutCellGeometry {
         let full = grid.cell_volume();
         for (i, (f, &wet)) in cells.iter_mut().zip(self.fluid_volumes()).enumerate() {
             let p = coordinate(grid.counts(), i);
-            *f = plane.fraction(&shell, p, Bounds::CELL, wet / full)?;
+            let own = match other(p) {
+                Some((normal, offset_m)) => &Plane::lattice(normal, offset_m, &scale)?,
+                None => &plane,
+            };
+            *f = own.fraction(&shell, p, Bounds::CELL, wet / full)?;
         }
         if let Some((geometry, rows)) = parts {
             if rows.len() != geometry.cells.len() || !geometry.matches_pose(self) {

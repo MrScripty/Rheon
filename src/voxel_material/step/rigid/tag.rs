@@ -28,7 +28,11 @@ impl MovingCutTank {
     /// See [super::super::GeometricTank::enable_gas_tag] for the input layout.
     /// Each part initially has the same concentration in its gas. Use
     /// [Self::initialize_fragment_gas_tags] to label pockets independently.
+    /// Not available with a [super::StretchedGrid].
     pub fn enable_gas_tag(&mut self, initial: &[f64], inflow: [[f64; 2]; 3]) -> Result<(), Error> {
+        if self.sim.state.stretch.is_some() {
+            return Err(Error::UnsupportedCutCellPhysics);
+        }
         let Some(data) = self.fragments.as_mut() else {
             return self.sim.configure_gas_tag(initial, inflow);
         };

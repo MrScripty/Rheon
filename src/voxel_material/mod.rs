@@ -23,6 +23,7 @@ pub use sst_column::ChannelForcing;
 mod state;
 mod step;
 mod stokes;
+mod stretch;
 mod thermal;
 mod transport;
 mod viscosity;
@@ -53,6 +54,7 @@ pub use step::{
     WallBlock,
 };
 pub use stokes::{CutStokesReport, CutStokesSimulation};
+pub use stretch::StretchedGrid;
 pub use thermal::{OpenHeat, ThermalConfig, ThermalInput, ThermalReport};
 pub(crate) use transport::BinaryDiffusion;
 #[cfg(not(target_arch = "wasm32"))]
@@ -278,7 +280,8 @@ pub(crate) fn face_mass(
     }
     if state.open_face(axis, p).is_some() {
         let cell = grid.cell_unchecked(boundary::adjacent_cell(grid, axis, p));
-        return multiply(0.5 * grid.cell_volume(), materials.density(f[cell]));
+        let half = 0.5 * grid.cell_volume() * state.size(boundary::adjacent_cell(grid, axis, p));
+        return multiply(half, materials.density(f[cell]));
     }
     let mut lo = p;
     lo[d] = state.periodic.previous(d, p[d], grid.counts()[d]);
@@ -287,7 +290,8 @@ pub(crate) fn face_mass(
     if let Some(cut) = state.cut_cell_geometry() {
         let mass = |q| {
             let cell = grid.cell_unchecked(q);
-            multiply(cut.fluid_volumes()[cell], materials.density(f[cell]))
+            let volume = cut.fluid_volumes()[cell] * state.size(q);
+            multiply(volume, materials.density(f[cell]))
         };
         return checked(0.5 * mass(lo)? + 0.5 * mass(p)?);
     }

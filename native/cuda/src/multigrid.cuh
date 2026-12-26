@@ -18,6 +18,11 @@ struct Level {
     double* rhs;
     double* x;
     double* work;
+    // First layer of the finer level in each layer, and the end. Unused on the
+    // finest level.
+    const int* first[3];
+    // Layer of this level that holds each layer of the finer one.
+    const int* parent[3];
 
     __device__ double& boundary(int i) const { return stencil[size_t(n) + i]; }
     __device__ double& edge(int d, int i) const { return stencil[size_t(2 + d) * n + i]; }
@@ -59,13 +64,15 @@ template<bool coefficients>
 __global__ void aggregate(Level fine, Level coarse) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= coarse.n) return;
-    const int x0 = 2 * (i % coarse.nx);
-    const int y0 = 2 * ((i / coarse.nx) % coarse.ny);
-    const int z0 = 2 * (i / (coarse.nx * coarse.ny));
+    const int* xs = coarse.first[0] + i % coarse.nx;
+    const int* ys = coarse.first[1] + (i / coarse.nx) % coarse.ny;
+    const int* zs = coarse.first[2] + i / (coarse.nx * coarse.ny);
+    const int x0 = xs[0], y0 = ys[0], z0 = zs[0];
+    const int x1 = xs[1], y1 = ys[1], z1 = zs[1];
     double sum = 0.0, wx = 0.0, wy = 0.0, wz = 0.0;
-    for (int z = z0; z < z0 + 2 && z < fine.nz; ++z) {
-        for (int y = y0; y < y0 + 2 && y < fine.ny; ++y) {
-            for (int x = x0; x < x0 + 2 && x < fine.nx; ++x) {
+    for (int z = z0; z < z1; ++z) {
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
                 int j = x + fine.nx * (y + fine.ny * z);
                 if constexpr (coefficients) {
                     // P^T A P drops all internal edges and any collapsed seam.
@@ -164,7 +171,8 @@ __global__ void prolong(Level fine, Level coarse) {
     int x = i % fine.nx;
     int y = (i / fine.nx) % fine.ny;
     int z = i / (fine.nx * fine.ny);
-    int j = x / 2 + coarse.nx * (y / 2 + coarse.ny * (z / 2));
+    int j = coarse.parent[0][x]
+          + coarse.nx * (coarse.parent[1][y] + coarse.ny * coarse.parent[2][z]);
     fine.x[i] += correction * coarse.work[j];
 }
 
@@ -202,39 +210,78 @@ __global__ void transpose_lift(Level a, int gauge) {
 }
 
 struct Hierarchy {
-    // Halving 1000 cells with odd sizes rounded up reaches two in nine steps.
-    static constexpr int max_levels = 10;
+    // The finest level and MAX_COARSE_LEVELS of the caller.
+    static constexpr int max_levels = 25;
     Level level[max_levels]{};
     int last = 0;
     double* storage = nullptr;
+    int* layers = nullptr;
 
-    ~Hierarchy() { if (storage) cudaFree(storage); }
+    ~Hierarchy() { release(); }
 
-    int allocate(Level finest) {
+    void release() {
+        if (storage) cudaFree(storage);
+        if (layers) cudaFree(layers);
+        storage = nullptr;
+        layers = nullptr;
+        last = 0;
+    }
+
+    // The caller has checked all layers. `entries` holds the arrays `first`
+    // of all levels, x before y and z.
+    int allocate(Level finest, int levels, const int* counts, const int* entries, size_t length) {
+        if (levels < 1 || levels >= max_levels) return -4;
+        release();
         level[0] = finest;
-        size_t values = 0;
-        while (level[last].nx > 2 || level[last].ny > 2 || level[last].nz > 2) {
-            if (last == max_levels - 1) return -4;
-            const Level& fine = level[last++];
-            Level& a = level[last];
-            a.nx = (fine.nx + 1) / 2;
-            a.ny = (fine.ny + 1) / 2;
-            a.nz = (fine.nz + 1) / 2;
+        size_t values = 0, parents = 0;
+        int finer[3] = {finest.nx, finest.ny, finest.nz};
+        for (int i = 1; i <= levels; ++i) {
+            const int* n = counts + 3 * (i - 1);
+            Level& a = level[i];
+            a.nx = n[0];
+            a.ny = n[1];
+            a.nz = n[2];
             a.n = a.nx * a.ny * a.nz;
             values += 8 * size_t(a.n);
+            for (int d = 0; d < 3; ++d) {
+                parents += finer[d];
+                finer[d] = n[d];
+            }
         }
+        std::unique_ptr<int[]> host(new (std::nothrow) int[length + parents]);
+        if (!host) return cudaErrorMemoryAllocation;
+        std::copy(entries, entries + length, host.get());
         int code = cudaMalloc(&storage, values * sizeof(double));
-        if (code) return code;
+        if (!code) code = cudaMalloc(&layers, (length + parents) * sizeof(int));
+        if (code) {
+            release();
+            return code;
+        }
         double* next = storage;
-        for (int i = 1; i <= last; ++i) {
+        size_t at = 0, parent = length;
+        for (int i = 1; i <= levels; ++i) {
             Level& a = level[i];
             a.stencil = next;
             a.rhs = next + size_t(5) * a.n;
             a.x = next + size_t(6) * a.n;
             a.work = next + size_t(7) * a.n;
             next += size_t(8) * a.n;
+            for (int d = 0; d < 3; ++d) {
+                int n = counts[3 * (i - 1) + d];
+                a.first[d] = layers + at;
+                a.parent[d] = layers + parent;
+                for (int k = 0; k < n; ++k)
+                    for (int child = entries[at + k]; child < entries[at + k + 1]; ++child)
+                        host[parent++] = k;
+                at += n + 1;
+            }
         }
-        return 0;
+        // A copy from pageable memory has left the host when it returns.
+        code = cudaMemcpy(layers, host.get(), (length + parents) * sizeof(int),
+                          cudaMemcpyHostToDevice);
+        if (code) release();
+        else last = levels;
+        return code;
     }
 
     int prepare(cudaStream_t stream) const {

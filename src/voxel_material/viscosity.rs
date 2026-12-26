@@ -237,7 +237,11 @@ fn panel_stiffness(
         .materials
         .viscosity(state.liquid_fraction[grid.cell_unchecked(fluid)]);
     // Each tangential sample owns half a wall panel and is half a cell from it.
-    multiply(mu, divide(divide(grid.cell_volume(), h)?, h)?)
+    let stiffness = multiply(mu, divide(divide(grid.cell_volume(), h)?, h)?)?;
+    Ok(state.stretch.as_ref().map_or(stiffness, |s| {
+        let d = normal.index();
+        stiffness * (s.area(d, fluid) / s.width(d, fluid[d]))
+    }))
 }
 
 /// The velocity that receives one part of a strain.
@@ -609,12 +613,18 @@ impl MaterialViscosityWorkspace {
         let mu = checked(self.bulk_viscosity(state, cell))?;
         let mut hi = p;
         hi[d] += 1;
-        let a = divide(1.0, self.grid.spacing()[d])?;
+        let mut h = self.grid.spacing()[d];
+        let mut volume = state.wet_volume(cell);
+        if let Some(stretch) = &state.stretch {
+            h *= stretch.width(d, p[d]);
+            volume *= stretch.size(p);
+        }
+        let a = divide(1.0, h)?;
         let dofs = [
             region.sample(state, d, p, -a)?,
             region.sample(state, d, hi, a)?,
         ];
-        let weight = multiply(2.0, multiply(mu, state.wet_volume(cell))?)?;
+        let weight = multiply(2.0, multiply(mu, volume)?)?;
         Ok((dofs, weight))
     }
 
@@ -627,7 +637,7 @@ impl MaterialViscosityWorkspace {
         p: [usize; 3],
     ) -> Result<Strain<4>, VoxelMaterialError> {
         let n = self.grid.counts();
-        let h = self.grid.spacing();
+        let mut h = self.grid.spacing();
         if !state.periodic.active_face(a, p[a], n[a]) || !state.periodic.active_face(b, p[b], n[b])
         {
             return Ok(Strain::Skipped);
@@ -667,6 +677,15 @@ impl MaterialViscosityWorkspace {
             }
             multiply(minimum, divide(4.0, denominator)?)?
         };
+        let mut harmonic = harmonic;
+        if let Some(stretch) = &state.stretch {
+            // The strain fills the box between the centres of its voxels.
+            let [gap_a, gap_b] = [stretch.gap(a, p[a]), stretch.gap(b, p[b])];
+            let c = 3 - a - b;
+            harmonic *= gap_a * gap_b * stretch.width(c, p[c]);
+            h[a] *= gap_a;
+            h[b] *= gap_b;
+        }
         let mut pa = p;
         pa[b] = previous_b;
         let mut pb = p;
@@ -697,7 +716,7 @@ impl MaterialViscosityWorkspace {
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), VoxelMaterialError> {
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
-        if self.gpu.is_some() {
+        if self.gpu.is_some() && state.stretch.is_none() {
             return self.assemble_cuda(state, region, near, cancelled);
         }
         if let Some(near) = near

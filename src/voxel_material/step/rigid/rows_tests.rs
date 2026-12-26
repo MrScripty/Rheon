@@ -79,6 +79,18 @@ fn tank(water: impl Fn([usize; 3]) -> f64, channel: bool) -> MovingCutTank {
     .unwrap()
 }
 
+/// Wider voxels around the path of the body.
+fn stretched(mut tank: MovingCutTank) -> MovingCutTank {
+    let wide = [[5, 5], [2, 3], [2, 2]];
+    let stretch = crate::voxel_material::stretch::sample(&tank.sim.state.grid, wide);
+    tank.sim.state.stretch = Some(stretch.clone());
+    tank.sim.candidate.stretch = Some(stretch);
+    let state = &tank.sim.state;
+    let volumes = super::super::phase_volumes(state, state.liquid_fraction());
+    tank.sim.reference_volumes = volumes.unwrap();
+    tank
+}
+
 fn compare(make: impl Fn() -> MovingCutTank, method: MomentumTransport, steps: usize) {
     let mut pair = [make(), make()];
     pair[1].sim.transport.general_rows = true;
@@ -96,12 +108,28 @@ fn compare(make: impl Fn() -> MovingCutTank, method: MomentumTransport, steps: u
             // Steps close to the limit also export more than half of a control.
             tank.step_up_to(0.9 * H, |_| motion, |_| false).unwrap()
         });
-        let [a, b] = reports.map(|r| format!("{r:?}"));
-        assert_eq!(a, b, "step {step}");
+        let uneven = pair[0].sim.state.stretch.is_some();
+        if !uneven {
+            let [a, b] = reports.map(|r| format!("{r:?}"));
+            assert_eq!(a, b, "step {step}");
+        }
         for (x, v) in center.iter_mut().zip(motion.translation_m_s) {
             *x += reports[0].dt * v;
         }
         let [rows, general] = pair.each_ref().map(|tank| tank.state());
+        if uneven {
+            // The sizes enter in a different order.
+            for axis in Axis::ALL {
+                for (a, b) in rows.velocity(axis).iter().zip(general.velocity(axis)) {
+                    assert!((a - b).abs() < 1e-9, "{axis:?} {a} {b}");
+                }
+            }
+            let fractions = rows.liquid_fraction().iter().zip(general.liquid_fraction());
+            for (a, b) in fractions {
+                assert!((a - b).abs() < 1e-9, "{a} {b}");
+            }
+            continue;
+        }
         for axis in Axis::ALL {
             let same = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits();
             let pairs = rows.velocity(axis).iter().zip(general.velocity(axis));
@@ -135,5 +163,21 @@ fn rows_carry_momentum_like_the_general_way_in_a_channel() {
         MomentumTransport::DonorCell,
     ] {
         compare(|| tank(|_| 1., true), method, 4);
+    }
+}
+
+#[test]
+fn rows_carry_momentum_like_the_general_way_through_wider_voxels() {
+    let surface = |[x, y, _]: [usize; 3]| match y {
+        0..9 => 1.,
+        9..13 if x < 12 => 1.,
+        _ => 0.,
+    };
+    for method in [
+        MomentumTransport::LimitedLinear,
+        MomentumTransport::DonorCell,
+    ] {
+        compare(|| stretched(tank(|_| 1., true)), method, 3);
+        compare(|| stretched(tank(surface, false)), method, 3);
     }
 }

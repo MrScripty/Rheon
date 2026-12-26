@@ -2,7 +2,7 @@
 //!
 //! Every value agrees in every bit with [Dual]. A piece of a row that holds
 //! anything unusual, such as an implicit neighbor, is left to it.
-use super::momentum::{Dual, dual_mass};
+use super::momentum::{Dual, dual_mass_of};
 use crate::voxel_material::moving_share;
 use crate::voxel_material::{
     VoxelMaterialError as Error, VoxelMaterialState as State,
@@ -73,7 +73,7 @@ impl Regular {
     }
 }
 
-/// Mass of all controls in a regular run.
+/// Mass of all controls in a regular run, up to the size of each.
 struct Mass {
     old: f64,
     new: f64,
@@ -168,16 +168,28 @@ impl<'a> Row<'a> {
 
     fn mass(&self, next: &State, p: [usize; 3], max_volume_error_m3: f64) -> Mass {
         let state = self.dual.state;
-        let old = dual_mass(state, self.dual.axis, p);
+        let old = dual_mass_of(state, self.dual.axis, p, |_| 1.);
         let materials = state.materials;
         let rho = materials.liquid().density().max(materials.gas().density());
         Mass {
             old,
-            new: dual_mass(next, self.dual.axis, p),
+            new: dual_mass_of(next, self.dual.axis, p, |_| 1.),
             moving: old * moving_share(&[state, next], self.dual.axis, p),
             scale: rho * state.geometry().cell_volume(),
             allowance: rho * max_volume_error_m3,
         }
+    }
+
+    /// Sizes of up to [LANES] controls of a row.
+    fn sizes(&self, [x, j, k]: [usize; 3], count: usize) -> Lanes {
+        let mut out = [1.; LANES];
+        if let Some(stretch) = &self.dual.state.stretch {
+            let d = self.dual.axis.index();
+            for (i, size) in out[..count].iter_mut().enumerate() {
+                *size = stretch.dual(d, [x + i, j, k]);
+            }
+        }
+        out
     }
 
     /// Weights of a run that starts at `p`, where the row starts. Returns the
@@ -208,13 +220,15 @@ impl<'a> Row<'a> {
                     outgoing[i] += (-flow[i]).max(0.);
                 }
             }
+            let sizes = self.sizes([p[0] + first, p[1], p[2]], count);
             let mut found = [0.; LANES];
             let mut error = 0f64;
             for i in 0..count {
-                let change = (mass.new - mass.old) + (outgoing[i] - incoming[i]);
+                let change = sizes[i] * (mass.new - mass.old) + (outgoing[i] - incoming[i]);
                 error = error.max(change.abs());
-                let kept = mass.moving - outgoing[i] + incoming[i];
-                plain &= (outgoing[i] <= 0.5 * mass.moving) & (kept >= f64::MIN_POSITIVE);
+                let moving = sizes[i] * mass.moving;
+                let kept = moving - outgoing[i] + incoming[i];
+                plain &= (outgoing[i] <= 0.5 * moving) & (kept >= f64::MIN_POSITIVE);
                 plain &= (change == 0.) | (change.abs() >= f64::MIN_POSITIVE);
                 found[i] = -kept;
             }

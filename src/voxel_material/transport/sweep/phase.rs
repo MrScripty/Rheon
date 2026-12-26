@@ -183,6 +183,20 @@ struct Rows<'a, 'b> {
 }
 
 impl Rows<'_, '_> {
+    /// Time step divided by the size of a voxel. Everything else about the
+    /// voxel is in units of the lattice.
+    fn step(&self, i: usize) -> f64 {
+        self.dt / self.size(i)
+    }
+
+    fn size(&self, i: usize) -> f64 {
+        // Divided voxels only exist in the core.
+        if self.state.stretch.is_none() || i >= self.graph.n {
+            return 1.;
+        }
+        self.state.size(coordinate(self.state.geometry(), i))
+    }
+
     fn edges(&self, i: usize) -> impl Iterator<Item = Face> + '_ {
         faces(self.state, self.q, self.graph, i)
     }
@@ -297,11 +311,12 @@ impl Rows<'_, '_> {
                 len: 0,
             });
         }
+        let dt = self.step(i);
         let mut outgoing = 0.;
         let mut incoming = 0.;
         let mut amounts = [[0.; 2]; 3];
         for a in self.edges(i) {
-            let amount = self.dt * a.rate;
+            let amount = dt * a.rate;
             amounts[a.axis.index()][usize::from(a.high)] += amount;
             if a.leaves() {
                 outgoing += amount.abs();
@@ -336,7 +351,7 @@ impl Rows<'_, '_> {
         let mut record = |a: Face, trace: f64| {
             traces[row.len] = trace;
             row.len += 1;
-            difference += self.dt * a.rate.abs() * (trace - f);
+            difference += dt * a.rate.abs() * (trace - f);
         };
         let profile = outlet::Profile::fit(self, i, walls);
         let normal = if i < self.graph.n {
@@ -349,7 +364,7 @@ impl Rows<'_, '_> {
                 } else if let Some(value) = opening(a, patch)? {
                     value
                 } else {
-                    plane.trace(a.axis, a.high, self.dt * a.rate.abs() / old)?
+                    plane.trace(a.axis, a.high, dt * a.rate.abs() / old)?
                 };
                 record(a, trace);
             }
@@ -362,7 +377,7 @@ impl Rows<'_, '_> {
                 } else if let Some(value) = opening(a, Some(patch))? {
                     value
                 } else {
-                    plane.trace(a, self.dt * a.rate.abs(), &patch)?
+                    plane.trace(a, dt * a.rate.abs(), &patch)?
                 };
                 record(a, trace);
             }
@@ -384,7 +399,7 @@ impl Rows<'_, '_> {
                 outgoing * phase + bound,
                 out()
                     .zip(&*traces)
-                    .map(|(a, &trace)| (a.axis.index(), self.dt * a.rate.abs(), trace)),
+                    .map(|(a, &trace)| (a.axis.index(), dt * a.rate.abs(), trace)),
             );
             for (a, trace) in out().zip(traces) {
                 *trace = export.trace(a.axis.index(), *trace);
@@ -417,6 +432,7 @@ impl Rows<'_, '_> {
                         continue;
                     }
                     let (v0, _) = self.graph.volumes(self.state, next, i);
+                    let dt = self.step(i);
                     let mut parts = Inventory::new(v0, self.graph.initial(self.state, i));
                     for a in self.edges(i).filter(|a| !a.leaves()) {
                         let value = match a.incoming(self.state)? {
@@ -424,7 +440,7 @@ impl Rows<'_, '_> {
                             Donor::Cell(_) => work.trace(next, a),
                             Donor::Reservoir(b) => b.liquid_fraction,
                         };
-                        parts.add(self.dt * a.rate.abs(), value);
+                        parts.add(dt * a.rate.abs(), value);
                     }
                     let f = parts.fraction(i, 0.)?;
                     let prior = work.get(next, i);
@@ -509,6 +525,7 @@ impl Rows<'_, '_> {
         }
         let mut parts = Inventory::new(v0, self.graph.initial(self.state, i));
         let mut scale = v0 + v1;
+        let dt = self.step(i);
         for a in self.edges(i) {
             let f = if !a.leaves()
                 && let Donor::Reservoir(b) = a.incoming(self.state)?
@@ -517,7 +534,7 @@ impl Rows<'_, '_> {
             } else {
                 work.trace(next, a)
             };
-            let amount = self.dt * a.rate.abs();
+            let amount = dt * a.rate.abs();
             parts.add(if a.leaves() { -amount } else { amount }, f);
             scale += amount;
         }
@@ -533,7 +550,7 @@ impl Rows<'_, '_> {
                 .max((actual[1] - parts.volume[1]).abs()),
         )?;
         let closure = if i < self.graph.n {
-            workspace.residual[i].abs()
+            workspace.residual[i].abs() / self.size(i)
         } else {
             fragment_error
         };
@@ -545,7 +562,7 @@ impl Rows<'_, '_> {
                 budget,
             });
         }
-        Ok(Some((value, difference)))
+        Ok(Some((value, difference * self.size(i))))
     }
 }
 
@@ -617,7 +634,7 @@ impl TransportWorkspace {
         report.open_exchange = self.exchange_from(state, sweep.velocity, sweep.dt, |_| true)?;
         let before = phase_volumes(state, state.liquid_fraction())?;
         report.phase_volumes = phase_volumes(next, next.liquid_fraction())?;
-        let domain = self.grid.cell_volume() * self.grid.cell_len() as f64;
+        let domain = state.domain_volume();
         for (d, initial) in before.into_iter().enumerate() {
             let (net, moved) = net_open_volume(&report.open_exchange, d)?;
             let budget = roundoff(256, domain)?

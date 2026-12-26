@@ -18,7 +18,7 @@ use crate::{
     Axis, CollisionMesh, CutCellGeometry, GridGeometry,
     voxel_material::{
         FluidFragment, ForceTorque, FragmentAperture, FragmentConnection, GasTagReport,
-        MovingTransportReport, RigidWallVelocity,
+        MovingTransportReport, RigidWallVelocity, StretchedGrid,
         flux_tree::FluxTree,
         moving::fragments::{Budget, Fragments, Interval, mean_fraction},
         moving::{Walls, next_pose},
@@ -171,7 +171,11 @@ impl MovingCutTank {
     /// Assemble the bulk viscosity on the first visible GPU. The host adds
     /// the friction of every wall. The device limit covers the pressure and
     /// viscosity arrays together. Failure keeps the current backend.
+    /// Not available with a [StretchedGrid].
     pub fn enable_cuda_viscosity(&mut self, device_limit: usize) -> Result<(), Error> {
+        if self.sim.state.stretch.is_some() {
+            return Err(Error::UnsupportedCutCellPhysics);
+        }
         self.sim.enable_cuda_viscosity(device_limit)
     }
 
@@ -298,6 +302,64 @@ impl MovingCutTank {
             backend,
             |g, limit| CutCellGeometry::from_fragmented_bodies(g, meshes, exterior, limit),
         )
+    }
+
+    /// As [Self::new_with_crossing_bodies] on a grid whose voxels grow towards
+    /// the outer walls. The bodies must stay in its core, three voxels away
+    /// from the wider ones. Along an axis with a crossed wall the core must
+    /// reach that wall.
+    ///
+    /// `initial` holds one fraction per voxel. [Self::state] describes the
+    /// lattice, so take positions and volumes from [StretchedGrid]. The
+    /// positions in the callback of [Self::initialize_body_velocities] are
+    /// indices and hold as they are. Gas labels and friction on the GPU are not
+    /// available. All other features and limits are the same.
+    pub fn new_stretched(
+        grid: &StretchedGrid,
+        materials: MaterialPair,
+        initial: &[f64],
+        config: VoxelMaterialConfig,
+        physics: VoxelMaterialPhysics<'_>,
+        backend: PressureBackend,
+        bodies: CrossingBodies<'_>,
+    ) -> Result<Self, Error> {
+        let mut tank = Self::new_with_crossing_bodies(
+            grid.lattice().clone(),
+            materials,
+            initial,
+            config,
+            physics,
+            backend,
+            bodies,
+        )?;
+        let stretch = grid.stretch();
+        let sim = &mut tank.sim;
+        let cut = sim
+            .state
+            .cut_cell_geometry()
+            .ok_or(Error::GeometryMismatch)?;
+        if !stretch.holds(cut) {
+            return Err(Error::MovingGeometry(
+                crate::CutCellError::ExteriorClearance,
+            ));
+        }
+        let before = sim.projection.allocated_bytes();
+        let limit = config.memory_limit - (sim.allocated_bytes - before);
+        sim.projection
+            .set_layer_widths([0, 1, 2].map(|d| stretch.widths(d)), limit)?;
+        sim.allocated_bytes += sim.projection.allocated_bytes();
+        sim.allocated_bytes -= before;
+        sim.state.stretch = Some(stretch.clone());
+        sim.candidate.stretch = Some(stretch);
+        sim.reference_volumes = super::phase_volumes(&sim.state, sim.state.liquid_fraction())?;
+        // Velocities that match an inlet around divided voxels came from the
+        // lattice.
+        if physics.open_boundaries.has_velocity_inlet() {
+            let fixed = [RigidWallVelocity::STATIONARY; crate::cut_cell::MAX_CUT_BODIES];
+            let count = bodies.meshes.len();
+            tank.initialize_body_velocities(&fixed[..count], |_, _| 0.)?;
+        }
+        Ok(tank)
     }
 
     fn with_fragments(
@@ -511,7 +573,7 @@ impl MovingCutTank {
         }
         impose_inlets(trial);
         if let Some(initial) = self.fragments.as_ref()
-            && !initial.geometry.cells().is_empty()
+            && (!initial.geometry.cells().is_empty() || trial.stretch.is_some())
         {
             trial
                 .liquid_fraction
@@ -731,6 +793,11 @@ impl MovingCutTank {
         let limit = sim.config.memory_limit;
         let next =
             next_pose(&start, wall, dt, limit - used).map_err(|err| aggregate(err, used, limit))?;
+        if sim.state.stretch.as_ref().is_some_and(|s| !s.holds(&next)) {
+            return Err(Error::MovingGeometry(
+                crate::CutCellError::ExteriorClearance,
+            ));
+        }
         let additional = if std::ptr::eq(start.fluid_volumes(), next.fluid_volumes()) {
             0
         } else {
@@ -764,6 +831,7 @@ impl MovingCutTank {
             }
         }
         sim.candidate.set_cut_pose(&next);
+        let stretched = sim.state.stretch.is_some();
         let accepted = attempt(
             sim,
             &next,
@@ -772,7 +840,7 @@ impl MovingCutTank {
             memory.used,
             interval
                 .as_mut()
-                .filter(|parts| parts.active() || free.is_some()),
+                .filter(|parts| parts.active() || free.is_some() || stretched),
             free,
             &mut cancelled,
         );
@@ -975,8 +1043,7 @@ fn attempt(
     let mut reference = sim.reference_volumes;
     let mut budgets = sim.accumulated_budgets;
     let mut cumulative_phase_errors_m3 = [0.; 2];
-    let grid = sim.state.geometry();
-    let volume = grid.cell_volume() * grid.cell_len() as f64;
+    let volume = sim.state.domain_volume();
     for d in 0..2 {
         let (net, moved) = net_open_volume(&transport.open_exchange, d)?;
         reference[d] = checked(reference[d] + net)?;

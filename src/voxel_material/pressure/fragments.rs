@@ -47,7 +47,7 @@ use super::{
     rigid::WallTerm,
     swept::{Openings, Sweep},
 };
-use crate::voxel_material::{check_limit, checked, divide, multiply, sum};
+use crate::voxel_material::{check_limit, checked, coordinate, divide, multiply, sum};
 use crate::{OperatorError, PressureError, PressureOperator};
 use coupling::{Coupling, FreeWall, PartColumns, difference};
 use graph::Graph;
@@ -381,8 +381,9 @@ impl MaterialProjectionWorkspace {
                 &mut cancel,
             )?;
             let mut peak = 0f64;
-            for (&q, &volume) in self.divergence.iter().zip(old.fluid_volumes()) {
+            for (i, (&q, &volume)) in self.divergence.iter().zip(old.fluid_volumes()).enumerate() {
                 if volume > 0. {
+                    let volume = volume * state.size(coordinate(&self.grid, i));
                     peak = peak.max(divide(q.abs(), volume)?);
                 } else if q != 0. {
                     return Err(Error::GeometryMismatch);
@@ -428,6 +429,7 @@ impl MaterialProjectionWorkspace {
         if cancel() {
             return Err(Error::Cancelled);
         }
+        state.unscale(velocity);
         Ok(FragmentProjection {
             base: SweepProjection {
                 rates,
