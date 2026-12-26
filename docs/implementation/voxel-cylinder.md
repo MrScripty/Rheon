@@ -13,6 +13,15 @@ The arguments are voxels per diameter (6 to 48), the momentum transport (`donor`
 or `limited`) and the simulated time. The diameter, speed and density are 1. An
 extra `cuda` moves the pressure iterations to the GPU.
 
+A fourth number sets the width of the stream in diameters (12 by default, a
+multiple of 6). Its length is a third more. A fifth one lets the voxels
+[grow](voxel-stretched-grid.md) by this ratio per layer outside of a core of 8 × 4
+diameters:
+
+```sh
+cargo run --release --features parallel --example voxel_cylinder -- 12 limited 60 60 1.1
+```
+
 ## Momentum transport
 
 `MovingCutTank` carries momentum with the speed of the voxel that the fluid
@@ -51,16 +60,36 @@ and [2](https://arxiv.org/pdf/1804.01274).
   value and the vortices shed 12% too slowly.
 - The limited method doubles the lift and brings it and the Strouhal number to
   the upper end of the published range or 1% above it.
-- The drag hardly depends on the method. It is 16% to 20% too high in both.
+- The drag hardly depends on the method. It is 16% to 20% too high in both, mostly
+  because this stream is only 12 diameters wide. See below.
 - With the friction before the [current wall rule](voxel-pipe.md#friction-at-a-wall)
   the limited method gave a drag of 1.530, a lift of 0.198 and a Strouhal number
   of 0.173.
 
-The setups differ. Here the stream is 12 diameters wide with slip walls and
-starts 5 diameters ahead of the cylinder. Both usually raise the drag and the
-Strouhal number. No run with a wider tank or a finer grid has confirmed how much
-of the difference this explains, so these numbers show the effect of the method
-and do not validate the drag. The close lift may be partly luck for the same reason.
+### Width of the stream
+
+Slip walls close to the cylinder speed up the flow around it. All runs use the
+limited method and 60 seconds unless noted:
+
+| Width | Voxels per diameter | Voxels | Drag | Lift, rms | Strouhal number |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 12 | 12, all equal | 110,592 | 1.607 | 0.251 | 0.169 |
+| 24 | 12, all equal | 442,368 | 1.502 | 0.243 | 0.161 |
+| 24 | 12, growing by 1.1 | 60,800 | 1.501 | 0.243 | 0.161 |
+| 60 | 12, growing by 1.1 | 84,424 | 1.449 | 0.233 | 0.157 |
+| 60 | 24, growing by 1.1, 40 s | 209,024 | 1.401 | 0.265 | 0.162 |
+| | Published | | 1.34 to 1.38 | 0.23 to 0.25 | 0.165 to 0.167 |
+
+- Most of the excess drag at a width of 12 comes from the walls. From 12 to 60
+  diameters it falls by 0.16.
+- With 24 voxels per diameter in the wide stream the drag is 2% above the
+  published range. The lift is 6% above it and the Strouhal number 2% below.
+- The last run covers 40 seconds and its values are those of the two periods
+  after 20 seconds. In the run with 12 voxels the same part has 0.3% more drag
+  and 2% more lift than the later periods.
+- Growing voxels change the drag and the lift by less than 0.3% at a width of 24.
+  Equal voxels would take 2.8 million voxels at a width of 60 with 12 per
+  diameter.
 
 ## Other cases
 

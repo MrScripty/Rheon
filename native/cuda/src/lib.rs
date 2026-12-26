@@ -45,12 +45,13 @@ unsafe extern "C" {
         integers: *const *const i32,
         reals: *const *const f64,
     ) -> i32;
-    fn rheon_cuda_pcg_create(
-        nx: i32,
-        ny: i32,
-        count: i32,
-        multigrid: i32,
-        output: *mut *mut c_void,
+    fn rheon_cuda_pcg_create(nx: i32, ny: i32, count: i32, output: *mut *mut c_void) -> i32;
+    fn rheon_cuda_pcg_levels(
+        owner: *mut c_void,
+        levels: i32,
+        counts: *const i32,
+        first: *const i32,
+        length: usize,
     ) -> i32;
     fn rheon_cuda_pcg_destroy(owner: *mut c_void);
     fn rheon_cuda_pcg_start(
@@ -110,12 +111,16 @@ fn status(operation: &'static str, code: i32) -> Result<(), Error> {
 pub struct Workspace {
     native: NonNull<c_void>,
     count: usize,
+    counts: [usize; 3],
     multigrid: bool,
 }
 
 const MAX_GRID_AXIS: usize = 1000;
+/// Levels below the finest one, as in multigrid.cuh.
+const MAX_COARSE_LEVELS: usize = 24;
 /// The two five-field fine allocations use 80 bytes per cell. The multigrid
 /// hierarchy adds eight fields per coarse cell through the last 2³ level.
+/// Levels that keep some layers single need more, see [Workspace::set_levels].
 pub const MAX_CELLS: usize = MAX_GRID_AXIS.pow(3);
 // Kernels index cells and one face component with signed 32-bit integers.
 // Field offsets within a shared allocation use size_t.
@@ -136,14 +141,69 @@ impl Workspace {
         if counts.iter().any(|&n| !(4..=MAX_GRID_AXIS).contains(&n)) {
             return Err(Error::InvalidInput);
         }
-        Self::create(counts, true)
+        let mut workspace = Self::create(counts, true)?;
+        let mut levels = Vec::new();
+        let mut counts = counts;
+        while counts.iter().any(|&n| n > 2) {
+            levels.push(counts.map(|n| {
+                let pairs = (0..n as u32).step_by(2);
+                pairs.chain([n as u32]).collect::<Vec<_>>()
+            }));
+            counts = counts.map(|n| n.div_ceil(2));
+        }
+        workspace.set_levels(&levels)?;
+        Ok(workspace)
+    }
+
+    /// Replace the coarser levels of multigrid. Each level lists, for every
+    /// axis, the first finer layer of each layer, and the end. A layer holds
+    /// one or two finer ones. The last level has at most two layers per axis.
+    pub fn set_levels(&mut self, levels: &[[Vec<u32>; 3]]) -> Result<(), Error> {
+        if !self.multigrid || levels.is_empty() || levels.len() > MAX_COARSE_LEVELS {
+            return Err(Error::InvalidInput);
+        }
+        let mut finer = self.counts;
+        let mut counts = Vec::with_capacity(3 * levels.len());
+        let mut entries = Vec::new();
+        for level in levels {
+            for (first, finer) in level.iter().zip(&mut finer) {
+                let ends = first.first() == Some(&0) && first.last() == Some(&(*finer as u32));
+                let pairs = first
+                    .windows(2)
+                    .all(|w| matches!(w[1].checked_sub(w[0]), Some(1 | 2)));
+                if first.len() < 2 || !ends || !pairs {
+                    return Err(Error::InvalidInput);
+                }
+                *finer = first.len() - 1;
+                counts.push(*finer as i32);
+                entries.extend(first.iter().map(|&i| i as i32));
+            }
+        }
+        if finer.iter().any(|&n| n > 2) {
+            return Err(Error::InvalidInput);
+        }
+        // SAFETY: Native reads three counts per level, and for each of them
+        // one entry more than its value. The loop above wrote exactly these.
+        // Every layer lies within the finer level, so all indices that the
+        // kernels derive are in range. The native side copies both arrays
+        // and drains its stream before it returns.
+        status("create pressure levels", unsafe {
+            rheon_cuda_pcg_levels(
+                self.native.as_ptr(),
+                levels.len() as i32,
+                counts.as_ptr(),
+                entries.as_ptr(),
+                entries.len(),
+            )
+        })
     }
 
     pub fn is_multigrid(&self) -> bool {
         self.multigrid
     }
 
-    fn create([nx, ny, nz]: [usize; 3], multigrid: bool) -> Result<Self, Error> {
+    fn create(counts: [usize; 3], multigrid: bool) -> Result<Self, Error> {
+        let [nx, ny, nz] = counts;
         let count = nx
             .checked_mul(ny)
             .and_then(|plane| plane.checked_mul(nz))
@@ -156,15 +216,15 @@ impl Workspace {
         let native_count = i32::try_from(count).map_err(|_| Error::InvalidInput)?;
         let mut native = std::ptr::null_mut();
         // SAFETY: Each dimension is positive, nx*ny divides count, and the
-        // bound above covers the fine allocations and signed cell indices. For
-        // multigrid, 4..=1000 also bounds the depth to ten levels in total.
+        // bound above covers the fine allocations and signed cell indices.
         // Native writes a single pointer to this uniquely borrowed stack slot.
         status("initialize pressure device", unsafe {
-            rheon_cuda_pcg_create(nx, ny, native_count, i32::from(multigrid), &mut native)
+            rheon_cuda_pcg_create(nx, ny, native_count, &mut native)
         })?;
         Ok(Self {
             native: NonNull::new(native).ok_or(Error::InvalidInput)?,
             count,
+            counts,
             multigrid,
         })
     }

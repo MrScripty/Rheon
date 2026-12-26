@@ -9,10 +9,13 @@ dimensional.
 cargo run --release --features parallel --example voxel_wing -- 32 8 12
 ```
 
-The arguments are voxels per chord (16 to 128), the angle of attack in degrees
+The arguments are voxels per chord (16 to 256, even), the angle of attack in degrees
 and the simulated time. Chord, speed and density are 1. The stream is 7 chords
 long and 6 chords wide, with slip walls. The wing is 2.5 chords from the inlet.
-An extra `cuda` moves the pressure iterations to the GPU. The example uses
+An extra `cuda` moves the pressure iterations to the GPU. A fourth number sets the
+width and length of the stream in chords, with the wing in its middle. The voxels
+then [grow](voxel-stretched-grid.md) by 1.1 per layer outside of a core of 2 × 1
+chords. The example uses
 [limited momentum transport](voxel-cylinder.md#momentum-transport).
 
 ## Results
@@ -77,7 +80,9 @@ The nose has a radius of 1.6% of the chord, which is half a voxel at 32 voxels
 per chord. The grid cannot resolve the flow around it. From 32 to 64 voxels the
 drag falls slowly. It also changes by 5% when the wing moves by half a voxel
 relative to the grid. A usable drag needs smaller voxels at the nose, which calls
-for local refinement around moving and cut bodies. That does not exist yet.
+for local refinement around moving and cut bodies. [Growing
+voxels](voxel-stretched-grid.md) make a finer core affordable, but the core itself
+has a single voxel size.
 
 Two changes to the transport next to the wall changed the drag by 0.1% or less,
 so they are not part of the solver. One applied the limited method in more voxels.

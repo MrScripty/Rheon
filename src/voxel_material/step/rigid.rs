@@ -343,6 +343,12 @@ impl MovingCutTank {
                 crate::CutCellError::ExteriorClearance,
             ));
         }
+        let before = sim.projection.allocated_bytes();
+        let limit = config.memory_limit - (sim.allocated_bytes - before);
+        sim.projection
+            .set_layer_widths([0, 1, 2].map(|d| stretch.widths(d)), limit)?;
+        sim.allocated_bytes += sim.projection.allocated_bytes();
+        sim.allocated_bytes -= before;
         sim.state.stretch = Some(stretch.clone());
         sim.candidate.stretch = Some(stretch);
         sim.reference_volumes = super::phase_volumes(&sim.state, sim.state.liquid_fraction())?;

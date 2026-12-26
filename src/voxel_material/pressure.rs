@@ -452,6 +452,24 @@ impl MaterialProjectionWorkspace {
             allocated_bytes,
         })
     }
+    /// Adapt the coarser levels of multigrid to layers of different widths.
+    pub(super) fn set_layer_widths(
+        &mut self,
+        widths: [&[f64]; 3],
+        limit: usize,
+    ) -> Result<(), VoxelMaterialError> {
+        let others = self.allocated_bytes - self.pressure.allocated_bytes();
+        let limit = limit.saturating_sub(others);
+        match &mut self.pressure {
+            PressureSolver::Cpu(workspace) => workspace.set_layer_widths(widths, limit)?,
+            PressureSolver::Channel(_) => {}
+            #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+            PressureSolver::Cuda(workspace, _) => workspace.set_layer_widths(widths)?,
+        }
+        self.allocated_bytes = others + self.pressure.allocated_bytes();
+        Ok(())
+    }
+
     pub fn allocated_bytes(&self) -> usize {
         self.allocated_bytes
     }

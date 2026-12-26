@@ -63,6 +63,20 @@ impl CudaPressure {
         self.allocated_bytes
     }
 
+    /// See [crate::pressure::PressureWorkspace::set_layer_widths].
+    pub(super) fn set_layer_widths(
+        &mut self,
+        widths: [&[f64]; 3],
+    ) -> Result<(), VoxelMaterialError> {
+        if self.device.is_multigrid() {
+            let levels = crate::pressure::pair_layers(widths.map(<[f64]>::to_vec));
+            self.device
+                .set_levels(&levels)
+                .map_err(|e| VoxelMaterialError::CudaPressureUnavailable(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     /// See [crate::pressure::PressureWorkspace::start_from].
     pub(super) fn start_from(&mut self, earlier: &[f64]) {
         if self.device.is_multigrid() {

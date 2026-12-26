@@ -269,6 +269,34 @@ fn cuda_multigrid_rejects_a_reference_outside_the_device_vectors() {
     ));
 }
 
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn cuda_multigrid_checks_the_layers_of_its_levels() {
+    use rheon_cuda::{Error, Workspace};
+    let mut workspace = Workspace::with_multigrid([5, 4, 4]).unwrap();
+    let four = || vec![0, 2, 4];
+    let last = || [vec![0, 1, 3], vec![0, 2], vec![0, 1, 2]];
+    let good = [[vec![0, 1, 3, 5], four(), four()], last()];
+    workspace.set_levels(&good).unwrap();
+    for first in [
+        vec![],
+        vec![0],
+        vec![0, 3, 5],
+        vec![0, 2, 2, 5],
+        vec![0, 2, 1, 5],
+        vec![1, 3, 5],
+        vec![0, 2, 4],
+        vec![0, 2, 4, 6],
+    ] {
+        let bad = [[first, four(), four()], last()];
+        assert_eq!(workspace.set_levels(&bad), Err(Error::InvalidInput));
+    }
+    // The last level must be small.
+    assert_eq!(workspace.set_levels(&good[..1]), Err(Error::InvalidInput));
+    assert_eq!(workspace.set_levels(&[]), Err(Error::InvalidInput));
+}
+
 #[test]
 fn cancellation_inside_cpu_pressure_is_a_cancelled_step() {
     check_cancel_inside_pressure(PressureBackend::Cpu);

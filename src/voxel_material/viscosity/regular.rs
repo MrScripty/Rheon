@@ -84,13 +84,13 @@ fn bounds<const N: usize>(
 /// Add the share of one strain to a piece of a row. Returns false if a value
 /// leaves the range in which plain arithmetic matches the general rules.
 #[inline(always)]
-fn collect<const N: usize>(
+fn collect<const N: usize, const L: usize>(
     link: &Link<N>,
-    speeds: [&[f64; LANES]; N],
+    speeds: [&[f64; L]; N],
     count: usize,
-    force: &mut [f64; LANES],
-    squares: &mut [f64; LANES],
-    scales: &mut [f64; LANES],
+    force: &mut [f64; L],
+    squares: &mut [f64; L],
+    scales: &mut [f64; L],
 ) -> bool {
     let mut odd = false;
     let coefficients = link.terms.map(|t| t.2);
@@ -146,12 +146,15 @@ impl Shared {
             return Ok(out);
         }
         let stretch = state.stretch.as_deref();
+        // All voxels around a run are full of the same fluid. The factor keeps
+        // the bounds above those with exact masses.
+        let unit = checked(state.materials.density(fraction))? * grid.cell_volume();
         let mass_at = |axis: usize, face: [usize; 3]| match stretch {
             // Faces on an end are fixed.
-            Some(_) if (1..counts[axis]).contains(&face[axis]) => {
-                face_mass(state, state.liquid_fraction(), Axis::ALL[axis], face)
+            Some(s) if (1..counts[axis]).contains(&face[axis]) => {
+                unit * s.dual(axis, face) * (1. - 16. * f64::EPSILON)
             }
-            _ => Ok(mass),
+            _ => mass,
         };
         // The voxel below the face holds it as its second sample.
         for (link, own) in out.normal.iter_mut().zip([1, 0]) {
@@ -174,7 +177,7 @@ impl Shared {
                 shares: if fixed == [false; 2] { 1. } else { 2. },
                 volume,
             };
-            let masses = [mass_at(d, cell)?, mass_at(d, above)?];
+            let masses = [mass_at(d, cell), mass_at(d, above)];
             let limits = bounds(weight, [-a, a], masses, fixed)?;
             out.bound = upper(out.bound + limits[own])?;
         }
@@ -204,10 +207,10 @@ impl Shared {
                 below_a[b] -= 1;
                 below_b[a] -= 1;
                 let masses = [
-                    mass_at(a, below_a)?,
-                    mass_at(a, at)?,
-                    mass_at(b, below_b)?,
-                    mass_at(b, at)?,
+                    mass_at(a, below_a),
+                    mass_at(a, at),
+                    mass_at(b, below_b),
+                    mass_at(b, at),
                 ];
                 let limits = bounds(weight, [-ca, ca, -cb, cb], masses, [false; 4])?;
                 // Offset of the edge from this face, in the faces of each axis.
@@ -276,15 +279,20 @@ impl Rows<'_> {
             return Ok(());
         }
         bound.fill(shared.bound);
+        if force.len() == 1 {
+            // Every wider layer is a run of its own.
+            return self.piece::<1>(&shared, p, force, part);
+        }
         for (k, force) in force.chunks_mut(LANES).enumerate() {
             let mut q = p;
             q[0] += k * LANES;
-            self.piece(&shared, q, force, part)?;
+            self.piece::<LANES>(&shared, q, force, part)?;
         }
         Ok(())
     }
 
-    fn piece(
+    /// Collect up to `L` faces of a run.
+    fn piece<const L: usize>(
         &self,
         shared: &Shared,
         p: [usize; 3],
@@ -296,13 +304,13 @@ impl Rows<'_> {
         let base = [0, 1, 2].map(|a| grid.face_unchecked(Axis::ALL[a], p) as isize);
         let load = |(a, offset, _): (usize, isize, f64)| {
             let first = (base[a] + offset) as usize;
-            let mut out = [0.; LANES];
+            let mut out = [0.; L];
             out[..count].copy_from_slice(&self.state.velocity[a][first..first + count]);
             out
         };
-        let mut sum = [0.; LANES];
-        let mut squares = [[0.; LANES]; 2];
-        let mut scales = [[0.; LANES]; 2];
+        let mut sum = [0.; L];
+        let mut squares = [[0.; L]; 2];
+        let mut scales = [[0.; L]; 2];
         let mut plain = true;
         for link in &shared.normal {
             let u = link.terms.map(load);
@@ -327,7 +335,7 @@ impl Rows<'_> {
             let loss: f64 = squares[..count].iter().sum();
             let scale: f64 = scales[..count].iter().sum();
             part.dissipation = checked(part.dissipation + share * loss)?;
-            // Covers the rounding of about 2 * LANES operations.
+            // Covers the rounding of about 2 * L operations.
             let scale = share * scale * (1. + 512. * f64::EPSILON);
             part.work_scale = upper(part.work_scale + scale)?;
         }

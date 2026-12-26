@@ -1,10 +1,11 @@
 //! Lift and drag of a NACA 0012 aerofoil at a Reynolds number of 500.
 //! Run with `cargo run --release --features parallel --example voxel_wing -- 32 8 12`.
 use rheon::{
-    CollisionMesh, GridGeometry, MeshPolicy, PressureSettings,
+    CollisionMesh, MeshPolicy, PressureSettings,
     voxel_material::{
         CrossingBodies, Inflow, MaterialPair, MaterialProperties, MomentumTransport, MovingCutTank,
-        OpenFace, PressureBackend, RigidWallVelocity, VoxelMaterialConfig, VoxelMaterialPhysics,
+        OpenFace, PressureBackend, RigidWallVelocity, StretchedGrid, VoxelMaterialConfig,
+        VoxelMaterialPhysics,
     },
 };
 use std::{error::Error, f64::consts::PI, time::Instant};
@@ -16,6 +17,11 @@ const LAYERS: u32 = 4;
 /// Position of the quarter chord, about which the wing is pitched.
 const PIVOT: [f64; 2] = [2.5, 3.];
 const REYNOLDS: f64 = 500.;
+
+/// Equal voxels surround the wing in a wide stream.
+const CORE: [[f64; 2]; 2] = [[2., 4.], [2.5, 3.5]];
+/// Ratio between the widths of neighboring layers outside of the core.
+const GROWTH: f64 = 1.1;
 
 /// Half of the thickness at a distance from the nose, with a sharp tail.
 fn half_thickness(x: f64) -> f64 {
@@ -67,22 +73,41 @@ fn main() -> Result<(), Box<dyn Error>> {
         [args @ .., last] if last == "cuda" => (args, PressureBackend::CudaMultigrid),
         args => (args, PressureBackend::Multigrid),
     };
+    let (args, wide) = match args {
+        [args @ .., width] if args.len() == 3 => (args, Some(width.parse::<f64>()?)),
+        args => (args, None),
+    };
     let [cells, degrees, seconds] = args else {
-        return Err("expected cells per chord, angle of attack, seconds and [cuda]".into());
+        return Err(
+            "expected cells per chord, angle of attack, seconds, [chords] and [cuda]".into(),
+        );
     };
     let n = cells.parse::<u32>()?;
     let degrees = degrees.parse::<f64>()?;
     let end = seconds.parse::<f64>()?;
-    if !(16..=128).contains(&n)
+    if !(16..=256).contains(&n)
+        || n % 2 != 0
+        || !wide.is_none_or(|w| (6. ..=200.).contains(&w))
         || !(-20. ..=20.).contains(&degrees)
         || !(1. ..=1000.).contains(&end)
     {
-        return Err("choose 16 to 128 cells per chord, -20 to 20 degrees and 1 to 1000 s".into());
+        return Err("choose an even 16 to 256 cells per chord, -20 to 20 degrees, 1 to 1000 s and 6 to 200 chords".into());
     }
     let h = 1. / f64::from(n);
     let depth = f64::from(LAYERS) * h;
-    let counts = [LENGTH, WIDTH, depth].map(|length| (length * f64::from(n)).round() as u64);
-    let grid = GridGeometry::new(counts, [h; 3], [0.; 3])?;
+    let across = [0., depth];
+    let domain = match wide {
+        None => [[0., LENGTH], [0., WIDTH], across],
+        Some(w) => {
+            let side = |at: f64| [at - 0.5 * w, at + 0.5 * w];
+            [side(PIVOT[0]), side(PIVOT[1]), across]
+        }
+    };
+    let core = match wide {
+        None => domain,
+        Some(_) => [CORE[0], CORE[1], across],
+    };
+    let grid = StretchedGrid::new(h, core, domain, GROWTH)?;
     let mesh = wing(48, degrees, depth)?;
     let inflow = Inflow {
         liquid_fraction: 1.,
@@ -100,8 +125,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }),
     ];
     let fluid = MaterialProperties::new(1., 1. / REYNOLDS)?;
-    let mut tank = MovingCutTank::new_with_crossing_bodies(
-        grid.clone(),
+    let mut tank = MovingCutTank::new_stretched(
+        &grid,
         MaterialPair::new(fluid, fluid),
         &vec![1.; grid.cell_len()],
         VoxelMaterialConfig {

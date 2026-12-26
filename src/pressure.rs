@@ -1,6 +1,8 @@
 mod multigrid;
 use crate::{GridGeometry, OperatorError, PressureOperator};
 use multigrid::Multigrid;
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use multigrid::pair_layers;
 use std::fmt;
 
 /// Preserved pressure approaches. Both use the same operator, gauge, residual
@@ -590,6 +592,27 @@ impl PressureWorkspace {
         workspace.multigrid = Some(hierarchy);
         workspace.allocated_bytes = required;
         Ok(workspace)
+    }
+
+    /// Rebuild the multigrid levels for layers of different widths.
+    pub(crate) fn set_layer_widths(
+        &mut self,
+        widths: [&[f64]; 3],
+        limit: usize,
+    ) -> Result<(), PressureError> {
+        if let Some(hierarchy) = &mut self.multigrid {
+            let next = Multigrid::with_layers(widths.map(<[f64]>::to_vec))?;
+            let required = self.allocated_bytes - hierarchy.allocated_bytes()?;
+            let required = required
+                .checked_add(next.allocated_bytes()?)
+                .ok_or(PressureError::AllocationFailed)?;
+            if required > limit {
+                return Err(PressureError::BufferLimit { required, limit });
+            }
+            *hierarchy = next;
+            self.allocated_bytes = required;
+        }
+        Ok(())
     }
 
     pub fn allocated_bytes(&self) -> usize {
