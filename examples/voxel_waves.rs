@@ -204,12 +204,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let [a, b, c] = gauges.map(|i| 1e3 * (height[i] - DEPTH));
         println!(
             "{:.5},{:.3e},{},{:.3},{:.3},{a:.3},{b:.3},{c:.3},{}",
-            r.time,
-            r.dt,
-            r.retries,
-            r.endpoint_courant,
-            force,
-            r.projection.pressure.iterations
+            r.time, r.dt, r.retries, r.endpoint_courant, force, r.projection.pressure.iterations
         );
     }
     let elapsed = start.elapsed().as_secs_f64();
