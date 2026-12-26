@@ -2,7 +2,7 @@
 //!
 //! Every value agrees in every bit with [Dual]. A piece of a row that holds
 //! anything unusual, such as an implicit neighbor, is left to it.
-use super::momentum::{Dual, dual_mass_of};
+use super::momentum::{Dual, dual_mass_of, similar};
 use crate::voxel_material::moving_share;
 use crate::voxel_material::{
     VoxelMaterialError as Error, VoxelMaterialState as State,
@@ -13,6 +13,8 @@ use crate::{Axis, CutCellGeometry};
 
 pub(super) const LANES: usize = 64;
 pub(super) type Lanes = [f64; LANES];
+/// Mass that marks a missing neighbor.
+const NONE: f64 = f64::NEG_INFINITY;
 
 /// Faces that are regular in both states of a step.
 pub(super) struct Regular {
@@ -277,8 +279,7 @@ impl<'a> Row<'a> {
                     let mass = sample(weights, offset).map(|w| -w);
                     (sample(initial, offset), mass)
                 } else {
-                    // Without mass the slope is zero.
-                    ([0.; LANES], [0.; LANES])
+                    ([0.; LANES], [NONE; LANES])
                 }
             };
             let (beyond, beyond_mass) = far(side.beyond, 2 * side.step);
@@ -294,14 +295,15 @@ impl<'a> Row<'a> {
                 let ahead_mass = pick(own[i], next_mass[i]);
                 let back = donor - pick(beyond[i], behind[i]);
                 let back_mass = pick(beyond_mass[i], behind_mass[i]);
-                let similar =
-                    |m: f64| (m > 0.5 * donor_mass) & (m < 2. * donor_mass) & (donor_mass > 0.);
                 let slope = (0.25 * (back + ahead).abs())
                     .min(back.abs())
                     .min(ahead.abs());
                 let kept = (1. - flow[i].abs() / donor_mass).max(0.);
                 let half = (slope * kept).copysign(ahead);
-                let sloped = similar(back_mass) & similar(ahead_mass) & (back * ahead > 0.);
+                let sloped = (donor_mass > 0.) & (back * ahead > 0.) & (back_mass != NONE);
+                // The general way compares the densities of unequal masses.
+                let same = |m: f64| (m == 0.) | similar(m, donor_mass);
+                plain &= !sloped | (flow[i] == 0.) | (same(back_mass) & same(ahead_mass));
                 let half = if sloped { half } else { 0. };
                 let gain = flow[i] * if enters { donor + half - u[i] } else { half };
                 delta[i] += if flow[i] != 0. { gain } else { 0. };

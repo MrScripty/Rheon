@@ -6,11 +6,12 @@ draws in new water behind it. The force on it follows from the pressure that
 the jet behind the slit loses.
 
 ```sh
-cargo run --release --features parallel --example voxel_piston -- 320 0.5
+cargo run --release --features parallel --example voxel_piston -- 320 0.5 limited
 ```
 
-The arguments are voxels per metre (a multiple of 160 from 160 to 960) and the
-open part of the plate (0.4, 0.5, 0.6 or 0.7). An extra `cuda` moves the
+The arguments are voxels per metre (a multiple of 160 from 160 to 960), the open
+part of the plate (0.4, 0.5, 0.6 or 0.7) and the [momentum
+transport](voxel-cylinder.md#momentum-transport) (`donor` or `limited`). An extra `cuda` moves the
 pressure iterations to the GPU. Each line of output holds the force at one
 step. The summary compares the average of the last second with theory.
 
@@ -48,15 +49,21 @@ in a duct, free-streamline theory (von Mises) gives
 σ = 0.4 to 0.687 at 0.7. The table shows the force on the piston over ½ρU²
 times its area.
 
-| Open part | Theory | 160 voxels/m | 320 voxels/m |
-| ---: | ---: | ---: | ---: |
-| 0.4 | 8.773 | 8.247 (-6%) | 8.478 (-3%) |
-| 0.5 | 4.434 | 4.345 (-2%) | 4.464 (+1%) |
-| 0.6 | 2.303 | 2.128 (-8%) | 2.189 (-5%) |
-| 0.7 | 1.165 | 1.043 (-10%) | 1.095 (-6%) |
+| Open part | Theory | Donor, 160 voxels/m | Limited, 160 | Donor, 320 | Limited, 320 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.4 | 8.773 | 8.238 (-6%) | 8.506 (-3%) | 8.478 (-3%) | 8.604 (-2%) |
+| 0.5 | 4.434 | 4.340 (-2%) | 4.595 (+4%) | 4.464 (+1%) | 4.515 (+2%) |
+| 0.6 | 2.303 | 2.127 (-8%) | 2.259 (-2%) | 2.189 (-5%) | 2.173 (-6%) |
+| 0.7 | 1.165 | 1.044 (-10%) | 1.098 (-6%) | 1.095 (-6%) | 1.020 (-12%) |
 
-These runs predate the current [wall friction](voxel-pipe.md#friction-at-a-wall).
-It changes the force at 0.5 and 320 voxels per metre from 4.464 to 4.447.
+The runs with `donor` at 320 voxels per metre predate the current [wall
+friction](voxel-pipe.md#friction-at-a-wall). It changes the force at 0.5 from 4.464
+to 4.447.
+
+The limited method is not always closer. At wide openings and 320 voxels per metre
+it is further from theory, and the force falls on the finer grid. The loss depends
+strongly on how far the jet contracts. A contraction that is 3% too weak lowers the
+force at 0.7 by 13%.
 
 The half duct is 8 voxels high at 160 voxels per metre and 16 at 320. The
 plate of 2 mm is thinner than a voxel in both.
