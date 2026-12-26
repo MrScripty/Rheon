@@ -179,8 +179,10 @@ too low up to 48 compared with 128 voxels/m, where it still changes.
   for a very light body in a viscous fluid.
 - Body and water together do not keep their momentum exactly, as the table
   above shows. The error shrinks on finer grids, but slowly and not at every
-  refinement. The rest comes from both pressure solves. They use the open area
-  of a face, but transport uses the volume beside it.
+  refinement. The cause is not known. Both pressure solves use the open area
+  of a face, but transport uses the volume beside it where that is smaller.
+  Using the open area in transport as well did not help. The body at a steady
+  speed then missed 6.5% instead of 4.6% at 48 voxels.
 - No contact. Bodies keep at least one full voxel between them and to the walls.
   A step that would bring them closer fails.
 - With several bodies in the tank, no body shifts away from a grid plane. Such a

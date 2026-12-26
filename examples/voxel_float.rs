@@ -63,6 +63,31 @@ fn block(lo: [f64; 3], hi: [f64; 3]) -> Result<CollisionMesh, Box<dyn Error>> {
     Ok(CollisionMesh::new(vertices, faces, policy)?)
 }
 
+/// Swing from peak to peak at the period of the waves, and the drift per second,
+/// in the two periods after `from`.
+fn swing(path: &[[f64; 4]], column: usize, from: f64) -> [f64; 2] {
+    // Integral of the values times `weight` over the periods `first..last`.
+    let integral = |first: f64, last: f64, weight: &dyn Fn(f64) -> f64| {
+        let [low, high] = [first, last].map(|n| from + n * PERIOD);
+        path.windows(2)
+            .map(|pair| {
+                let [a, b] = [pair[0][0].max(low), pair[1][0].min(high)];
+                let middle = 0.5 * (a + b);
+                let share = (middle - pair[0][0]) / (pair[1][0] - pair[0][0]);
+                let value = pair[0][column] + share * (pair[1][column] - pair[0][column]);
+                (b - a).max(0.) * value * weight(middle)
+            })
+            .sum::<f64>()
+    };
+    let one = |_: f64| 1.;
+    let drift = (integral(1., 2., &one) - integral(0., 1., &one)) / (PERIOD * PERIOD);
+    let omega = TAU / PERIOD;
+    let cos = integral(0., 2., &|t| (omega * (t - from)).cos()) / PERIOD;
+    // A steady drift adds to the sine alone.
+    let sin = integral(0., 2., &|t| (omega * (t - from)).sin()) / PERIOD + 2. * drift / omega;
+    [2. * cos.hypot(sin), drift]
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let (args, backend) = match args.as_slice() {
@@ -199,27 +224,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         grid.cell_len(),
         path.len() as f64 * grid.cell_len() as f64 / elapsed / 1e6
     );
-    // Range of heave and pitch in each period, and the drift since the last.
-    let mut before: Option<f64> = None;
-    for period in 0..(end / PERIOD).floor() as u32 {
-        let from = f64::from(period) * PERIOD;
-        let inside = |r: &&[f64; 4]| r[0] > from && r[0] <= from + PERIOD;
-        let range = |column: usize| {
-            let values = path.iter().filter(inside).map(|r| r[column]);
-            let (low, high) = values.fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(v), b.max(v)));
-            high - low
-        };
-        let count = path.iter().filter(inside).count();
-        let mean = path.iter().filter(inside).map(|r| r[1]).sum::<f64>() / count as f64;
-        let drift = before.map_or(0., |b| (mean - b) / PERIOD);
-        before = Some(mean);
+    // Motion at the period of the waves, over two periods at a time.
+    let mut from = 3. * PERIOD;
+    while from + 2. * PERIOD <= end + 1e-9 {
+        let [surge, heave, pitch] = [1, 2, 3].map(|column| swing(&path, column, from));
         eprintln!(
-            "{from:.1} to {:.1} s: heave {:.1} mm, pitch {:.2} degrees, drift {:.1} mm/s",
-            from + PERIOD,
-            1e3 * range(2),
-            range(3),
-            1e3 * drift
+            "{from:.1} to {:.1} s: surge {:.1} mm, heave {:.1} mm, pitch {:.2} degrees, drift {:.1} mm/s",
+            from + 2. * PERIOD,
+            1e3 * surge[0],
+            1e3 * heave[0],
+            pitch[0],
+            1e3 * surge[1]
         );
+        from += 2. * PERIOD;
     }
     Ok(())
 }
