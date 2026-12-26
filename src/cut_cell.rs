@@ -593,11 +593,32 @@ impl Fields {
         let owner = |&id: &u32| self.walls[id as usize].cell;
         let mut groups = ids.chunk_by(|a, b| owner(a) == owner(b));
         let mut integral = Sum::default();
+        let mut row = [0; 3];
+        let mut faces = [0; 3];
         // A column starts fully open. Projected wall area is the jump in
         // open area across each cell. March in X-fast order, so the low face
         // is already integrated in all three directions.
+        let [nx, ny, _] = grid.counts();
         for (i, cell) in cells.iter().enumerate() {
-            let p = coordinate(grid.counts(), i);
+            let x = i % nx;
+            if x == 0 {
+                row = [0, i / nx % ny, i / (nx * ny)];
+                faces = Axis::ALL.map(|axis| grid.face_unchecked(axis, row));
+            }
+            let p = [x, row[1], row[2]];
+            if self.spanning_axis.is_none()
+                && cell.untouched()
+                && self.volumes[i] == 0.0
+                && open_untouched(
+                    &mut self.areas,
+                    p,
+                    faces.map(|first| first + x),
+                    [1, nx, nx * ny],
+                )
+            {
+                self.volumes[i] = grid.cell_volume();
+                continue;
+            }
             let convex = convex || cell.interior == Some(MeshPolicy::ConvexSolid);
             let mut moment = -self.volumes[i];
             for axis in Axis::ALL {
@@ -806,6 +827,29 @@ impl Fields {
     }
 }
 
+/// Open the faces of voxel `p` if no wall changes them and its `low` ones are
+/// open, or return false. The voxel is then all fluid, as the general way finds.
+#[inline(always)]
+fn open_untouched(
+    areas: &mut [Vec<f64>; 3],
+    p: [usize; 3],
+    low: [usize; 3],
+    steps: [usize; 3],
+) -> bool {
+    // The first face of a column still holds its change from open.
+    let untouched = (0..3).all(|d| {
+        let open = if p[d] == 0 { 0.0 } else { 1.0 };
+        areas[d][low[d]] == open && areas[d][low[d] + steps[d]] == 0.0
+    });
+    if untouched {
+        for d in 0..3 {
+            areas[d][low[d]] = 1.0;
+            areas[d][low[d] + steps[d]] = 1.0;
+        }
+    }
+    untouched
+}
+
 // Index just the cells without a shared wet corner, preserving the original
 // order of quadrature both globally and inside each local certificate.
 fn witness_index(
@@ -930,6 +974,11 @@ struct Cell {
 }
 
 impl Cell {
+    /// Whether no wall enters the voxel.
+    fn untouched(&self) -> bool {
+        self.interior.is_none() && self.wet == 0
+    }
+
     fn record(&mut self, policy: MeshPolicy, p: [usize; 3], patch: &clipping::Patch<'_>) {
         let local = |v: [f64; 3]| -> [f64; 3] { array::from_fn(|d| v[d] - p[d] as f64) };
         let plane = WetPlane::new(p, patch.center, patch.area);
