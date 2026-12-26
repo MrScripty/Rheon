@@ -6,7 +6,7 @@ use super::{
 };
 use crate::voxel_material::moving::fragments::Budget;
 use crate::voxel_material::moving_share;
-use crate::voxel_material::ordered::{fold, in_blocks, in_order, in_rows};
+use crate::voxel_material::ordered::{fold, in_order, in_rows};
 use crate::voxel_material::regular::Run;
 use crate::voxel_material::transport::{MomentumFluxes, adjacent_cell, face_side};
 
@@ -615,36 +615,51 @@ impl TransportWorkspace {
                 let k = updated.binary_search_by_key(&i, |&(i, _)| i);
                 Ok(updated[k.map_err(|_| Error::GeometryMismatch)?].1)
             };
+            // Whole rows hold only open faces. Without implicit controls the
+            // work that remains is all at walls and ends.
+            let rows = regular.as_ref().filter(|_| !implicit);
             let mut excess: Vec<Excess> = Vec::new();
-            fold(
-                weights_len,
+            let collect = |found: &mut Vec<Excess>, i: usize| -> Result<(), Error> {
+                let p = position(dims, i);
+                if !state.periodic.active_face(d, p[d], n) || next.face_active(a, p) {
+                    return Ok(());
+                }
+                let (momentum, mass) = if weights[i] == 0. {
+                    let (momentum, incoming) = dual.received(i, p, initial, weights, values)?;
+                    (momentum, dual_mass(state, a, p) + incoming)
+                } else {
+                    let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
+                    let speed = sweep.momentum_wall.get(end.face_body(a, i))?.speed(d, x)?;
+                    let mass = dual_mass(next, a, p) * moving_share(&[state, next], a, p);
+                    (mass * (end_speed(i, values[i])? - speed), mass)
+                };
+                if checked(momentum)? != 0. {
+                    found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                    found.push(Excess {
+                        face: i,
+                        momentum,
+                        mass,
+                    });
+                }
+                Ok(())
+            };
+            in_rows(
+                dims,
+                &mut vec![(); weights_len], // takes no memory
+                &mut vec![(); weights_len],
                 &mut cancel,
-                Vec::new,
-                |found, i| {
-                    let p = position(dims, i);
-                    if !state.periodic.active_face(d, p[d], n) || next.face_active(a, p) {
-                        return Ok(());
-                    }
-                    let (momentum, mass) = if weights[i] == 0. {
-                        let (momentum, incoming) = dual.received(i, p, initial, weights, values)?;
-                        (momentum, dual_mass(state, a, p) + incoming)
-                    } else {
-                        let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
-                        let speed = sweep.momentum_wall.get(end.face_body(a, i))?.speed(d, x)?;
-                        let mass = dual_mass(next, a, p) * moving_share(&[state, next], a, p);
-                        (mass * (end_speed(i, values[i])? - speed), mass)
-                    };
-                    if checked(momentum)? != 0. {
-                        found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
-                        found.push(Excess {
-                            face: i,
-                            momentum,
-                            mass,
-                        });
+                || (Vec::new(), Runs::default()),
+                |(found, runs), p, row, _| {
+                    let start = dims[0] * (p[1] + dims[1] * p[2]) + p[0];
+                    runs.split(rows, a, p, row.len(), dims);
+                    for (first, end, _) in runs.pieces.drain(..).filter(|piece| !piece.2) {
+                        for i in start + first..start + end {
+                            collect(found, i)?;
+                        }
                     }
                     Ok(())
                 },
-                |found| {
+                |(found, _)| {
                     let more = found.len();
                     excess
                         .try_reserve(more)
@@ -660,27 +675,38 @@ impl TransportWorkspace {
             // A just-covered face participates up to the end of transport,
             // then becomes a closed sample for the endpoint operator.
             let mut values = std::mem::take(&mut next.velocity[d]);
-            let closed = in_blocks(
+            let close = |i: usize, value: &mut f64, initial: &mut f64| -> Result<(), Error> {
+                // Retain the exported speeds, including those of
+                // pressure half-cells, for the exchange ledger.
+                if weights[i] > 0. {
+                    *initial = *value;
+                    *value = end_speed(i, *value)?;
+                }
+                let p = position(dims, i);
+                if !next.face_active(a, p) {
+                    *value = face_side(p[d], n)
+                        .and_then(|side| next.prescribed_normal(a, side, p))
+                        .unwrap_or(0.);
+                }
+                Ok(())
+            };
+            let closed = in_rows(
+                dims,
                 &mut values,
                 initial,
                 &mut cancel,
-                || (),
-                |(), i, value, initial| {
-                    // Retain the exported speeds, including those of
-                    // pressure half-cells, for the exchange ledger.
-                    if weights[i] > 0. {
-                        *initial = *value;
-                        *value = end_speed(i, *value)?;
-                    }
-                    let p = position(dims, i);
-                    if !next.face_active(a, p) {
-                        *value = face_side(p[d], n)
-                            .and_then(|side| next.prescribed_normal(a, side, p))
-                            .unwrap_or(0.);
+                Runs::default,
+                |runs, p, values, initial| {
+                    let start = dims[0] * (p[1] + dims[1] * p[2]) + p[0];
+                    runs.split(rows, a, p, values.len(), dims);
+                    for (first, end, _) in runs.pieces.drain(..).filter(|piece| !piece.2) {
+                        for i in first..end {
+                            close(start + i, &mut values[i], &mut initial[i])?;
+                        }
                     }
                     Ok(())
                 },
-                Ok,
+                |_| Ok(()),
             );
             next.velocity[d] = values;
             closed?;
