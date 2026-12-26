@@ -89,6 +89,8 @@ efficiency. A [pipe that widens](../../docs/implementation/voxel-pipe.md) and a 
 turns in a bore check wall friction against exact solutions.
 [Whole rows](../../docs/implementation/voxel-whole-rows.md) of plain voxels skip the
 general treatment next to walls.
+[Waves in a tank](../../docs/implementation/voxel-waves.md) check the height,
+length and power of the waves that a piston makes against theory.
 The default simulation and its recordings retain donor phase transport.
 
 In an empty tank with two free-slip ends, [exactly repeated planes](span.rs)
