@@ -25,6 +25,24 @@ cargo run --release --features parallel --example voxel_free_body -- raft 32 2
 cargo run --release --features parallel --example voxel_free_body -- hull 32 0.5
 ```
 
+### Several bodies
+
+`step_free_bodies_up_to` moves any number of free bodies together with driven ones,
+such as two boats beside a wavemaker. It takes one entry per body in the order of
+the constructor. `None` stands for a body on a prescribed path.
+
+```rust
+let mut bodies = [None, Some(FreeBody::uniform(&hull, 600.)?)];
+let step = tank.step_free_bodies_up_to(
+    0.005,
+    &mut bodies,
+    |_, dt| paddle(dt),                      // velocity of a driven body
+    |_, _, _| ForceTorque::default(),        // load on a free body
+    |_| false,
+)?;
+let load = tank.body_loads()[1].total();
+```
+
 ## Method
 
 Each interval moves the mesh at the accepted velocity. A first pressure
@@ -37,7 +55,8 @@ Let `S = M + hᵀh` hold the body mass and the momentum of the fluid tied to
 the wall. The end pressure `p` changes the body velocity `V` by
 `−dt S⁻¹ G̃ᵀ p`. Substituting this in the pressure equation adds the
 symmetric term `G̃ S⁻¹ G̃ᵀ`, with at most six rows. The same conjugate
-gradient solver therefore applies.
+gradient solver therefore applies. Each further free body adds a term of its own,
+so the bodies also feel each other through the fluid within the step.
 
 Pressure is stored at cell centres and the wall lies elsewhere in the cell.
 An explicit term adds the weight of fluid between the two. In a uniform
@@ -67,7 +86,8 @@ steps before comparing with a measurement.
 
 ## Checks
 
-The [tests](../../tests/voxel_free_body.rs) compare with exact or bounded
+The tests for [one](../../tests/voxel_free_body.rs) and
+[several](../../tests/voxel_free_bodies.rs) bodies compare with exact or bounded
 results.
 
 | Case | Result |
@@ -77,6 +97,8 @@ results.
 | Block at half the density of water | Rests 0.17 mm from the exact level with 62.5 mm voxels |
 | Raft listing by 4° | Righting moment within 0.05% of `m g GM sin θ` and lift within 0.1% of the weight |
 | Rising sphere at 1% of the water density | No reversal of acceleration in 0.196 s |
+| Block and plate, one of them pushed | The first moves by the push on the second as the second by the push on the first, within 1e-8 of their own motion |
+| Two blocks at their draft beside a post | Speed below 2e-15 m/s after ten steps |
 | Two fixed blocks in one tank | Each block reports its own buoyancy within 1e-6 |
 | Tilted octahedron coasting in a periodic tank, no gravity | See below |
 
@@ -157,9 +179,14 @@ too low up to 48 compared with 128 voxels/m, where it still changes.
   for a very light body in a viscous fluid.
 - Body and water together do not keep their momentum exactly, as the table
   above shows. The error shrinks on finer grids, but slowly and not at every
-  refinement. The rest comes from both pressure solves. They use the open area
-  of a face, but transport uses the volume beside it.
-- One body and no contact with walls.
+  refinement. The cause is not known. Both pressure solves use the open area
+  of a face, but transport uses the volume beside it where that is smaller.
+  Using the open area in transport as well did not help. The body at a steady
+  speed then missed 6.5% instead of 4.6% at 48 voxels.
+- No contact. Bodies keep at least one full voxel between them and to the walls.
+  A step that would bring them closer fails.
+- With several bodies in the tank, no body shifts away from a grid plane. Such a
+  step is tried again with other durations.
 - `CudaMultigrid` moves the pressure iterations to the GPU, and
   `MovingCutTank::enable_cuda_viscosity` the viscosity between free faces.
   Cutting, transport and wall friction still run on the CPU. With 8 CPU threads, whole

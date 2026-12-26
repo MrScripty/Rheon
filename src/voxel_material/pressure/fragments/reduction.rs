@@ -226,7 +226,7 @@ impl<'a> Elimination<'a> {
         Ok(())
     }
 
-    pub(super) fn sources(&self) -> impl Iterator<Item = f64> + '_ {
+    pub(super) fn sources(&self) -> impl Iterator<Item = f64> + Clone + '_ {
         self.blocks.iter().flat_map(|b| b.source.iter().copied())
     }
 

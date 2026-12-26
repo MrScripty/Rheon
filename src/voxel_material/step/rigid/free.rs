@@ -1,6 +1,6 @@
-//! Free rigid motion of one body driven by the surrounding fluid.
+//! Free rigid motion of bodies driven by the surrounding fluid.
 //!
-//! Each interval moves the body at its accepted velocity. At the new pose
+//! Each interval moves a body at its accepted velocity. At the new pose
 //! gravity, applied loads, viscous drag and the end pressure change that
 //! velocity. The pressure and all free components are solved together,
 //! which keeps bodies lighter than the displaced fluid stable.
@@ -205,6 +205,7 @@ pub(super) fn load(m: Motion) -> ForceTorque {
 
 /// Unpublished body state and loads of one attempt.
 pub(super) struct FreeTrial {
+    pub(super) id: usize,
     start: FreeBody,
     adjustment: [f64; 3],
     applied: ForceTorque,
@@ -216,8 +217,9 @@ pub(super) struct FreeTrial {
 }
 
 impl FreeTrial {
-    fn new(start: FreeBody, adjustment: [f64; 3], applied: ForceTorque) -> Self {
+    fn new(id: usize, start: FreeBody, adjustment: [f64; 3], applied: ForceTorque) -> Self {
         Self {
+            id,
             start,
             adjustment,
             applied,
@@ -281,7 +283,7 @@ impl FreeTrial {
         let change = Factor::new(inertia, free)?.solve(impulse);
         self.end = end;
         let mut body = FreeWall {
-            id: 0,
+            id: self.id,
             inertia,
             free,
             velocity: end.wall(),
@@ -311,7 +313,8 @@ impl MovingCutTank {
     /// close to a grid plane, the pose moves by up to 0.001 voxel widths
     /// and [FreeBodyStep::adjustment_m] reports the shift. The pose is first order
     /// in time. Drag acts explicitly, so a very light body in a viscous
-    /// fluid needs short steps. Contact with walls is not modeled.
+    /// fluid needs short steps. Contact with walls is not modeled. With
+    /// more bodies in the tank, use [Self::step_free_bodies_up_to].
     pub fn step_free_body_up_to(
         &mut self,
         max_dt: f64,
@@ -335,7 +338,7 @@ impl MovingCutTank {
         } else {
             -1.
         };
-        let (fluid, trial) = self.retry(max_dt, |tank, dt| {
+        let (fluid, [trial]) = self.retry(max_dt, |tank, dt| {
             let applied = applied(&start, dt);
             let mut result = Err(Error::InvalidTimeStep);
             for scale in ADJUSTMENTS {
@@ -349,13 +352,13 @@ impl MovingCutTank {
                 if scale > 0. && shift == [0.; 3] {
                     break;
                 }
-                let mut trial = FreeTrial::new(start, shift, applied);
+                let mut trial = [FreeTrial::new(0, start, shift, applied)];
                 let mut wall = start.wall();
                 for (v, x) in wall.translation_m_s.iter_mut().zip(shift) {
                     *v += x / dt;
                 }
                 result = tank
-                    .step_with(dt, &[wall], Some(&mut trial), &mut cancelled)
+                    .step_with(dt, &[wall], &mut trial, &mut cancelled)
                     .map(|step| (step, trial));
                 if !matches!(&result, Err(err) if degenerate(err)) {
                     break;
@@ -373,5 +376,58 @@ impl MovingCutTank {
             applied: trial.applied,
             adjustment_m: trial.adjustment,
         })
+    }
+
+    /// As [Self::step_free_body_up_to] for a tank with several bodies, any
+    /// number of them free. `bodies` holds one entry per body in constructor
+    /// order, with None for a body on a prescribed path. `motion` returns the
+    /// velocity of such a body as in [Self::step_bodies_up_to], from its index
+    /// and the trial duration. `applied` also receives the index of its body.
+    /// Read the loads from [Self::body_loads].
+    ///
+    /// All pressures and velocities are solved together, so free bodies feel
+    /// each other through the fluid without delay. No body shifts away from
+    /// a grid plane. Bodies must keep the distance that [Self::step_bodies]
+    /// asks for. The step fails when they would touch.
+    pub fn step_free_bodies_up_to(
+        &mut self,
+        max_dt: f64,
+        bodies: &mut [Option<FreeBody>],
+        mut motion: impl FnMut(usize, f64) -> RigidWallVelocity,
+        mut applied: impl FnMut(usize, &FreeBody, f64) -> ForceTorque,
+        mut cancelled: impl FnMut(Stage) -> bool,
+    ) -> Result<MovingCutStep, Error> {
+        for body in bodies.iter().flatten() {
+            body.validate()?;
+        }
+        let cut = self
+            .state()
+            .cut_cell_geometry()
+            .ok_or(Error::GeometryMismatch)?;
+        if cut.body_count() != bodies.len() {
+            return Err(Error::InvalidSolidMotion);
+        }
+        if !cut.is_fragmented_shell() || self.fragments.is_none() {
+            return Err(Error::UnsupportedCutCellPhysics);
+        }
+        let (step, trials) = self.retry(max_dt, |tank, dt| {
+            let mut walls = Vec::with_capacity(bodies.len());
+            let mut trials = Vec::new();
+            for (id, body) in bodies.iter().enumerate() {
+                if let Some(body) = body {
+                    walls.push(body.wall());
+                    let applied = applied(id, body, dt);
+                    trials.push(FreeTrial::new(id, *body, [0.; 3], applied));
+                } else {
+                    walls.push(motion(id, dt));
+                }
+            }
+            let step = tank.step_with(dt, &walls, &mut trials, &mut cancelled)?;
+            Ok((step, trials))
+        })?;
+        for trial in trials {
+            bodies[trial.id] = Some(trial.end);
+        }
+        Ok(step)
     }
 }

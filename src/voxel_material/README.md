@@ -48,7 +48,7 @@ reversing duct use [OscillatingInlet::with_interface_substeps](step/ramp.rs).
 For prescribed motion in a stationary grid with open boundaries use
 [MovingCutTank](step/rigid.rs) and the
 [rotating bracket example](../../examples/voxel_moving_inlet.rs). It can also
-carry one [free rigid body](../../docs/implementation/voxel-free-body.md).
+carry [free rigid bodies](../../docs/implementation/voxel-free-body.md).
 Its voxels can [grow towards the outer walls](../../docs/implementation/voxel-stretched-grid.md)
 for a body in a wide stream.
 The [geometric phase update](transport/geometric.rs) estimates a
@@ -91,6 +91,8 @@ turns in a bore check wall friction against exact solutions.
 general treatment next to walls.
 [Waves in a tank](../../docs/implementation/voxel-waves.md) check the height,
 length and power of the waves that a piston makes against theory.
+[A box that floats in waves](../../docs/implementation/voxel-float.md) checks the
+motion of a free body in them.
 The default simulation and its recordings retain donor phase transport.
 
 In an empty tank with two free-slip ends, [exactly repeated planes](span.rs)
