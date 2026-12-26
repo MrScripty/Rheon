@@ -6,7 +6,7 @@ becomes steady. The wing passes through both side walls, so the flow is two
 dimensional.
 
 ```sh
-cargo run --release --features parallel --example voxel_wing -- 32 8 12
+cargo run --release --features parallel --example voxel_wing -- 32 8 12 30
 ```
 
 The arguments are voxels per chord (16 to 256, even), the angle of attack in degrees
@@ -20,73 +20,81 @@ chords. The example uses
 
 ## Results
 
+All runs use the wide stream, 30 chords wide and long, for 12 seconds. The values
+are means over the last 2.4 seconds:
+
 | Angle | Voxels per chord | Drag | Friction part | Lift |
 | ---: | ---: | ---: | ---: | ---: |
-| 0° | 16 | 0.225 | 0.174 | 0 |
-| 0° | 24 | 0.209 | 0.152 | 0 |
-| 0° | 32 | 0.198 | 0.145 | 0 |
-| 0° | 48 | 0.187 | 0.139 | 0 |
+| 0° | 32 | 0.179 | 0.131 | 0 |
+| 0° | Direct solution | 0.172 | 0.130 | 0 |
 | 0° | Published | 0.168 to 0.176 | | 0 |
-| 8° | 24 | 0.236 | 0.140 | 0.389 |
-| 8° | 32 | 0.226 | 0.137 | 0.345 |
-| 8° | 48 | 0.217 | 0.129 | 0.343 |
-| 8° | 64 | 0.210 | 0.123 | 0.349 |
+| 8° | 32 | 0.205 | 0.118 | 0.356 |
+| 8° | 64 | 0.197 | 0.115 | 0.360 |
+| 8° | Direct solution | 0.193 | 0.115 | 0.380 |
 | 8° | Published | 0.195 to 0.199 | | 0.381 to 0.396 |
 
 The published values are those of three solvers for 0° and two for 8° in
-[this paper](https://arxiv.org/pdf/2007.07347), Tables III and IV. The runs took
-12 seconds up to 32 voxels, 9 at 48 and 8 at 64. At 64 voxels the lift was still
-falling. The rows with other than 32 voxels predate the use of the [same mass in
-friction and transport](voxel-pipe.md#friction-at-a-wall). It lowered the drag at
-32 voxels by 0.005 and raised the lift by 0.005.
+[this paper](https://arxiv.org/pdf/2007.07347), Tables III and IV. The direct
+solution comes from a [separate program](../../tools/steady_wing.py), see below.
 
-- The drag falls towards the published range on finer grids. It is 5% or more
-  too high at 0° and 48 voxels, and at 8° and 64 voxels.
-- The lift at 8° is 8% to 13% too low from 48 voxels. It does not approach the
-  published range on these grids. The cause is not known.
-- The former [wall friction](voxel-pipe.md#friction-at-a-wall) gave a drag of
-  0.203 at 0° and 0.219 at 8° with 32 voxels, and a lift of 0.391. This lift
-  matched because the fluid slipped along the wall, not because the flow was
-  right. The drag at 0° then rose from 16 to 32 voxels.
+- At 64 voxels per chord the drag at 8° is 2% above the direct solution and the
+  friction agrees within 0.5%. The lift is 5% too low.
+- At 32 voxels the drag is 5% to 7% too high and the lift 6% too low.
+- The lift still fell by 1% from the window before the last.
 
-Do not use the lift or drag of a thin wing on such grids for design.
+Do not use the lift of a thin wing on such grids for design without a correction.
 
-## Where the extra drag comes from
+## Direct solution
 
-These runs predate the current wall friction. They use a smaller stream of 5 × 4 chords, 4 seconds and 0°. Compared with
-the runs above this adds 2% to the drag at 16 voxels and 4% at 32. They come
-from a modified copy of the example.
+`tools/steady_wing.py` solves the steady flow around the same section without any
+code from Rheon. Its grid fits the wing exactly, through a conformal map. It
+solves for the stream function and the vorticity by Newton's method, and the
+pressure must return to its value after a turn around the wing.
 
-| Change | Voxels per chord | Drag |
-| --- | ---: | ---: |
-| None | 16 | 0.188 |
-| None | 32 | 0.211 |
-| None | 48 | 0.207 |
-| None | 64 | 0.201 |
-| Steps a quarter as long | 32 | 0.211 |
-| Wing moved by half a voxel across, or both ways | 32 | 0.210, 0.201 |
-| Donor momentum transport | 32 | 0.224 |
-| No viscosity | 16 | 0.028 |
-| No viscosity | 32 | 0.026 |
+```sh
+python3 -B tools/steady_wing.py --degrees 8 --grids 160x100 320x200 480x300
+```
 
-Without viscosity the wing should have almost no drag. The rest of 0.026 at 32
-voxels is about as large as the error with viscosity. A map of the total
-pressure shows where it arises. Ahead of the wing nothing is lost. In the first
-three voxels of the nose the flow next to the wall loses up to 0.4 of the
-dynamic pressure. Behind them this layer drifts along the wing and into the wake
-with little further loss.
+| Angle | Grid | Drag | Friction part | Lift |
+| ---: | --- | ---: | ---: | ---: |
+| 8° | 160 × 100 | 0.1932 | 0.1218 | 0.4389 |
+| 8° | 320 × 200 | 0.1891 | 0.1152 | 0.3991 |
+| 8° | 480 × 300 | 0.1912 | 0.1151 | 0.3882 |
+| 8° | Extrapolated | 0.1929 | 0.1150 | 0.3795 |
+| 0° | 480 × 300 | 0.1708 | 0.1315 | 0 |
+| 0° | Extrapolated | 0.1716 | 0.1304 | 0 |
 
-The nose has a radius of 1.6% of the chord, which is half a voxel at 32 voxels
-per chord. The grid cannot resolve the flow around it. From 32 to 64 voxels the
-drag falls slowly. It also changes by 5% when the wing moves by half a voxel
-relative to the grid. A usable drag needs smaller voxels at the nose, which calls
-for local refinement around moving and cut bodies. [Growing
-voxels](voxel-stretched-grid.md) make a finer core affordable, but the core itself
-has a single voxel size.
+The last line of each angle assumes errors that fall with the square of the spacing.
+A run at 8° on 640 × 400 nodes gave a drag of 0.1922 and a lift of 0.3841. The outer
+edge is almost a circle with a radius of 41 chords. Moving it to 15 or 111 chords
+changes the lift by less than 0.7%.
 
-Two changes to the transport next to the wall changed the drag by 0.1% or less,
-so they are not part of the solver. One applied the limited method in more voxels.
-The other let the fluid at blocked faces slide along the wall.
+## Where the errors come from
+
+The difference between both solutions sits on the upper side of the nose. The nose
+has a radius of 1.6% of the chord, which is half a voxel at 32 voxels per chord and
+one voxel at 64. Next to the wall the flow lost too much momentum there. The slow
+layer then covered the whole upper side, and the suction near the nose was too weak.
+
+Momentum transport next to walls was the main cause. It used the first-order donor
+speed there, because the masses of neighboring voxels differ. The
+[limited method](voxel-cylinder.md#momentum-transport) now also works beside walls
+and uses the speed of the wall. In the same stream this changed:
+
+| Angle | Voxels per chord | Drag before | after | Lift before | after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0° | 32 | @OLD0@ | 0.179 | 0 | 0 |
+| 8° | 32 | 0.218 | 0.205 | 0.330 | 0.356 |
+| 8° | 64 | 0.202 | 0.197 | 0.342 | 0.360 |
+
+- The remaining error of the lift falls slowly from 32 to 64 voxels. Its cause is
+  not known. Smaller voxels only at the nose would show whether the grid is to blame,
+  but the [core](voxel-stretched-grid.md) has a single voxel size.
+- The first stream of this example was only 6 chords wide. That raised the drag at 8°
+  by about 4% and the lift by 2% to 5%.
+- Earlier trials at 0° found no gain from the limited method in more voxels. They used
+  a former [wall friction](voxel-pipe.md#friction-at-a-wall), a small stream and 0°,
+  where the flow around the nose is weaker.
 
 ## Known imbalance
 

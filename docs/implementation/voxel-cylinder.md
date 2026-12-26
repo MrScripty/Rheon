@@ -34,14 +34,19 @@ slope to the speed of the donor, less the part that the step itself uses up.
   as before.
 - The slope is zero at a local extreme, so the method adds no new ones along a
   grid line.
-- The donor method remains in use next to walls, in voxels that lose more than
-  half of their mass in one step and wherever the mass of neighbors differs by
-  more than a factor of two. This includes a surface between water and air.
+- Next to a wall the slope uses the speed of the wall, also in cut voxels.
+- The donor method remains in use across the surface between water and air and in
+  voxels that lose more than half of their mass in one step.
 - The default is still the donor method.
 
 A vortex that fills a frictionless box should keep its energy. On 24 × 24
-voxels it keeps 93% during one second with the limited method and 76% with the
+voxels it keeps 94% during one second with the limited method and 76% with the
 donor method.
+
+Water that turns together with a round drum should keep turning, also without
+friction. On 24 × 24 voxels the water at the wall loses 1.3% of its speed in 20
+short steps (0.017 radians) with the donor method and 0.03% with the limited one.
+The limited method used to leave out the voxels next to walls, and lost 1.1%.
 
 ## Results
 

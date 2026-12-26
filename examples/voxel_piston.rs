@@ -1,11 +1,11 @@
 //! A piston that fills its duct and pushes water through a slit in a plate.
 //! The force follows from the pressure that is lost behind the plate.
-//! Run with `cargo run --release --features parallel --example voxel_piston -- 320 0.5`.
+//! Run with `cargo run --release --features parallel --example voxel_piston -- 320 0.5 limited`.
 use rheon::{
     Axis, CollisionMesh, GridGeometry, MeshPolicy, PressureSettings,
     voxel_material::{
-        CrossingBodies, Inflow, MaterialPair, MovingCutTank, OpenFace, PressureBackend,
-        RigidWallVelocity, VoxelMaterialConfig, VoxelMaterialPhysics,
+        CrossingBodies, Inflow, MaterialPair, MomentumTransport, MovingCutTank, OpenFace,
+        PressureBackend, RigidWallVelocity, VoxelMaterialConfig, VoxelMaterialPhysics,
     },
 };
 use std::{error::Error, time::Instant};
@@ -59,8 +59,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         [args @ .., last] if last == "cuda" => (args, PressureBackend::CudaMultigrid),
         args => (args, PressureBackend::Multigrid),
     };
-    let [cells, opening] = args else {
-        return Err("expected cells per metre, open part of the plate and [cuda]".into());
+    let [cells, opening, method] = args else {
+        return Err(
+            "expected cells per metre, open part of the plate, donor or limited, and [cuda]".into(),
+        );
+    };
+    let method = match method.as_str() {
+        "donor" => MomentumTransport::DonorCell,
+        "limited" => MomentumTransport::LimitedLinear,
+        _ => return Err("choose donor or limited".into()),
     };
     let n = cells.parse::<u32>()?;
     let opening = opening.parse::<f64>()?;
@@ -112,6 +119,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             crossed: [[false; 2], [true; 2], [true; 2]],
         },
     )?;
+    tank.set_momentum_transport(method)?;
     let speed = |t: f64| SPEED * (t / RAMP).min(1.);
     // The jet mixes with the water around it. All of its extra speed over
     // that of the duct is lost.

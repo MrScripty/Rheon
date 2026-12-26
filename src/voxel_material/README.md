@@ -81,8 +81,8 @@ piston rod can. A [piston](../../docs/implementation/voxel-piston.md) fills its
 duct and pushes water through a slit. A
 [cylinder that sheds vortices](../../docs/implementation/voxel-cylinder.md)
 compares the donor and limited momentum transport of moving solids. A
-[wing section](../../docs/implementation/voxel-wing.md) shows that a uniform grid
-overestimates the drag and underestimates the lift of a thin wing. A
+[wing section](../../docs/implementation/voxel-wing.md) comes within 2% of the drag
+and 5% of the lift of an independent solution. A
 [jug](../../docs/implementation/voxel-pour.md) pours water into a cup.
 A [centrifugal pump](../../docs/implementation/voxel-pump.md) reports its head and
 efficiency. A [pipe that widens](../../docs/implementation/voxel-pipe.md) and a cylinder that
