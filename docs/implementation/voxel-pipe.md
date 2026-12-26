@@ -59,8 +59,13 @@ value, averaged over the last twentieth of each run:
 | 8, 4 | current | 1.021 | 1.020 | 2.1% |
 | 8, 20 | former | 1.095 | 1.090 | 6.5% |
 | 8, 20 | current | 1.062 | 1.048 | 4.0% |
+| 8, 20 | current, slopes next to walls | 1.047 | 1.032 | 2.9% |
 | 16, 20 | former | 1.030 | 1.030 | 2.9% |
 | 16, 20 | current | 1.020 | 1.012 | 1.3% |
+| 16, 20 | current, slopes next to walls | 1.015 | 1.006 | 0.8% |
+
+The last row of each group also uses [slopes next to
+walls](voxel-cylinder.md#momentum-transport) in the transport of momentum.
 
 At 16 voxels the flow was still settling. The former friction was stopped at
 time 5 and the current one at 6, when the bore torque still rose by 0.002 per
