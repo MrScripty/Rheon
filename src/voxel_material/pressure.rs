@@ -689,7 +689,7 @@ impl MaterialProjectionWorkspace {
             let cut = state
                 .cut_cell_geometry()
                 .ok_or(VoxelMaterialError::GeometryMismatch)?;
-            wall.blocked_flux(cut, &mut self.velocity, &mut cancelled)?;
+            let ends = wall.blocked_flux(cut, &mut self.velocity, &mut cancelled)?;
             compensated_closed_rhs(
                 &self.grid,
                 Some(cut),
@@ -698,6 +698,7 @@ impl MaterialProjectionWorkspace {
                 dt,
                 &mut self.rhs,
             )?;
+            rigid::balance_ends(cut, ends, dt, &mut self.rhs)?;
         } else {
             operator.build_rhs_f64(predictor, dt, &mut self.rhs)?;
             if let PressureData::Rigid { wall, .. } = data {
