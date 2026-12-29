@@ -132,6 +132,11 @@ gains:
 | Current solver | 4.6% | 2.2% | 4.5% | 2.7% | 2.3% |
 | Without the momentum at partly covered faces | 9.8% | 4.7% | 5.0% | 4.5% | 6.5% |
 
+The two sides of a wall stay apart in this exchange, even at a wall less than two
+voxels thick. A [test](../../tests/voxel_moving_cut/through.rs) moves a plate
+of 1.1 to 2.4 voxels between circling water and water at rest. Up to commit 42249777
+the plate could pass on momentum.
+
 The former error grew on fine grids and reached 8.6% at 96 voxels. Transport alone
 now keeps the momentum of body and water to within rounding on all of these grids.
 The rest comes from the pressure. Its force on the body uses the open area of a

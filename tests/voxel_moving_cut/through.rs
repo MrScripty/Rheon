@@ -226,15 +226,14 @@ fn speed_behind_a_plate(width: f64, side: f64) -> f64 {
     let mesh = block([start * H, -0.5, -0.5], [(start + width) * H, 1.5, 1.5]);
     let crossed = [[false; 2], [true; 2], [true; 2]];
     let mut physics = Physics::default();
-    for face in &mut physics.open_boundaries.0[0] {
-        *face = Some(OpenFace::Pressure {
-            pressure_pa: 0.,
-            inflow: Inflow {
-                liquid_fraction: 1.,
-                ..AIR
-            },
-        });
-    }
+    let inflow = Inflow {
+        liquid_fraction: 1.,
+        ..AIR
+    };
+    physics.open_boundaries.0[0].fill(Some(OpenFace::Pressure {
+        pressure_pa: 0.,
+        inflow,
+    }));
     let mut tank = tank(&grid(), &[1.; 512], physics, &[&mesh], crossed).unwrap();
     let motion = RigidWallVelocity {
         translation_m_s: [side * H, 0., 0.],
