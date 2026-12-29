@@ -16,6 +16,9 @@ use crate::voxel_material::{carried_mass, checked, finite, finite_product};
 /// Distance of the speeds from the wall in voxels.
 const AWAY: f64 = 1.;
 
+/// Rise of the friction over the linear profile up to which both rules mix.
+const VISCOUS: f64 = 0.25;
+
 /// One face that feels the friction of a patch.
 struct Hold {
     axis: usize,
@@ -98,8 +101,10 @@ impl Near<'_> {
         let slip: Point = std::array::from_fn(|d| speed[d] - across * data.normal[d]);
         let kinematic = mu / materials.density(data.fraction);
         let factor = wall_law::factor(dot(slip, slip).sqrt() * distance / kinematic);
-        // The linear rule beside the wall is more accurate in slow flow.
-        let share = 1. - 1. / (factor * factor);
+        // The linear rule beside the wall is more accurate where the flow is
+        // slow. It ends at about ten widths of the viscous sheet.
+        let share = ((factor - 1.) / VISCOUS).min(1.);
+        let share = share * share * (3. - 2. * share);
         if share == 0. {
             return Ok(None);
         }
@@ -273,7 +278,7 @@ mod tests {
                         let share = layer.stiffness * layer.slip[d] / patch.area;
                         let nu = MU / RHO;
                         let factor = wall_law::factor(speed * away / nu);
-                        let expected = MU * flow[d] / away * (factor - 1. / factor);
+                        let expected = MU * flow[d] / away * factor;
                         assert!(
                             (share - expected).abs() < 1e-9 * speed,
                             "{share} {expected}"
