@@ -48,15 +48,18 @@ averaged from turn 1 to turn 1.5:
 | Voxels per blade thickness | 0.4 | 0.6 | 0.8 | 1.2 |
 | Power number, before the fix | 5.69 | 5.91 | 6.61 | 6.75 |
 | Power number, after the fix | 5.96 | 6.07 | 6.70 | - |
-| Power number, current wall friction | 5.80 | 5.87 | 6.23 | - |
-| Against the measurement | -6% | -5% | +1% | - |
+| Power number, new wall friction | 5.80 | 5.87 | 6.23 | - |
+| Power number, current solver | - | 5.98 | 6.32 | - |
+| Against the measurement | - | -3% | +2% | - |
 
 The fix lets a blade that covers part of a voxel [keep the momentum of the
 flow](voxel-piston.md#momentum-in-partly-covered-voxels). The first table and
-the run at 96 voxels predate it. The [current wall
+the run at 96 voxels predate it. The [new wall
 friction](voxel-pipe.md#friction-at-a-wall) lowers the power and its rise from 48
-to 64 voxels from 10% to 6%. The power still grows with the resolution, so the
-close match at 64 voxels does not show that the error is 1%. Expect errors of
+to 64 voxels from 10% to 6%. The current solver also keeps the momentum of water
+that a [moving wall stops or releases](voxel-free-body.md#checks), which adds
+1 to 2%. The power still grows with the resolution, so the
+close match at 64 voxels does not show that the error is 2%. Expect errors of
 about 10% in the power of a thin paddle at these resolutions.
 
 The friction part of the power number was 0.07 at 64 voxels with the former
