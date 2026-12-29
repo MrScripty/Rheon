@@ -74,6 +74,6 @@ Much of a step used to run on a single thread. Cutting the solids into the grid,
 checking the voxels that the blades cross, adding up the friction near walls and
 assembling both poses of the divided voxels now use all of them. The results keep
 every bit. On a busy machine the share of a start of 0.06 turns that one thread
-spent alone fell from 41% to 31%. The first 39 steps took 20.9 instead of 23.5 s
-(fastest of eight runs each, median 28.8 instead of 33.4 s), measured before the
+spent alone fell from 41% to 31%. Its 35 steps took 20.9 instead of 23.5 s
+(fastest of eight runs each, median 28.8 instead of 35.3 s), measured before the
 last of these four changes.

@@ -1094,6 +1094,7 @@ impl Faces<'_> {
     }
 
     /// Take the faces below `end` off the front.
+    #[cfg(feature = "parallel")]
     fn split_to(&mut self, end: usize) -> Self {
         let count = end.saturating_sub(self.first).min(self.force.len());
         let (force, rest) = std::mem::take(&mut self.force).split_at_mut(count);
