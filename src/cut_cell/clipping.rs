@@ -1,6 +1,7 @@
 //! Convex polygon clipping in lattice units. Every triangle is split into X
 //! slabs, Y strips, then Z cells. Only intersected ranges are visited.
 use super::{Crossed, CutCellError, Scale, Sum, grid_incident};
+use crate::voxel_material::ordered::in_order_by;
 use crate::{Axis, CollisionMesh};
 use std::array;
 
@@ -11,6 +12,8 @@ type Result<T> = std::result::Result<T, CutCellError>;
 // convex triangle. No allocation in the clipping loop.
 const MAX_VERTICES: usize = 3 + 6;
 pub(super) const MAX_CLIPPED_PARTS: usize = 8_000_000;
+/// Triangles with more parts are clipped on the calling thread.
+const MAX_HELD_PARTS: usize = 512;
 
 pub(super) struct Patch<'a> {
     pub points: &'a [Point],
@@ -43,15 +46,16 @@ fn dot(a: Point, b: Point) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-pub(super) fn integrate(
+pub(super) fn integrate<R: Send>(
     mesh: &CollisionMesh,
     scale: &Scale,
     domain: Domain,
-    emit: impl FnMut([usize; 3], Patch<'_>) -> Result<()>,
+    find: impl Fn([usize; 3], Patch<'_>) -> R + Sync,
+    emit: impl FnMut(R) -> Result<()>,
 ) -> Result<(f64, Point)> {
     let (signed, center) = measure(mesh, scale)?;
     let mut work = MAX_CLIPPED_PARTS;
-    rasterize(mesh, scale, domain, signed < 0., &mut work, emit)?;
+    rasterize(mesh, scale, domain, signed < 0., &mut work, find, emit)?;
     // The caller also needs the winding to clip temporary fluid controls.
     Ok((signed, center))
 }
@@ -87,17 +91,20 @@ pub(super) fn measure(mesh: &CollisionMesh, scale: &Scale) -> Result<(f64, Point
     Ok((signed, moment.map(|s| s.value() / signed)))
 }
 
-pub(super) fn rasterize(
+/// Clip every triangle to the cells. `find` measures the patches on any
+/// thread. `emit` receives the results in the order of a serial loop.
+pub(super) fn rasterize<R: Send>(
     mesh: &CollisionMesh,
     scale: &Scale,
     domain: Domain,
     reversed: bool,
     work: &mut usize,
-    mut emit: impl FnMut([usize; 3], Patch<'_>) -> Result<()>,
+    find: impl Fn([usize; 3], Patch<'_>) -> R + Sync,
+    mut emit: impl FnMut(R) -> Result<()>,
 ) -> Result<()> {
-    let points = |t: &[usize; 3]| t.map(|i| scale.lattice(mesh.vertices()[i]));
-    for triangle in mesh.triangles() {
-        let [a, mut b, mut c] = points(triangle);
+    type Emit<'a> = dyn FnMut([usize; 3], Patch<'_>) -> Result<()> + 'a;
+    let clip = |i: usize, work: &mut usize, emit: &mut Emit<'_>| {
+        let [a, mut b, mut c] = mesh.triangles()[i].map(|i| scale.lattice(mesh.vertices()[i]));
         let n = cross(sub(b, a), sub(c, a));
         if reversed {
             std::mem::swap(&mut b, &mut c);
@@ -111,9 +118,42 @@ pub(super) fn rasterize(
             cell: [0; 3],
             beyond: None,
         };
-        poly.split(0, place, normal, &domain, work, &mut emit)?;
-    }
-    Ok(())
+        poly.split(0, place, normal, &domain, work, &mut |p, patch| {
+            emit(p, patch)
+        })
+    };
+    in_order_by(
+        2,
+        work,
+        mesh.triangles().len(),
+        &mut || false,
+        |_, i| {
+            // The caller limits work and memory only in `emit`. Bound what
+            // the threads can hold until then.
+            let mut found = Vec::new();
+            let mut left = MAX_HELD_PARTS;
+            let result = clip(i, &mut left, &mut |p, patch| {
+                found
+                    .try_reserve(1)
+                    .map_err(|_| CutCellError::AllocationFailed)?;
+                found.push(find(p, patch));
+                Ok(())
+            });
+            match result {
+                Err(CutCellError::RasterizationLimit) => Ok(None),
+                result => result.map(|()| Some((found, MAX_HELD_PARTS - left))),
+            }
+        },
+        |work, i, held| {
+            let Some((found, parts)) = held else {
+                return clip(i, work, &mut |p, patch| emit(find(p, patch)));
+            };
+            *work = work
+                .checked_sub(parts)
+                .ok_or(CutCellError::RasterizationLimit)?;
+            found.into_iter().try_for_each(&mut emit)
+        },
+    )
 }
 
 #[derive(Clone, Copy)]

@@ -314,48 +314,55 @@ impl CutCellGeometry {
             solid_centroid_m: [0.0; 3],
         };
         let mut cells = budget.zeros::<Cell>(grid.cell_len())?;
-        let mut emit = |policy: MeshPolicy, p: [usize; 3], patch: clipping::Patch<'_>| {
-            if let Some(axis) = patch.beyond {
-                // Start value of this column for the solid that crosses its
-                // low end. It is not a wall of the tank's fluid.
-                let d = axis.index();
-                fields.areas[d][grid.face_unchecked(axis, p)] += patch.area[d];
-                return Ok(());
-            }
-            let i = grid.cell_unchecked(p);
+        let find = |policy: MeshPolicy, p: [usize; 3], patch: clipping::Patch<'_>| {
             // Like areas and volumes, retain lattice data through the cell
             // checks. A round trip through SI can lose the separation from
             // a facet when the world origin is far from the mesh.
-            budget.push(
-                &mut fields.walls,
-                CutCellWall {
-                    cell: i,
-                    centroid_m: patch.center,
-                    area_vector_m2: patch.area,
-                    covariance: patch.covariance,
-                },
-            )?;
-            cells[i].record(policy, p, &patch);
+            let wall = CutCellWall {
+                cell: grid.cell_unchecked(p),
+                centroid_m: patch.center,
+                area_vector_m2: patch.area,
+                covariance: patch.covariance,
+            };
+            let mut mark = Cell::default();
+            if patch.beyond.is_none() {
+                mark.record(policy, p, &patch);
+            }
+            (p, patch.beyond, wall, mark)
+        };
+        type Found = ([usize; 3], Option<Axis>, CutCellWall, Cell);
+        let mut emit = |(p, beyond, wall, mark): Found| {
+            let (center, area) = (wall.centroid_m, wall.area_vector_m2);
+            if let Some(axis) = beyond {
+                // Start value of this column for the solid that crosses its
+                // low end. It is not a wall of the tank's fluid.
+                let d = axis.index();
+                fields.areas[d][grid.face_unchecked(axis, p)] += area[d];
+                return Ok(());
+            }
+            let i = wall.cell;
+            budget.push(&mut fields.walls, wall)?;
+            cells[i].merge(mark);
             for axis in Axis::ALL {
                 let d = axis.index();
                 let mut high = p;
                 high[d] += 1;
-                fields.areas[d][grid.face_unchecked(axis, high)] += patch.area[d];
-                fields.volumes[i] += patch.area[d] * (patch.center[d] - (p[d] as f64 + 0.5));
+                fields.areas[d][grid.face_unchecked(axis, high)] += area[d];
+                fields.volumes[i] += area[d] * (center[d] - (p[d] as f64 + 0.5));
             }
             Ok(())
         };
         let (volume, centroid) = if fields.bodies.is_empty() {
             let mesh = &fields.source;
-            let visit = |p, patch: clipping::Patch<'_>| emit(mesh.policy(), p, patch);
+            let find = |p, patch: clipping::Patch<'_>| find(mesh.policy(), p, patch);
             match spanning_axis {
-                Some(axis) => prism::integrate(mesh, grid, &scale, axis, visit),
+                Some(axis) => prism::integrate(mesh, grid, &scale, axis, |p, v| emit(find(p, v))),
                 None => {
                     let domain = clipping::Domain {
                         counts: grid.counts(),
                         crossed: exterior.crossed,
                     };
-                    let (signed, center) = clipping::integrate(mesh, &scale, domain, visit)?;
+                    let (signed, center) = clipping::integrate(mesh, &scale, domain, find, emit)?;
                     fields.fragment_source.set_orientation(signed.signum());
                     Ok((signed.abs(), center))
                 }
@@ -365,7 +372,7 @@ impl CutCellGeometry {
                 counts: grid.counts(),
                 crossed: exterior.crossed,
             };
-            sets::rasterize(&mut fields.bodies, &scale, domain, emit)?
+            sets::rasterize(&mut fields.bodies, &scale, domain, find, emit)?
         };
         fields.solid_centroid_m = scale.world(centroid);
         fields.solid_volume_m3 = volume * grid.cell_volume();
@@ -977,6 +984,14 @@ impl Cell {
     /// Whether no wall enters the voxel.
     fn untouched(&self) -> bool {
         self.interior.is_none() && self.wet == 0
+    }
+
+    /// Add the marks of a later patch.
+    fn merge(&mut self, later: Self) {
+        self.wet |= later.wet;
+        self.excluded |= later.excluded;
+        self.crossed |= later.crossed;
+        self.interior = later.interior.or(self.interior);
     }
 
     fn record(&mut self, policy: MeshPolicy, p: [usize; 3], patch: &clipping::Patch<'_>) {
