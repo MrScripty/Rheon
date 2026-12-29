@@ -69,3 +69,11 @@ keeps both its openings and its voxels. A start of 0.015 turns took 25.1 instead
 of 28.3 s of processor time on one CPU thread (median of four runs) and printed
 the same results. With four threads and the GPU the difference was smaller than
 the scatter from other programs on the machine.
+
+Much of a step used to run on a single thread. Cutting the solids into the grid,
+checking the voxels that the blades cross, adding up the friction near walls and
+assembling both poses of the divided voxels now use all of them. The results keep
+every bit. On a busy machine the share of a start of 0.06 turns that one thread
+spent alone fell from 41% to 31%. The first 39 steps took 20.9 instead of 23.5 s
+(fastest of eight runs each, median 28.8 instead of 33.4 s), measured before the
+last of these four changes.
