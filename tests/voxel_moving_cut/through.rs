@@ -218,3 +218,78 @@ fn only_a_closed_wall_that_was_named_can_be_crossed() {
     };
     assert!(tank.step(0.05, motion, |_| false).is_err());
 }
+
+/// Largest speed along the plate in the water that was at rest.
+fn speed_behind_a_plate(width: f64, side: f64) -> f64 {
+    // The plate fills the section and moves along x with all the water.
+    let start = if side > 0. { 2.52 } else { 5.48 - width };
+    let mesh = block([start * H, -0.5, -0.5], [(start + width) * H, 1.5, 1.5]);
+    let crossed = [[false; 2], [true; 2], [true; 2]];
+    let mut physics = Physics::default();
+    let inflow = Inflow {
+        liquid_fraction: 1.,
+        ..AIR
+    };
+    physics.open_boundaries.0[0].fill(Some(OpenFace::Pressure {
+        pressure_pa: 0.,
+        inflow,
+    }));
+    let mut tank = tank(&grid(), &[1.; 512], physics, &[&mesh], crossed).unwrap();
+    let motion = RigidWallVelocity {
+        translation_m_s: [side * H, 0., 0.],
+        ..REST
+    };
+    // The water on one side also circles about x.
+    let still = |x: f64, middle: f64| side * (x - middle) > 0.;
+    let middle = (start + 0.5 * width) * H;
+    let wave = |x: f64| (std::f64::consts::PI * x).sin();
+    let psi = |y: f64, z: f64| 0.1 * wave(y) * wave(z);
+    tank.initialize_velocity(motion, |axis, p| {
+        let [x, y, z] = p.map(|i| i as f64 * H);
+        let half = 0.5 * H;
+        match axis {
+            Axis::X => side * H,
+            _ if still(x + half, middle) => 0.,
+            Axis::Y => (psi(y, z + H) - psi(y, z)) / H,
+            Axis::Z => (psi(y, z) - psi(y + H, z)) / H,
+        }
+    })
+    .unwrap();
+    let mut worst = 0f64;
+    let mut circling = 0f64;
+    for step in 1..=20 {
+        tank.step(0.05, motion, |_| false).unwrap();
+        let middle = middle + side * H * 0.05 * f64::from(step);
+        for axis in [Axis::Y, Axis::Z] {
+            let grid = tank.state().geometry();
+            let open = tank.state().cut_cell_geometry().unwrap().open_areas(axis);
+            let [nx, ny, _] = grid.face_counts(axis);
+            for (i, &u) in tank.state().velocity(axis).iter().enumerate() {
+                let p = [i % nx, i / nx % ny, i / (nx * ny)];
+                let x = grid.face_position(axis, p).unwrap()[0];
+                if open[i] == 0. {
+                    continue;
+                }
+                let side = if still(x, middle) {
+                    &mut worst
+                } else {
+                    &mut circling
+                };
+                *side = side.max(u.abs());
+            }
+        }
+    }
+    assert!(circling > 0.2, "{circling}");
+    worst
+}
+
+#[test]
+fn water_does_not_pass_its_momentum_through_a_thin_plate() {
+    for width in [1.1, 1.5, 1.9, 2.4] {
+        for side in [1., -1.] {
+            let speed = speed_behind_a_plate(width, side);
+            println!("{width} voxels, side {side}: {speed:.2e} m/s");
+            assert!(speed < 1e-9, "{width} voxels, side {side}: {speed} m/s");
+        }
+    }
+}

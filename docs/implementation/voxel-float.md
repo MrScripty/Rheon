@@ -44,17 +44,17 @@ Waves of 40 mm, swing from peak to peak:
 | Time | | Surge | Heave | Pitch |
 | --- | --- | ---: | ---: | ---: |
 | 3.6 to 6 s, before the waves return | Theory | 36.7 mm | 49.7 mm | 3.30° |
-| | 60 voxels/m | 37.8 mm | 49.8 mm | 4.51° |
-| | 100 voxels/m | 38.5 mm | 49.5 mm | 3.62° |
+| | 60 voxels/m | 38.1 mm | 49.6 mm | 4.45° |
+| | 100 voxels/m | 38.7 mm | 49.3 mm | 3.27° |
 | 6 to 8.4 s | Theory | 33.3 mm | 45.1 mm | 3.00° |
-| | 60 voxels/m | 33.3 mm | 42.7 mm | 3.33° |
-| | 100 voxels/m | 33.2 mm | 42.0 mm | 2.89° |
+| | 60 voxels/m | 33.1 mm | 42.8 mm | 3.41° |
+| | 100 voxels/m | 33.1 mm | 42.3 mm | 2.98° |
 | 8.4 to 10.8 s | Theory | 32.9 mm | 44.5 mm | 2.97° |
-| | 60 voxels/m | 34.6 mm | 43.8 mm | 3.83° |
-| | 100 voxels/m | 34.1 mm | 43.2 mm | 3.17° |
+| | 60 voxels/m | 34.3 mm | 43.8 mm | 3.24° |
+| | 100 voxels/m | 33.8 mm | 43.7 mm | 3.32° |
 
-- At 100 voxels per metre surge is within 5%, heave within 7% and pitch within 10% of
-  theory. Pitch at 60 is up to 37% too large.
+- At 100 voxels per metre surge is within 6%, heave within 7% and pitch within 12% of
+  theory. Pitch at 60 is up to 35% too large.
 - The motion still settles in the first interval. Theory describes waves that have
   always been there.
 
@@ -64,22 +64,32 @@ are rough. They cover 6 s that cannot be matched to the times of these runs exac
 
 | | Measured | 4.8 to 6 s | 7.2 to 8.4 s |
 | --- | ---: | ---: | ---: |
-| Heave, lowest to highest | about 95 mm | 98 mm | 95 mm |
-| Pitch, lowest to highest | about 22° | 18.8° | 13.5° |
-| Drift | about 105 mm/s | 84 mm/s | 86 mm/s |
+| Heave, lowest to highest | about 95 mm | 98 mm | 96 mm |
+| Pitch, lowest to highest | about 22° | 16.4° | 11.4° |
+| Drift | about 105 mm/s | 87 mm/s | 87 mm/s |
+
+The drift is the mean from one crest of the heave to the next, from 5.3 to 7.8 s. The
+box moves with the waves and meets them every 1.27 s.
 
 - The heave agrees. The box drifts about 20% too slowly.
 - The pitch is too small and keeps falling. The simulations of the paper have the same
   problem to a smaller degree.
-- In waves of 40 mm the box drifts at 11 to 13 mm/s. The measurements show about 24.
+- From 4.8 to 6 s the pitch is 21.2° at 60, 16.4° at 100 and 16.8° at 140 voxels per
+  metre. The match at 60 comes from the coarse grid. Finer grids do not close the gap.
+  The runs at 60 and 140 predate the change that keeps the two sides of a thin wall
+  apart, which moved the pitch at 100 by 0.1°.
+- Before the solver kept the [momentum of water that a moving wall stops or
+  releases](voxel-free-body.md#checks), the pitch was 20.8°, 18.8° and 17.3°. It was
+  closer to the measurement at 100, but still fell on the finer grid.
+- In waves of 40 mm the box drifts at 8 to 13 mm/s. The measurements show about 24.
 
-At 100 voxels per metre the tank has 183,540 voxels. A run of 11.4 s took 2470 steps and
-24 minutes for the low waves, and 5430 steps and 61 minutes for the high ones. Both used 4
-cores and the GPU on a busy machine.
+At 100 voxels per metre the tank has 183,540 voxels. A run of 11.4 s with the low waves
+took 2459 steps and 12 minutes. One of 8.4 s with the high waves took 3877 steps and 23
+minutes. Both used 4 cores and the GPU on a mostly idle machine.
 
 ## Limits
 
 - The drift is too slow in low and high waves. The cause is not known. The experiment has
   gaps between the box and the side walls, and its tank absorbs the returned waves.
-- Finer grids than 100 voxels per metre were not tried.
+- Only the high waves were tried on a finer grid than 100 voxels per metre, up to 6 s.
 - Waves do not break over the box, and it does not touch a wall or another body.

@@ -25,15 +25,20 @@ of the wheel, both after 4.8 turns.
 
 | Quantity | Value |
 | --- | ---: |
-| Head | 1.93 m |
-| Torque on the wheel | 0.85 N m |
-| Shaft power | 134 W |
-| Efficiency | 28% |
+| Head | 1.6 m, uncertain by about 0.3 m |
+| Torque on the wheel | 0.82 N m |
+| Shaft power | 129 W |
+| Efficiency | about 25% |
 
 **This is a demonstration. No measurement of such a pump was available.**
 
-- The flow is not steady. The mean head of a turn was 0.5 m in the first turn
-  and 1.7 m in the fourth, and it rose by another 0.2 m in the fifth.
+- The flow is not steady. The mean head of a turn was 0.6 m in the first turn,
+  1.5 m in the fourth and 1.6 m in the fifth. It depends strongly on small
+  changes to the solver. In the fifth turn, two earlier versions gave 1.93 m and
+  1.32 m. Five turns are too few for a reliable head.
+- The shaft power is steadier. It fell by about 5% in every turn when the solver
+  began to keep the [momentum of water that a moving wall stops or
+  releases](voxel-free-body.md#checks).
 - Only one flow and one grid were run. The blades are 1.9 voxels thick and the
   gap at the tongue is 3.6 voxels wide. The dependence on the grid is not known.
 - There is no turbulence model. The Reynolds number, based on the speed and
@@ -46,14 +51,16 @@ of the wheel, both after 4.8 turns.
 - The head includes the loss of the outlet jet in the open water behind the
   casing. A pump with a pipe at the outlet would recover part of it.
 - The [current wall friction](voxel-pipe.md#friction-at-a-wall) hardly matters
-  here. With the former one the head was 1.91 m and the shaft power the same.
+  here. With the former one the head was 1.91 m instead of 1.93 m and the shaft
+  power the same.
 
 ## Cost
 
-The five turns took 3032 steps and 97 minutes with four CPU threads and the
+The five turns once took 3032 steps and 97 minutes with four CPU threads and the
 pressure on an RTX 5090 Laptop. This is 0.11 million voxels per second. Each
-pressure solve needed about 53 iterations. The example has since got
-[looser limits](voxel-solve-limits.md) and needs about 38.
+pressure solve needed about 53 iterations. With
+[looser limits](voxel-solve-limits.md) and faster code they now take 3027 steps
+and 59 minutes.
 
 The casing never moves, but every step used to trace what its walls sweep past
 and to find the voxels it touches again. A body at rest among moving ones now

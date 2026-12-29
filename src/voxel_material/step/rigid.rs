@@ -1010,7 +1010,7 @@ fn attempt(
         let flows = carried.as_ref().map_or(&patches, |c| &c.patches);
         data.next.store_relative_velocity(flows)?;
     }
-    let sweep_loads = if let Some(carried) = &mut carried {
+    let mut sweep_loads = if let Some(carried) = &mut carried {
         std::mem::take(&mut carried.loads)
     } else {
         let parts = interval.as_deref().map(|data| (data, pressure.as_slice()));
@@ -1026,6 +1026,8 @@ fn attempt(
         }
     }
     drop(carried);
+    #[cfg(test)]
+    load::tests::observe(&sim.state, sweep.velocity, wall.0);
     let transport = sim
         .transport
         .sweep(
@@ -1037,6 +1039,7 @@ fn attempt(
                 dt,
                 wall,
                 momentum_wall: physical,
+                loads: &mut sweep_loads,
                 split: interval
                     .as_deref_mut()
                     .map(|data| (data, patches.as_mut_slice())),
@@ -1046,6 +1049,8 @@ fn attempt(
         )
         .map_err(|err| aggregate(err, transport_used, limit))?;
     drop((patches, pressure));
+    #[cfg(test)]
+    load::tests::observe(&sim.candidate, &sim.candidate.velocity, wall.0);
     let mut reference = sim.reference_volumes;
     let mut budgets = sim.accumulated_budgets;
     let mut cumulative_phase_errors_m3 = [0.; 2];

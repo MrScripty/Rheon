@@ -15,7 +15,8 @@ pub struct BodyLoad {
     /// Velocity of the body and the pivot at the end pose.
     pub motion: RigidWallVelocity,
     /// Pressure that moves the fluid out of the way during the step. Mean
-    /// over both poses. Holds most of the added mass of a driven body.
+    /// over both poses. Holds most of the added mass of a driven body and
+    /// the little momentum that fluid leaves directly at the wall.
     pub transport_pressure: ForceTorque,
     /// Pressure at the end of the step, taken at the cell centres.
     pub pressure: ForceTorque,
@@ -126,4 +127,4 @@ impl MovingCutTank {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

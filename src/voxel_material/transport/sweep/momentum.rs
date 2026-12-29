@@ -7,6 +7,7 @@ use super::{
 use crate::voxel_material::moving::fragments::Budget;
 use crate::voxel_material::moving_share;
 use crate::voxel_material::ordered::{fold, in_blocks, in_order, in_rows};
+use crate::voxel_material::pressure::coupling::column;
 use crate::voxel_material::regular::Run;
 use crate::voxel_material::transport::{MomentumFluxes, adjacent_cell, face_side};
 
@@ -179,6 +180,43 @@ impl Dual<'_> {
         Ok((mass, implicit, error))
     }
 
+    /// Shares of the fluid beside a face that move at its speed at the start,
+    /// on average and at the end of the step. None of it does at a pose that
+    /// blocks the face.
+    fn shares(&self, next: &State, p: Point) -> [f64; 3] {
+        let at = |state: &State| {
+            if state.face_active(self.axis, p) {
+                moving_share(&[state], self.axis, p)
+            } else {
+                0.
+            }
+        };
+        let mean = moving_share(&[self.state, next], self.axis, p);
+        [at(self.state), mean, at(next)]
+    }
+
+    /// The fluid beside a face that does not move at its speed rests at the
+    /// wall. Transport moves the mean share. The start and the end of the step
+    /// have others, so some fluid stops or joins the flow. `speeds` are those
+    /// of the face relative to the wall before and after transport. Returns
+    /// the momentum left over, the fluid concerned in kg, and whether fluid
+    /// that joins slows the flow down.
+    fn settled(
+        &self,
+        next: &State,
+        p: Point,
+        [first, mean, last]: [f64; 3],
+        speeds: [f64; 2],
+    ) -> (f64, f64, bool) {
+        let [old, new] = [self.state, next].map(|s| dual_mass(s, self.axis, p));
+        let before = (first - mean) * old;
+        // All fluid that enters or leaves the control moves.
+        let after = (new - (1. - mean) * old) - last * new;
+        let momentum = before * speeds[0] + after * speeds[1];
+        let mixes = last > 0. && momentum * speeds[1] < 0.;
+        (momentum, before.abs() + after.abs(), mixes)
+    }
+
     fn update(
         &self,
         i: usize,
@@ -187,30 +225,47 @@ impl Dual<'_> {
         weights: &[f64],
         values: &[f64],
     ) -> Result<f64, Error> {
-        let (delta, _) = self.received(i, p, initial, weights, values)?;
+        let delta = self.gain(i, p, initial, weights, values)?;
         transported_speed(initial[i], delta, weights[i].abs())
     }
 
-    /// Momentum in kg m/s that the incoming fluid adds relative to the
-    /// initial speed of this control, and its mass in kg.
-    fn received(
+    /// The sum of [Self::receive] over all sides.
+    fn gain(
         &self,
         i: usize,
         p: Point,
         initial: &[f64],
         weights: &[f64],
         values: &[f64],
-    ) -> Result<(f64, f64), Error> {
-        let u = initial[i];
+    ) -> Result<f64, Error> {
         let mut delta = 0.;
-        let mut incoming = 0.;
+        self.receive(i, p, initial, weights, values, |_, _, _, momentum| {
+            delta += momentum;
+        })?;
+        Ok(delta)
+    }
+
+    /// Momentum in kg m/s that the incoming fluid adds relative to the
+    /// initial speed of this control, for each of its sides. `add` receives
+    /// the axis and side, the incoming mass in kg and the momentum.
+    fn receive(
+        &self,
+        i: usize,
+        p: Point,
+        initial: &[f64],
+        weights: &[f64],
+        values: &[f64],
+        mut add: impl FnMut(Axis, bool, f64, f64),
+    ) -> Result<(), Error> {
+        let u = initial[i];
         self.visit(p, |a, upper, mass| {
             if mass <= 0. {
                 let to = self
                     .flux
                     .momentum_neighbor(self.state, self.axis, p, a, upper);
                 if let Some(q) = to.filter(|_| weights[i] < 0.) {
-                    delta += mass * self.correction([p, q], (a, upper), -mass, initial, weights);
+                    let own = self.correction([p, q], (a, upper), -mass, initial, weights);
+                    add(a, upper, 0., mass * own);
                 }
                 return;
             }
@@ -242,11 +297,79 @@ impl Dual<'_> {
                     initial,
                 )
             };
-            delta += mass * (speed - u);
-            incoming += mass;
-        })?;
-        Ok((delta, incoming))
+            add(a, upper, mass, mass * (speed - u));
+        })
     }
+
+    /// Momentum in kg m/s that a blocked control receives in the voxels below
+    /// and above its face, and the fluid concerned in kg. The wall between
+    /// both keeps them apart.
+    fn received(
+        &self,
+        i: usize,
+        p: Point,
+        initial: &[f64],
+        weights: &[f64],
+        values: &[f64],
+    ) -> Result<[(f64, f64); 2], Error> {
+        let voxels = beside(self.state, self.axis, p);
+        let resident = voxels.map(|q| {
+            let cell = self.state.geometry().cell_unchecked(q);
+            let density = self
+                .state
+                .materials
+                .density(self.state.liquid_fraction()[cell]);
+            0.5 * self.state.size(q) * self.state.wet_volume(cell) * density
+        });
+        let mut sides = resident.map(|mass| (0., mass));
+        self.receive(
+            i,
+            p,
+            initial,
+            weights,
+            values,
+            |a, upper, mass, momentum| {
+                // The rate of the control is the mean of both voxels.
+                let part = if a == self.axis {
+                    [f64::from(u8::from(!upper)), f64::from(u8::from(upper))]
+                } else {
+                    let rates = voxels.map(|q| {
+                        let j = self.flux.j[a.index()][side_face(self.state, a, q, upper)];
+                        // Into the control if fluid enters and out of it otherwise.
+                        let inward = if upper { -j } else { j };
+                        if mass > 0. {
+                            inward.max(0.)
+                        } else {
+                            (-inward).max(0.)
+                        }
+                    });
+                    let low = rates[0] / (rates[0] + rates[1]);
+                    [low, 1. - low]
+                };
+                for (side, part) in sides.iter_mut().zip(part) {
+                    side.0 += part * momentum;
+                    side.1 += part * mass;
+                }
+            },
+        )?;
+        Ok(sides)
+    }
+}
+
+/// Voxels below and above a face inside the tank or at a periodic seam.
+fn beside(state: &State, a: Axis, p: Point) -> [Point; 2] {
+    let d = a.index();
+    let mut low = p;
+    low[d] = state
+        .periodic
+        .previous(d, p[d], state.geometry().counts()[d]);
+    [low, p]
+}
+
+/// Face of a voxel at its lower or upper end along `a`.
+fn side_face(state: &State, a: Axis, mut p: Point, upper: bool) -> usize {
+    p[a.index()] += usize::from(upper);
+    state.geometry().face_unchecked(a, p)
 }
 
 // Repeated transverse transfers can seed a previously quiescent component
@@ -262,29 +385,61 @@ fn transported_speed(old: f64, impulse: f64, mass: f64) -> Result<f64, Error> {
     checked(speed)
 }
 
-/// Momentum in kg m/s of a control whose face the wall blocks.
+/// Momentum in kg m/s relative to the wall that a control beside it has left
+/// over, because the wall blocks its face or covers another part of it.
 struct Excess {
     face: usize,
     momentum: f64,
     /// Fluid that carries it in kg.
     mass: f64,
+    /// Fluid at rest joins the flow through the face itself.
+    mixes: bool,
+    /// The voxel below or above a blocked face that holds the fluid.
+    /// Otherwise it is in both.
+    side: Option<bool>,
+    body: Option<usize>,
 }
 
 /// The wall sets the speed on a blocked face, but the fluid there still has
 /// the momentum it carried in. Pass the difference to the open faces around
-/// it. They change by no more than the speed the wall took away. A wall
-/// without enough fluid nearby keeps the rest. Returns that momentum.
-fn hand_over(next: &mut State, a: Axis, excess: &[Excess]) -> Result<f64, Error> {
+/// it, and to the face itself if a part of it is open. The fluid must reach
+/// them without crossing a wall, which can be thinner than two voxels. They
+/// change by no more than the speed the wall took away. A wall without enough fluid nearby
+/// keeps the rest. `keep` receives that momentum.
+fn hand_over(
+    next: &mut State,
+    a: Axis,
+    excess: &[Excess],
+    mut keep: impl FnMut(&Excess, f64) -> Result<(), Error>,
+) -> Result<(), Error> {
     let d = a.index();
     let dims = next.geometry().face_counts(a);
     let n = next.geometry().counts()[d];
-    let mut kept = 0.;
     for item in excess {
         let p = position(dims, item.face);
-        let mut open = [(0, 0.); 6];
+        let mut open = [(0, 0.); 7];
         let mut total = 0.;
-        for (k, slot) in open.iter_mut().enumerate() {
+        if next.interior_face(a, p) {
+            total = dual_mass(next, a, p) * moving_share(&[next], a, p);
+            open[6] = (item.face, total);
+        }
+        let around = if item.mixes { 0 } else { 6 };
+        for (k, slot) in open[..around].iter_mut().enumerate() {
             let (b, high) = (k / 2, k % 2 == 1);
+            let mut voxels = beside(next, a, p).into_iter().zip([false, true]);
+            let reached = if b == d {
+                item.side.is_none_or(|side| side == high)
+            } else {
+                voxels.any(|(mut q, side)| {
+                    q[b] += usize::from(high);
+                    if next.periodic.0[b] && q[b] == next.geometry().counts()[b] {
+                        q[b] = 0;
+                    }
+                    item.side.is_none_or(|own| own == side) && next.interior_face(Axis::ALL[b], q)
+                })
+            };
+            // The end of the tank beside a face acts as a mirror. Layers of a
+            // flow that does not change along b then stay alike.
             let length = if b == d { n } else { dims[b] };
             let mut q = p;
             q[b] = if high {
@@ -292,6 +447,8 @@ fn hand_over(next: &mut State, a: Axis, excess: &[Excess]) -> Result<f64, Error>
                     p[b] + 1
                 } else if next.periodic.0[b] {
                     0
+                } else if b != d {
+                    p[b]
                 } else {
                     continue;
                 }
@@ -299,10 +456,13 @@ fn hand_over(next: &mut State, a: Axis, excess: &[Excess]) -> Result<f64, Error>
                 p[b] - 1
             } else if next.periodic.0[b] {
                 length - 1
+            } else if b != d {
+                p[b]
             } else {
                 continue;
             };
-            if next.interior_face(a, q) {
+            // At a mirror the face itself takes part again.
+            if (reached || q == p) && next.interior_face(a, q) {
                 let mass = dual_mass(next, a, q) * moving_share(&[next], a, q);
                 *slot = (next.geometry().face_unchecked(a, q), mass);
                 total += mass;
@@ -320,9 +480,11 @@ fn hand_over(next: &mut State, a: Axis, excess: &[Excess]) -> Result<f64, Error>
                 *u = transported_speed(*u, change, 1.)?;
             }
         }
-        kept += (1. - share) * item.momentum;
+        if share < 1. {
+            keep(item, (1. - share) * item.momentum)?;
+        }
     }
-    checked(kept)
+    Ok(())
 }
 
 /// Regular and general pieces of a row.
@@ -693,7 +855,7 @@ impl TransportWorkspace {
                     |found, i| {
                         if weights[i] > 0. {
                             let p = position(dims, i);
-                            let (delta, _) = dual.received(i, p, initial, weights, values)?;
+                            let delta = dual.gain(i, p, initial, weights, values)?;
                             let (mass, _, _) = dual.weights(next, p, volume_error)?;
                             found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
                             found.push((i, transported_speed(initial[i], delta, mass)?));
@@ -723,27 +885,50 @@ impl TransportWorkspace {
             let mut excess: Vec<Excess> = Vec::new();
             let collect = |found: &mut Vec<Excess>, i: usize| -> Result<(), Error> {
                 let p = position(dims, i);
-                if !state.periodic.active_face(d, p[d], n) || next.face_active(a, p) {
+                if !state.periodic.active_face(d, p[d], n) {
                     return Ok(());
                 }
-                let (momentum, mass) = if weights[i] == 0. {
-                    let (momentum, incoming) = dual.received(i, p, initial, weights, values)?;
-                    (momentum, dual_mass(state, a, p) + incoming)
-                } else {
-                    let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
-                    let speed = sweep.momentum_wall.get(end.face_body(a, i))?.speed(d, x)?;
-                    let mass = dual_mass(next, a, p) * moving_share(&[state, next], a, p);
-                    (mass * (end_speed(i, values[i])? - speed), mass)
+                let body = || end.face_body(a, i).or_else(|| cut.face_body(a, i));
+                let mut push = |momentum, mass, mixes, side| -> Result<(), Error> {
+                    if checked(momentum)? != 0. {
+                        found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                        found.push(Excess {
+                            face: i,
+                            momentum,
+                            mass,
+                            mixes,
+                            side,
+                            body: body(),
+                        });
+                    }
+                    Ok(())
                 };
-                if checked(momentum)? != 0. {
-                    found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
-                    found.push(Excess {
-                        face: i,
-                        momentum,
-                        mass,
-                    });
+                if weights[i] == 0. {
+                    if next.face_active(a, p) {
+                        return Ok(());
+                    }
+                    let sides = dual.received(i, p, initial, weights, values)?;
+                    for (side, (momentum, mass)) in [false, true].into_iter().zip(sides) {
+                        push(momentum, mass, false, Some(side))?;
+                    }
+                    Ok(())
+                } else {
+                    let shares = dual.shares(next, p);
+                    if shares == [1.; 3] {
+                        return Ok(());
+                    }
+                    // Only a body covers a part of a face.
+                    let speed = match body() {
+                        Some(id) => {
+                            let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
+                            sweep.momentum_wall.get(Some(id))?.speed(d, x)?
+                        }
+                        None => 0.,
+                    };
+                    let speeds = [initial[i], end_speed(i, values[i])?].map(|u| u - speed);
+                    let (momentum, mass, mixes) = dual.settled(next, p, shares, speeds);
+                    push(momentum, mass, mixes, None)
                 }
-                Ok(())
             };
             in_rows(
                 dims,
@@ -812,7 +997,22 @@ impl TransportWorkspace {
             );
             next.velocity[d] = values;
             closed?;
-            report.wall_momentum_kg_m_s[d] = hand_over(next, a, &excess)?;
+            let kept = &mut report.wall_momentum_kg_m_s[d];
+            hand_over(next, a, &excess, |item, momentum| {
+                *kept = checked(*kept + momentum)?;
+                if let Some(id) = item.body {
+                    let p = position(dims, item.face);
+                    let x = grid.face_position(a, p).ok_or(Error::GeometryMismatch)?;
+                    let mut force = [0.; 3];
+                    force[d] = checked(momentum / sweep.dt)?;
+                    let pivot = sweep.momentum_wall.get(Some(id))?.pivot_m;
+                    let load = sweep.loads.get_mut(id).ok_or(Error::InvalidSolidMotion)?;
+                    for (load, part) in load.iter_mut().zip(column(x, force, pivot)?) {
+                        *load = checked(*load + part)?;
+                    }
+                }
+                Ok(())
+            })?;
             state.periodic.copy_seam(grid, a, initial);
             state.periodic.copy_seam(grid, a, &mut next.velocity[d]);
         }
