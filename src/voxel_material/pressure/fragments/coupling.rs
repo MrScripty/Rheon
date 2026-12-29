@@ -49,7 +49,13 @@ fn motion(wall: RigidWallVelocity) -> Motion {
     [a, b, c, d, e, f]
 }
 
-fn column(point: [f64; 3], area: [f64; 3], pivot: [f64; 3]) -> Result<Motion, Error> {
+/// Force and moment about the pivot that a unit pressure exerts on an area.
+/// Any other force at a point has the same form.
+pub(in crate::voxel_material) fn column(
+    point: [f64; 3],
+    area: [f64; 3],
+    pivot: [f64; 3],
+) -> Result<Motion, Error> {
     let r: [f64; 3] = std::array::from_fn(|d| point[d] - pivot[d]);
     let moment = |a: usize, b: usize| checked(multiply(r[a], area[b])? - multiply(r[b], area[a])?);
     Ok([

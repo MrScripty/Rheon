@@ -16,6 +16,7 @@ use super::{
     FluxTree, TransportWorkspace, VoxelMaterialError as Error, VoxelMaterialState as State,
     checked, close_flux_edge, coordinate, divide, multiply, roundoff, sum,
 };
+use crate::voxel_material::pressure::coupling::Motion;
 use crate::{
     Axis, CutCellGeometry,
     cut_cell::SLIVER,
@@ -33,6 +34,9 @@ pub(in crate::voxel_material) struct Sweep<'a> {
     pub wall: Walls<'a>,
     /// Velocity of the walls without a numerical shift of their pose.
     pub momentum_wall: Walls<'a>,
+    /// Load on each body about its pivot. Gains the momentum that fluid leaves
+    /// at the wall.
+    pub loads: &'a mut [Motion],
     pub split: Option<(
         &'a mut crate::voxel_material::moving::fragments::Interval,
         &'a mut [crate::voxel_material::pressure::FragmentFlow],

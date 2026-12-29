@@ -3,11 +3,44 @@
 use super::super::{FreeBody, MovingCutTank};
 use crate::voxel_material::{
     ForceTorque, MaterialPair, PressureBackend, RigidWallVelocity, VoxelMaterialConfig,
-    VoxelMaterialPhysics,
+    VoxelMaterialPhysics, VoxelMaterialState, moving_share,
 };
 use crate::{Axis, CollisionMesh, CutCellGeometry, GridGeometry, MeshPolicy, PressureSettings};
 
 const CENTER: [f64; 3] = [0.4, 0.5, 0.5];
+
+thread_local! {
+    /// Momentum in kg m/s before and after transport, for each step.
+    static STAGES: std::cell::RefCell<Vec<[f64; 3]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Note the momentum of the water in a periodic tank with one body. Fluid
+/// that does not move at the speed of its face has that of the wall.
+pub fn observe(state: &VoxelMaterialState, velocity: &[Vec<f64>; 3], walls: &[RigidWallVelocity]) {
+    let ([wall], true) = (walls, state.periodic_axes() == [true; 3]) else {
+        return;
+    };
+    let grid = state.geometry();
+    let [n, ..] = grid.counts();
+    let half = |cell| 0.5 * state.wet_volume(cell) * state.density(cell).unwrap_or(0.);
+    let mut total = [0.; 3];
+    for cell in 0..grid.cell_len() {
+        let p = [cell % n, cell / n % n, cell / (n * n)];
+        for (d, axis) in Axis::ALL.into_iter().enumerate() {
+            let mut q = p;
+            q[d] = (p[d] + n - 1) % n;
+            let still = wall.speed(d, grid.face_position(axis, p).unwrap()).unwrap();
+            let speed = if state.face_active(axis, p) {
+                let u = velocity[d][grid.face_unchecked(axis, p)];
+                still + moving_share(&[state], axis, p) * (u - still)
+            } else {
+                still
+            };
+            total[d] += (half(cell) + half(grid.cell_unchecked(q))) * speed;
+        }
+    }
+    STAGES.with_borrow_mut(|stages| stages.push(total));
+}
 
 /// An octahedron with three unequal axes, turned about Z so that a
 /// steady motion along X already produces a side force and a moment.
@@ -113,8 +146,19 @@ fn exchange_error(n: u32) -> [f64; 2] {
     let mut last = [0.; 3];
     while tank.state().time() < 0.2 - 1e-9 {
         let limit = (0.2 / f64::from(n)).min(0.2 - tank.state().time());
+        STAGES.take();
         let step = tank.step_up_to(limit, |_| wall(pivot), |_| false).unwrap();
-        assert!(size(step.transport.wall_momentum_kg_m_s) < 1e-6);
+        // The last pair belongs to the accepted attempt. Transport only
+        // changes the momentum by the part that it reports.
+        let stages = STAGES.take();
+        let [before, after] = stages[stages.len() - 2..] else {
+            unreachable!()
+        };
+        for d in 0..3 {
+            let kept = step.transport.wall_momentum_kg_m_s[d];
+            let error = after[d] - before[d] + kept;
+            assert!(error.abs() < 1e-9, "{n} voxels, axis {d}: {error} kg m/s");
+        }
         pivot[0] += step.dt;
         let load = tank.body_loads()[0];
         for d in 0..3 {
@@ -162,21 +206,21 @@ fn coasting_drift(n: u32) -> f64 {
 #[test]
 fn the_water_gains_the_momentum_that_the_body_reports() {
     let [total, last] = exchange_error(16);
-    assert!(total < 0.15, "{total}");
-    // The end pressure alone misses a quarter of the exchange.
-    assert!(last > 0.2, "{last}");
+    assert!(total < 0.08, "{total}");
+    // The end pressure alone misses a fifth of the exchange.
+    assert!(last > 0.15, "{last}");
 }
 
 #[test]
 fn a_coasting_body_and_the_water_keep_their_momentum() {
     let drift = coasting_drift(16);
-    assert!(drift < 0.1, "{drift}");
+    assert!(drift < 0.06, "{drift}");
 }
 
 #[test]
 #[ignore = "several minutes in release mode"]
 fn the_momentum_error_falls_on_finer_grids() {
-    let errors = [16, 24, 32, 48].map(|n| {
+    let errors = [16, 24, 32, 48, 64].map(|n| {
         let error = [exchange_error(n)[0], coasting_drift(n)];
         println!(
             "{n} voxels: exchange {:.4}, coasting {:.4}",
@@ -185,6 +229,6 @@ fn the_momentum_error_falls_on_finer_grids() {
         error
     });
     for error in 0..2 {
-        assert!(errors[3][error] < 0.7 * errors[0][error], "{errors:?}");
+        assert!(errors[4][error] < 0.7 * errors[0][error], "{errors:?}");
     }
 }
