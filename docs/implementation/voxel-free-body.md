@@ -159,7 +159,7 @@ load capsizes it. The table gives the angle it has turned.
 | Voxels of draft | 1.0 | 1.3 | 1.9 |
 | After 0.1 s | 0.29 rad | 0.28 rad | 0.26 rad |
 | After 0.25 s | 0.91 rad | 0.82 rad | 0.75 rad |
-| After 0.5 s | 2.29 rad | 1.83 rad | 1.47 rad |
+| After 0.5 s | 2.29 rad | 1.83 rad | 1.48 rad |
 
 None of the three is converged. Half the time step changes the angle after
 0.3 s by less than 1%, so the voxel size causes the difference. One short
