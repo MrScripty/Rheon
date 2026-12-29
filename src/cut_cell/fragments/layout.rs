@@ -282,28 +282,32 @@ enum Division {
 const VOXELS: usize = 256;
 
 /// Two boxes have the fewest patches to integrate. Otherwise join small
-/// boxes into pockets. That costs far less than a search for three or four
-/// boxes, which often fails, so the search comes last.
+/// boxes into pockets. That costs far less than the harder proofs for two
+/// boxes or a search for three or four. Both often fail, as beside a slanted
+/// blade, so they come last.
 fn divide(
     sections: &[Section<'_>],
     cell: usize,
     path: Option<&Passage>,
     inner: [[bool; 2]; 3],
 ) -> Result<Partition> {
-    let boxes = |limit| {
-        connectivity::choose(sections, cell, limit, path).map(|(boxes, count)| {
+    let boxes = |limit, joins| {
+        connectivity::choose(sections, cell, limit, joins, path).map(|(boxes, count)| {
             let mut all = [Bounds::CELL; MAX_BOXES];
             all[..count].copy_from_slice(&boxes[..count]);
             Partition::separate(all, count)
         })
     };
     let unresolved = |r: &Result<Partition>| matches!(r, Err(Error::UnresolvedCell { .. }));
-    let mut result = boxes(2);
+    let mut result = boxes(2, false);
     if unresolved(&result) {
         result = connectivity::groups::choose(sections, cell, path);
     }
     if unresolved(&result) {
-        result = boxes(MAX_PARTS);
+        result = boxes(2, true);
+    }
+    if unresolved(&result) {
+        result = boxes(MAX_PARTS, true);
     }
     if unresolved(&result) {
         // Pressure and fluid pass around the edge through the next voxel.

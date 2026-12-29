@@ -76,6 +76,8 @@ struct Search<'a, 'm> {
     cell: usize,
     remaining: usize,
     path: Option<&'a Passage>,
+    /// Also try the costly proof that joins two halves of a box.
+    joins: bool,
 }
 
 impl Search<'_, '_> {
@@ -85,7 +87,7 @@ impl Search<'_, '_> {
         for section in self.sections {
             // Try the additional two-box connectivity proof at the
             // root. Deeper in the search require a direct witness.
-            if root {
+            if root && self.joins {
                 match check_part(section, bounds, self.cell) {
                     Ok(()) => {}
                     Err(Error::UnresolvedCell { .. }) => return Ok(Child::Divide),
@@ -181,11 +183,13 @@ impl Search<'_, '_> {
     }
 }
 
-/// At most `limit` boxes.
+/// At most `limit` boxes. Without `joins` accept only boxes with a simple
+/// proof that their fluid is connected, which is much cheaper.
 pub(in crate::cut_cell::fragments) fn choose(
     sections: &[Section<'_>],
     cell: usize,
     limit: usize,
+    joins: bool,
     path: Option<&Passage>,
 ) -> Result<([Bounds; MAX_PARTS], usize)> {
     let mut search = Search {
@@ -193,6 +197,7 @@ pub(in crate::cut_cell::fragments) fn choose(
         cell,
         remaining: MAX_TRIALS,
         path,
+        joins,
     };
     let layout = search
         .fit(Bounds::CELL, limit, true)?
