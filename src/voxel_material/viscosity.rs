@@ -469,11 +469,12 @@ impl MaterialViscosityWorkspace {
         targets: impl IntoIterator<Item = Target>,
         response: &Response<N>,
     ) -> Result<(), VoxelMaterialError> {
-        self.add_some::<SOLID, N>(state, targets, response, |_| true)
+        self.add_parts::<SOLID, true, N>(state, targets, response, |_| true)
     }
 
-    /// Like [Self::add_response], but only for the chosen targets.
-    fn add_some<const SOLID: bool, const N: usize>(
+    /// Like [Self::add_response], but only for the chosen targets. Without
+    /// `FREE` add only the totals and the parts of fixed targets.
+    fn add_parts<const SOLID: bool, const FREE: bool, const N: usize>(
         &mut self,
         state: &VoxelMaterialState,
         targets: impl IntoIterator<Item = Target>,
@@ -507,8 +508,10 @@ impl MaterialViscosityWorkspace {
                 }
                 continue;
             }
-            self.ku[d][k] = viscous_value(self.ku[d][k] + value)?;
-            self.row_bound[d][k] = upper(self.row_bound[d][k] + response.bound[i])?;
+            if FREE {
+                self.ku[d][k] = viscous_value(self.ku[d][k] + value)?;
+                self.row_bound[d][k] = upper(self.row_bound[d][k] + response.bound[i])?;
+            }
         }
         Ok(())
     }

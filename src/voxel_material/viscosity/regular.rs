@@ -13,7 +13,7 @@ use super::{
 use crate::Axis;
 use crate::voxel_material::{
     face_mass,
-    ordered::{in_order, in_rows},
+    ordered::{in_rows, update},
     regular::{Irregular, Run, merge},
 };
 
@@ -23,6 +23,11 @@ const LANES: usize = 64;
 const WIDE: usize = 32;
 /// Strains of the general kind collected before they are evaluated.
 const BATCH: usize = 1 << 15;
+/// Strains or triples of them held at a time.
+const EVALUATED: usize = 1 << 14;
+/// Smallest group of strains worth handing to another thread.
+#[cfg(feature = "parallel")]
+const GROUP: usize = 512;
 /// Pairs of axes with a shear strain, in the order of the assembly.
 const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
 
@@ -979,35 +984,22 @@ impl Workspace {
         list: &[Found],
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), Error> {
-        in_order(
-            self,
-            list.len(),
-            cancelled,
-            |this, i| {
-                let (cell, bits) = list[i];
-                let p = crate::voxel_material::coordinate(&this.grid, cell);
-                let mut strains = [Strain::<2>::Skipped; 3];
-                if state.solid_cell(p) || near.cell(p) {
-                    return Ok(strains);
+        self.add_found(state, list, cancelled, |this, (cell, bits)| {
+            let p = crate::voxel_material::coordinate(&this.grid, cell);
+            let mut strains = [(Strain::<2>::Skipped, 0); 3];
+            if state.solid_cell(p) || near.cell(p) {
+                return Ok(strains);
+            }
+            for (d, strain) in strains.iter_mut().enumerate() {
+                let bits = bits >> (2 * d) & 3;
+                if bits == 0 {
+                    continue;
                 }
-                for (d, strain) in strains.iter_mut().enumerate() {
-                    if bits >> (2 * d) & 3 == 0 {
-                        continue;
-                    }
-                    let (dofs, weight) = this.normal_strain(state, Region::Whole, p, d)?;
-                    *strain = Strain::new(state, &dofs, weight)?;
-                }
-                Ok(strains)
-            },
-            |this, i, strains| {
-                for (d, strain) in strains.iter().enumerate() {
-                    if let Strain::Ready(targets, response) = strain {
-                        this.add_shares(state, targets, response, list[i].1 >> (2 * d) & 3)?;
-                    }
-                }
-                Ok(())
-            },
-        )
+                let (dofs, weight) = this.normal_strain(state, Region::Whole, p, d)?;
+                *strain = (Strain::new(state, &dofs, weight)?, bits);
+            }
+            Ok(strains)
+        })
     }
 
     fn add_shear(
@@ -1019,43 +1011,249 @@ impl Workspace {
         list: &[Found],
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), Error> {
-        in_order(
-            self,
-            list.len(),
-            cancelled,
-            |this, i| {
-                let i = list[i].0;
-                let p = [i % dims[0], i / dims[0] % dims[1], i / (dims[0] * dims[1])];
-                this.shear_strain(state, Region::Whole, Some(near), pair, p)
-            },
-            |this, i, strain| {
-                if let Strain::Ready(targets, response) = &strain {
-                    this.add_shares(state, targets, response, list[i].1)?;
-                }
-                Ok(())
-            },
-        )
+        self.add_found(state, list, cancelled, |this, (i, bits)| {
+            let p = [i % dims[0], i / dims[0] % dims[1], i / (dims[0] * dims[1])];
+            let strain = this.shear_strain(state, Region::Whole, Some(near), pair, p)?;
+            Ok([(strain, bits)])
+        })
     }
 
-    /// Add a strain to its general samples only. The other ones collect
-    /// their part on their own.
-    fn add_shares<const N: usize>(
+    /// Evaluate the listed strains and add them to their general samples
+    /// only. The other samples collect their part on their own.
+    fn add_found<const N: usize, const M: usize>(
+        &mut self,
+        state: &State,
+        list: &[Found],
+        cancelled: &mut impl FnMut() -> bool,
+        find: impl Fn(&Self, Found) -> Result<[(Strain<N>, u8); M], Error> + Sync,
+    ) -> Result<(), Error> {
+        let mut found = Vec::new();
+        found
+            .try_reserve_exact(list.len().min(EVALUATED))
+            .map_err(|_| Error::AllocationFailed)?;
+        for list in list.chunks(EVALUATED) {
+            found.resize(list.len(), [(Strain::Skipped, 0); M]);
+            let this = &*self;
+            update(&mut found, cancelled, |i, value| {
+                *value = find(this, list[i])?;
+                Ok(())
+            })?;
+            for (strain, bits) in found.as_flattened() {
+                if let Strain::Ready(targets, response) = strain {
+                    self.add_totals(state, targets, response, *bits)?;
+                }
+            }
+            let [x, y, z] = &mut self.ku;
+            let [bx, by, bz] = &mut self.row_bound;
+            add_in_groups(
+                found.as_flattened(),
+                [(x, bx), (y, by), (z, bz)].map(|(force, bound)| Faces {
+                    first: 0,
+                    force,
+                    bound,
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Everything but the forces on free faces.
+    fn add_totals<const N: usize>(
         &mut self,
         state: &State,
         targets: &[Target; N],
         response: &Response<N>,
         bits: u8,
     ) -> Result<(), Error> {
-        let count = bits.count_ones() as usize;
-        if count == N {
-            return self.add_response::<false, N>(state, *targets, response);
-        }
-        let share = count as f64 / N as f64;
+        let share = f64::from(bits.count_ones()) / N as f64;
         let part = Response {
             dissipation: share * response.dissipation,
             work_scale: share * response.work_scale,
             ..*response
         };
-        self.add_some::<false, N>(state, *targets, &part, |i| bits >> i & 1 == 1)
+        self.add_parts::<false, false, N>(state, *targets, &part, |i| bits >> i & 1 == 1)
+    }
+}
+
+/// Force and bound of a range of faces across one axis.
+struct Faces<'a> {
+    first: usize,
+    force: &'a mut [f64],
+    bound: &'a mut [f64],
+}
+
+/// Axis, face, force and bound.
+type Share = (usize, usize, f64, f64);
+
+impl Faces<'_> {
+    fn add(&mut self, (_, face, force, bound): Share) -> Result<(), Error> {
+        let i = face - self.first;
+        self.force[i] = viscous_value(self.force[i] + force)?;
+        self.bound[i] = upper(self.bound[i] + bound)?;
+        Ok(())
+    }
+
+    /// Take the faces below `end` off the front.
+    fn split_to(&mut self, end: usize) -> Self {
+        let count = end.saturating_sub(self.first).min(self.force.len());
+        let (force, rest) = std::mem::take(&mut self.force).split_at_mut(count);
+        self.force = rest;
+        let (bound, rest) = std::mem::take(&mut self.bound).split_at_mut(count);
+        self.bound = rest;
+        let first = self.first;
+        self.first += count;
+        Self {
+            first,
+            force,
+            bound,
+        }
+    }
+}
+
+/// Shares of free faces in the order of the strains.
+fn shares<const N: usize>(found: &[(Strain<N>, u8)]) -> impl Iterator<Item = Share> {
+    found.iter().flat_map(|(strain, bits)| {
+        let ready = match strain {
+            Strain::Ready(targets, response) if !response.empty => Some((targets, response)),
+            _ => None,
+        };
+        ready.into_iter().flat_map(move |(targets, response)| {
+            let chosen = move |i: &usize| bits >> i & 1 == 1 && !targets[*i].fixed;
+            (0..N).filter(chosen).map(move |i| {
+                let Target { axis, index, .. } = targets[i];
+                (axis.into(), index, response.force[i], response.bound[i])
+            })
+        })
+    })
+}
+
+/// Add the forces of the strains. Each face receives its shares in the order
+/// of the strains, so the rounded sums match a serial loop. Every group of
+/// strains owns the faces that no earlier group reaches. It keeps its shares
+/// of the others, which follow once all groups are done.
+fn add_in_groups<const N: usize>(
+    found: &[(Strain<N>, u8)],
+    mut faces: [Faces<'_>; 3],
+) -> Result<(), Error> {
+    #[cfg(feature = "parallel")]
+    if found.len() >= 4 * GROUP && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        let size = found
+            .len()
+            .div_ceil(rayon::current_num_threads())
+            .max(GROUP);
+        let ends = found
+            .par_chunks(size)
+            .map(|found| {
+                shares(found).fold([0; 3], |mut ends, (axis, face, ..)| {
+                    ends[axis] = ends[axis].max(face + 1);
+                    ends
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut rest = faces.each_mut().map(|f| Faces {
+            first: 0,
+            force: &mut *f.force,
+            bound: &mut *f.bound,
+        });
+        let own = ends
+            .iter()
+            .map(|ends| {
+                let [x, y, z] = &mut rest;
+                [
+                    x.split_to(ends[0]),
+                    y.split_to(ends[1]),
+                    z.split_to(ends[2]),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let late = own
+            .into_par_iter()
+            .zip(found.par_chunks(size))
+            .map(|(mut own, found)| {
+                let mut late = Vec::new();
+                for share in shares(found) {
+                    let own = &mut own[share.0];
+                    if share.1 >= own.first {
+                        own.add(share)?;
+                    } else {
+                        late.push(share);
+                    }
+                }
+                Ok(late)
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        for share in late.into_iter().flatten() {
+            faces[share.0].add(share)?;
+        }
+        return Ok(());
+    }
+    for share in shares(found) {
+        faces[share.0].add(share)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forces_have_the_same_bits_on_any_number_of_threads() {
+        const FACES: usize = 4000;
+        let mut seed = 7_u64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        // Strains advance through the faces and also reach far back.
+        let found = (0..20_000)
+            .map(|i| {
+                let targets = std::array::from_fn(|_| Target {
+                    axis: random(3) as u8,
+                    fixed: random(9) == 0,
+                    index: (i * FACES / 20_000).saturating_sub(if random(50) == 0 {
+                        random(FACES)
+                    } else {
+                        random(60)
+                    }),
+                });
+                let response = Response {
+                    empty: random(11) == 0,
+                    strain: 0.,
+                    dissipation: 0.,
+                    work_scale: 0.,
+                    trace_work: 0.,
+                    force: std::array::from_fn(|_| (random(2000) as f64 - 999.5) / 7.),
+                    bound: std::array::from_fn(|_| random(1000) as f64 / 3.),
+                    roundoff: WorkRoundoff::default(),
+                };
+                (Strain::<4>::Ready(targets, response), random(16) as u8)
+            })
+            .collect::<Vec<_>>();
+        let run = |threads| {
+            let mut fields = Box::new([[0.; FACES]; 6]);
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+            pool.unwrap().install(|| {
+                let [x, y, z, bx, by, bz] = fields.each_mut();
+                let faces = [(x, bx), (y, by), (z, bz)].map(|(force, bound)| Faces {
+                    first: 0,
+                    force,
+                    bound,
+                });
+                add_in_groups(&found, faces).unwrap();
+            });
+            fields
+                .as_flattened()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let one = run(1);
+        for threads in [2, 4, 7] {
+            assert!(run(threads) == one, "{threads} threads");
+        }
     }
 }
