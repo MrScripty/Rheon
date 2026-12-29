@@ -140,7 +140,13 @@ impl Section<'_> {
         };
         let mut clear = true;
         self.search(bounds, None, |tri| {
-            if clear {
+            // The mesh tree also offers facets farther away.
+            let apart = |d: usize| {
+                let low = tri[0][d].min(tri[1][d]).min(tri[2][d]);
+                let high = tri[0][d].max(tri[1][d]).max(tri[2][d]);
+                high < bounds.lo[d] - ROUND || low > bounds.hi[d] + ROUND
+            };
+            if clear && !(0..3).any(apart) {
                 let n = normal(tri);
                 let side = |p: Point| (0..3).map(|d| (p[d] - tri[0][d]) * n[d]).sum::<f64>();
                 let margin = (0..3).map(|d| n[d].abs() * pad[d]).sum::<f64>();
