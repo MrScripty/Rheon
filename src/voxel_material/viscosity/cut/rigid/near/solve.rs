@@ -152,7 +152,7 @@ impl Near<'_> {
             let mut strains = Vec::new();
             for i in k * TASK..self.cells.len().min((k + 1) * TASK) {
                 strains.clear();
-                self.strains(i, &mut strains)?;
+                self.strains(i, &mut strains);
                 for strain in &strains {
                     let mut terms = [(0, 0.); 4];
                     for (out, term) in terms.iter_mut().zip(strain.terms()) {
@@ -214,6 +214,7 @@ impl Near<'_> {
         dt: f64,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), Error> {
+        self.add_layers(ws)?;
         let system = self.system()?;
         let count = self.sites.len();
         let mass = |i: usize| self.sites[i].mass;
@@ -311,7 +312,7 @@ impl Near<'_> {
             let mut list = Vec::new();
             for i in k * TASK..self.cells.len().min((k + 1) * TASK) {
                 list.clear();
-                self.strains(i, &mut list)?;
+                self.strains(i, &mut list);
                 let patches = self.cells[i].1.clone();
                 part.patches.extend(patches.map(|i| (i, [0.; 3], 0.)));
                 for strain in &list {

@@ -14,9 +14,9 @@ use super::{
     Axis, CutCellGeometry, Error, Fragments, State, Walls, coordinate, patch_area,
     patches::WetWalls,
 };
-use crate::voxel_material::{carried_mass, ordered::update};
+use crate::voxel_material::{carried_mass, ordered::update, viscosity::wall_law};
 
-mod law;
+mod layer;
 mod opening;
 mod solve;
 
@@ -172,6 +172,8 @@ struct Patch {
     fraction: f64,
     /// Smallest plausible distance of a speed from the patch.
     floor: f64,
+    /// Share of the friction that follows the linear profile.
+    linear: f64,
 }
 
 pub(super) struct Near<'a> {
@@ -179,10 +181,12 @@ pub(super) struct Near<'a> {
     cut: &'a CutCellGeometry,
     walls: Walls<'a>,
     marks: &'a Marks,
-    /// Dynamic viscosity of each voxel with its unresolved eddies. Friction
-    /// at walls is turbulent then.
-    eddies: Option<&'a [f64]>,
+    /// Whether friction at walls follows the law of the wall. That law holds
+    /// for the whole layer up to the next voxels, so the eddies in it must not
+    /// act on the strains here as well.
+    turbulent: bool,
     patches: Vec<Patch>,
+    layers: Vec<layer::Layer>,
     /// Range in `patches` of each marked voxel, in the order of the voxels.
     cells: Vec<(usize, std::ops::Range<usize>)>,
     sites: Vec<Site>,
@@ -197,21 +201,23 @@ impl<'a> Near<'a> {
         walls: Walls<'a>,
         fragments: Option<&'a Fragments>,
         marks: &'a Marks,
-        eddies: Option<&'a [f64]>,
+        turbulent: bool,
     ) -> Result<Self, Error> {
         let mut this = Self {
             state,
             cut,
             walls,
             marks,
-            eddies,
+            turbulent,
             patches: Vec::new(),
+            layers: Vec::new(),
             cells: Vec::new(),
             sites: Vec::new(),
             faces: Default::default(),
         };
         this.find_patches(fragments)?;
         this.find_sites()?;
+        this.find_layers()?;
         Ok(this)
     }
 
@@ -232,6 +238,7 @@ impl<'a> Near<'a> {
                 fraction: wet.fraction,
                 wall: wet.patch,
                 floor: 0.25 * (0..3).map(|d| normal[d].abs() * h[d]).sum::<f64>(),
+                linear: 1.,
             });
         }
         let mut order = (0..self.patches.len()).collect::<Vec<_>>();
@@ -471,23 +478,17 @@ impl<'a> Near<'a> {
     }
 
     /// Strains in one marked voxel and at the edges that belong to it.
-    fn strains(&self, i: usize, out: &mut Vec<Strain>) -> Result<(), Error> {
+    fn strains(&self, i: usize, out: &mut Vec<Strain>) {
         let (cell, patches) = &self.cells[i];
         self.normal_strains(*cell, out);
         for patch in patches.clone() {
-            self.patch_strains(patch, out)?;
+            self.patch_strains(patch, out);
         }
-        self.end_strains(*cell, out)?;
+        self.end_strains(*cell, out);
         self.edges(*cell, |along, p| out.extend(self.shear_strain(along, p)));
-        Ok(())
     }
 
     fn viscosity(&self, cell: usize) -> f64 {
-        self.eddies
-            .map_or_else(|| self.molecular(cell), |eddies| eddies[cell])
-    }
-
-    fn molecular(&self, cell: usize) -> f64 {
         let state = self.state;
         state.materials.viscosity(state.liquid_fraction()[cell])
     }
@@ -624,24 +625,22 @@ impl<'a> Near<'a> {
         Some(strain)
     }
 
-    /// How much more friction a turbulent layer has at a wall than a linear
-    /// profile with the same speed beside it. `wall` gives the speed of the
-    /// wall along an axis, and `kinematic` is the molecular viscosity.
+    /// How much more friction a turbulent layer has at an end of the tank than
+    /// a linear profile with the same speed beside it.
     fn turbulence(
         &self,
         cell: usize,
         (normal, center): (Point, Point),
         floor: f64,
         kinematic: f64,
-        wall: impl Fn(usize, Point) -> Result<f64, Error>,
-    ) -> Result<f64, Error> {
-        if self.eddies.is_none() {
-            return Ok(1.);
+    ) -> f64 {
+        if !self.turbulent {
+            return 1.;
         }
         let grid = self.state.geometry();
         let h = grid.spacing();
         let p = coordinate(grid, cell);
-        // Mean speed relative to the wall and mean distance of the open faces.
+        // Mean speed and mean distance of the open faces.
         let mut speed = [0.; 3];
         let mut distance = 0.;
         for d in 0..3 {
@@ -659,7 +658,7 @@ impl<'a> Near<'a> {
                         at * h[j] - center[j]
                     });
                     let share = s.open / total;
-                    speed[d] += share * (self.speed(i) - wall(d, s.position)?);
+                    speed[d] += share * self.speed(i);
                     from += share * dot(normal, offset).max(floor);
                 }
             }
@@ -668,7 +667,7 @@ impl<'a> Near<'a> {
         let across = dot(speed, normal);
         let along: Point = std::array::from_fn(|d| speed[d] - across * normal[d]);
         let along = dot(along, along).sqrt();
-        Ok(law::factor(along * distance / kinematic))
+        wall_law::factor(along * distance / kinematic)
     }
 
     /// Friction of a layer beside a plane through `center`, measured from the
@@ -730,46 +729,38 @@ impl<'a> Near<'a> {
     /// Friction of one wall patch. The component across the wall has no slope
     /// there in an incompressible fluid, so resisting it as well costs no
     /// accuracy. It keeps thin slivers from moving freely across the wall.
-    fn patch_strains(&self, patch: usize, out: &mut Vec<Strain>) -> Result<(), Error> {
+    fn patch_strains(&self, patch: usize, out: &mut Vec<Strain>) {
         let grid = self.state.geometry();
         let data = &self.patches[patch];
         let mu = self.state.materials.viscosity(data.fraction);
         if mu == 0. {
-            return Ok(());
+            return;
         }
         let p = coordinate(grid, data.wall.cell);
         let center = std::array::from_fn(|j| {
             data.wall.centroid_m[j] - (grid.origin()[j] + grid.spacing()[j] * p[j] as f64)
         });
-        let rho = self.state.materials.density(data.fraction);
-        let plane = (data.normal, center);
-        let more = self.turbulence(data.wall.cell, plane, data.floor, mu / rho, |d, at| {
-            self.wall_speed(Some(data.body), d, at)
-        })?;
         self.layer(
             data.wall.cell,
-            plane,
+            (data.normal, center),
             data.floor,
-            mu * data.area,
+            data.linear * mu * data.area,
             |d, inverse, mut strain| {
                 let along = 0.5 * (1. - data.normal[d] * data.normal[d]);
                 strain.source = Source::Patch(patch, along * inverse);
-                // Only friction along the wall is turbulent.
-                strain.weight *= 1. + 2. * along * (more - 1.);
                 strain.terms[0].relative = true;
                 strain.terms[0].body = Some(data.body);
                 out.push(strain);
             },
         );
-        Ok(())
     }
 
     /// Friction on the ends of the tank that hold the fluid.
-    fn end_strains(&self, cell: usize, out: &mut Vec<Strain>) -> Result<(), Error> {
+    fn end_strains(&self, cell: usize, out: &mut Vec<Strain>) {
         let grid = self.state.geometry();
         let (n, h) = (grid.counts(), grid.spacing());
         let p = coordinate(grid, cell);
-        let mu = self.molecular(cell);
+        let mu = self.viscosity(cell);
         for d in 0..3 {
             for (side, no_slip) in self.state.no_slip_walls.0[d].into_iter().enumerate() {
                 if !no_slip || p[d] != side * (n[d] - 1) || mu == 0. {
@@ -786,8 +777,7 @@ impl<'a> Near<'a> {
                     .state
                     .materials
                     .density(self.state.liquid_fraction()[cell]);
-                let still = |_: usize, _: Point| Ok(0.);
-                let more = self.turbulence(cell, (normal, center), floor, mu / rho, still)?;
+                let more = self.turbulence(cell, (normal, center), floor, mu / rho);
                 self.layer(
                     cell,
                     (normal, center),
@@ -803,7 +793,6 @@ impl<'a> Near<'a> {
                 );
             }
         }
-        Ok(())
     }
 }
 
@@ -823,8 +812,9 @@ pub(super) mod tests {
             cut,
             walls: Walls(&walls),
             marks: &marks,
-            eddies: None,
+            turbulent: false,
             patches: Vec::new(),
+            layers: Vec::new(),
             cells: Vec::new(),
             sites: Vec::new(),
             faces: Default::default(),
@@ -847,7 +837,7 @@ pub(super) mod tests {
         let cut = state.cut_cell_geometry().unwrap();
         let walls = [wall];
         let parts = super::super::tests::parts(state);
-        let near = Near::new(state, cut, Walls(&walls), parts.as_ref(), marks, None).unwrap();
+        let near = Near::new(state, cut, Walls(&walls), parts.as_ref(), marks, false).unwrap();
         let same = |a: &Patch, b: &Patch| {
             dot(a.normal, b.normal) > 1. - 1e-9
                 && (0..3)
@@ -887,11 +877,11 @@ pub(super) mod tests {
                 moved.velocity[site.axis][site.index] =
                     wall.translation_m_s[site.axis] + slope[site.axis] * dot(n, offset);
             }
-            let near = Near::new(moved, cut, Walls(&walls), parts.as_ref(), marks, None).unwrap();
+            let near = Near::new(moved, cut, Walls(&walls), parts.as_ref(), marks, false).unwrap();
             let mut force = [0.; 3];
             let mut strains = Vec::new();
             for i in patches.clone() {
-                near.patch_strains(i, &mut strains).unwrap();
+                near.patch_strains(i, &mut strains);
             }
             for strain in &strains {
                 let stress = strain.weight * near.rate(strain, |_| 0.).unwrap()[0];

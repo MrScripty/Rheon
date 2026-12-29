@@ -57,14 +57,14 @@ impl Workspace {
         // The rows next to the walls do not limit the step.
         let bound = self.spectral_bound();
         if multiply(dt, bound)? <= 1. {
-            // The solver changes the rest of the workspace.
-            let eddies = self.eddy.take();
-            let viscosity = eddies.as_ref().map(|model| model.effective.as_slice());
-            let result = Near::new(state, cut, wall, fragments, &marks, viscosity)
-                .and_then(|near| near.solve(self, dt, &mut cancelled));
-            self.eddy = eddies;
-            result?;
+            Near::new(state, cut, wall, fragments, &marks, self.eddy.is_some())?.solve(
+                self,
+                dt,
+                &mut cancelled,
+            )?;
         }
+        // Turbulent layers on the walls add to the explicit forces.
+        let bound = self.spectral_bound();
         // Partly covered faces lie in marked voxels, so the smaller mass
         // does not enter the bound.
         let mass = |s: &State, axis, p, _| carried_mass(s, axis, p);

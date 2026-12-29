@@ -194,10 +194,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         })?;
         eprintln!("measured torque: {:.3} of laminar flow", measured(reynolds));
     }
-    println!("s,steps,rotor_torque,bore_torque,speed_error");
+    println!("s,steps,rotor_torque,bore_torque,rotor_friction,bore_friction,speed_error");
     let mut request = 0.1 * h;
     let mut steps = 0;
-    let mut mean = [0.; 3];
+    let mut mean = [0.; 5];
     let mut printed = 0.;
     while end - tank.state().time() > 1e-9 * end {
         let limit = request.min(end - tank.state().time());
@@ -210,10 +210,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps += 1;
         let done = end - r.time <= 1e-9 * end;
         let loads = tank.body_loads();
-        for (sum, load) in mean.iter_mut().zip(loads) {
-            *sum += r.dt * load.total().torque_n_m[2] / torque;
+        for (body, load) in loads.iter().enumerate() {
+            mean[body] += r.dt * load.total().torque_n_m[2] / torque;
+            mean[body + 2] += r.dt * load.viscosity.torque_n_m[2] / torque;
         }
-        mean[2] += r.dt;
+        mean[4] += r.dt;
         if r.time < printed + 0.05 * end && !done {
             continue;
         }
@@ -247,13 +248,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
         }
         println!(
-            "{:.3},{steps},{:.4},{:.4},{:.4}",
+            "{:.3},{steps},{:.4},{:.4},{:.4},{:.4},{:.4}",
             r.time,
-            -mean[0] / mean[2],
-            mean[1] / mean[2],
+            -mean[0] / mean[4],
+            mean[1] / mean[4],
+            -mean[2] / mean[4],
+            mean[3] / mean[4],
             (errors[0] / errors[1]).sqrt()
         );
-        mean = [0.; 3];
+        mean = [0.; 5];
     }
     Ok(())
 }

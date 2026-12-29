@@ -14,7 +14,7 @@ fn slope(y: f64) -> f64 {
 
 /// Friction over that of a linear profile with the same `reynolds` number,
 /// which is speed times distance over kinematic viscosity. At least one.
-pub(super) fn factor(reynolds: f64) -> f64 {
+pub(in crate::voxel_material) fn factor(reynolds: f64) -> f64 {
     // The profile is linear up to y⁺ = 1 within 1%.
     if !(reynolds > 1.) {
         return 1.;
