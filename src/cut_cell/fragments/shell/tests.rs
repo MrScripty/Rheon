@@ -432,3 +432,39 @@ fn gathered_facets_measure_exactly_as_a_search_of_the_mesh() {
     }
     assert!(patches > 500, "{patches}");
 }
+
+#[test]
+fn a_path_beside_a_round_wall_ignores_its_far_side() {
+    // A long drum with narrow facets. The search tree returns many of them
+    // that are nowhere near the path.
+    const SIDES: usize = 128;
+    let center = [-6.4, -5.];
+    let at = |radius: f64, angle: f64, z: f64| {
+        let (sin, cos) = angle.sin_cos();
+        [center[0] + radius * cos, center[1] + radius * sin, z]
+    };
+    let step = std::f64::consts::TAU / SIDES as f64;
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for i in 0..SIDES {
+        vertices.extend([-20., 25.].map(|z| at(8., step * i as f64, z)));
+        let [a, b] = [2 * i, 2 * ((i + 1) % SIDES)];
+        faces.extend([[a, b, b + 1], [a, b + 1, a + 1]]);
+        if i > 1 {
+            faces.extend([[0, a, a - 2], [1, a - 1, a + 1]]);
+        }
+    }
+    let drum = mesh(&vertices, faces, MeshPolicy::TwoSidedSurface, false);
+    let section = section(&drum);
+    for z in [0., 0.5, 1.] {
+        for turn in [-0.056, 0.02, 0.056] {
+            let pad = [0.004, 0.004, 1e-9];
+            let misses = |from: f64, to: f64| {
+                let [start, end] = [at(from, 0.64, z), at(to, 0.64 + turn, z)];
+                section.misses_surface(start, end, pad).unwrap()
+            };
+            assert!(misses(8.2, 8.2) && misses(8.05, 8.05) && misses(7.9, 7.9));
+            assert!(!misses(8.2, 7.8) && !misses(7.9, 8.1) && !misses(8., 8.));
+        }
+    }
+}
