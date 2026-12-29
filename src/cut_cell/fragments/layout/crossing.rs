@@ -9,6 +9,10 @@ use crate::cut_cell::{
     fragments::{Bounds, Point, connectivity, piece::Piece, shell::Section},
     swept::BodyMotion,
 };
+use crate::voxel_material::ordered::in_order_by;
+
+/// Voxels that a thread checks at a time.
+const CELLS: usize = 64;
 
 pub(in crate::cut_cell::fragments) struct Passage {
     scale: Scale,
@@ -171,12 +175,8 @@ pub(super) fn add(
     let grid = old.geometry();
     let scale = Scale::new(grid)?;
     let full = grid.cell_volume();
-    for (cell, (&a, &b)) in old
-        .fluid_volumes()
-        .iter()
-        .zip(next.fluid_volumes())
-        .enumerate()
-    {
+    let find = |cell: usize| -> Result<Option<Separator>> {
+        let [a, b] = [old, next].map(|pose| pose.fluid_volumes()[cell]);
         if a == 0.
             || b == 0.
             || a == full
@@ -184,7 +184,7 @@ pub(super) fn add(
             || old.has_split_cell(cell)
             || next.has_split_cell(cell)
         {
-            continue;
+            return Ok(None);
         }
         // Temporary cuts are also needed when two different notches
         // successively enter a voxel through adjacent faces. Comparing
@@ -200,10 +200,10 @@ pub(super) fn add(
                 Ok(a / full + core > 1. + 16. * ROUND || first()?.volume(region)?.value > 0.)
             })? || path.fixed(Bounds::CELL, &first()?)?
             {
-                continue;
+                return Ok(None);
             }
         } else if !motions.is_empty() || a + b > (1. + 16. * ROUND) * full {
-            continue;
+            return Ok(None);
         }
         let pieces = [
             first()?,
@@ -211,23 +211,28 @@ pub(super) fn add(
         ];
         let position = separate(&pieces)?;
         if position.is_none() && path.is_none() {
-            continue;
+            return Ok(None);
         }
         if old.spanning_axis().is_some() {
             return Err(Error::UnresolvedCell { cell });
         }
         // If there is no single plane, require a common subdivision
         // whose wet controls each have a certified path.
-        budget.push(
-            cuts,
-            Separator {
-                cell,
-                strip: None,
-                fixed: position,
-            },
-        )?;
-    }
-    Ok(())
+        Ok(Some(Separator {
+            cell,
+            strip: None,
+            fixed: position,
+        }))
+    };
+    // Few voxels are partly covered, but each of them is expensive.
+    in_order_by(
+        CELLS,
+        cuts,
+        old.fluid_volumes().len(),
+        &mut || false,
+        |_, cell| find(cell),
+        |cuts, _, cut| cut.map_or(Ok(()), |cut| budget.push(cuts, cut)),
+    )
 }
 
 fn separate([a, b]: &[Piece<'_>; 2]) -> Result<Option<Position>> {

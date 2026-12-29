@@ -125,9 +125,29 @@ impl Budget {
         layout: &FragmentLayout,
         cut: &CutCellGeometry,
     ) -> Result<FragmentGeometry> {
-        let geometry = layout
-            .at(cut, self.remaining())
-            .map_err(|e| self.error(e))?;
+        let geometry = layout.at(cut, self.remaining());
+        self.charged(geometry)
+    }
+
+    /// Both poses of a step at once. Each alone may use what is left, and
+    /// both together must fit as well.
+    fn geometries(
+        &mut self,
+        layout: &FragmentLayout,
+        poses: [&CutCellGeometry; 2],
+    ) -> Result<[FragmentGeometry; 2]> {
+        let limit = self.remaining();
+        let mut found = crate::parallel::map_costly(2, |i| layout.at(poses[i], limit));
+        let second = found.pop().ok_or(Error::AllocationFailed)?;
+        let first = found.pop().ok_or(Error::AllocationFailed)?;
+        Ok([self.charged(first)?, self.charged(second)?])
+    }
+
+    fn charged(
+        &mut self,
+        geometry: std::result::Result<FragmentGeometry, CutCellError>,
+    ) -> Result<FragmentGeometry> {
+        let geometry = geometry.map_err(|e| self.error(e))?;
         self.charge(geometry.allocated_bytes())?;
         Ok(geometry)
     }
@@ -168,8 +188,7 @@ impl Interval {
         if previous.is_none() && layout.is_empty() {
             return Ok(None);
         }
-        let first = budget.geometry(&layout, start)?;
-        let second = budget.geometry(&layout, end)?;
+        let [first, second] = budget.geometries(&layout, [start, end])?;
         budget.used -= layout.allocated_bytes();
         drop(layout);
         let mut old = Fragments::empty(first, tags.is_some(), budget)?;
