@@ -225,30 +225,47 @@ impl Dual<'_> {
         weights: &[f64],
         values: &[f64],
     ) -> Result<f64, Error> {
-        let (delta, _) = self.received(i, p, initial, weights, values)?;
+        let delta = self.gain(i, p, initial, weights, values)?;
         transported_speed(initial[i], delta, weights[i].abs())
     }
 
-    /// Momentum in kg m/s that the incoming fluid adds relative to the
-    /// initial speed of this control, and its mass in kg.
-    fn received(
+    /// The sum of [Self::receive] over all sides.
+    fn gain(
         &self,
         i: usize,
         p: Point,
         initial: &[f64],
         weights: &[f64],
         values: &[f64],
-    ) -> Result<(f64, f64), Error> {
-        let u = initial[i];
+    ) -> Result<f64, Error> {
         let mut delta = 0.;
-        let mut incoming = 0.;
+        self.receive(i, p, initial, weights, values, |_, _, _, momentum| {
+            delta += momentum;
+        })?;
+        Ok(delta)
+    }
+
+    /// Momentum in kg m/s that the incoming fluid adds relative to the
+    /// initial speed of this control, for each of its sides. `add` receives
+    /// the axis and side, the incoming mass in kg and the momentum.
+    fn receive(
+        &self,
+        i: usize,
+        p: Point,
+        initial: &[f64],
+        weights: &[f64],
+        values: &[f64],
+        mut add: impl FnMut(Axis, bool, f64, f64),
+    ) -> Result<(), Error> {
+        let u = initial[i];
         self.visit(p, |a, upper, mass| {
             if mass <= 0. {
                 let to = self
                     .flux
                     .momentum_neighbor(self.state, self.axis, p, a, upper);
                 if let Some(q) = to.filter(|_| weights[i] < 0.) {
-                    delta += mass * self.correction([p, q], (a, upper), -mass, initial, weights);
+                    let own = self.correction([p, q], (a, upper), -mass, initial, weights);
+                    add(a, upper, 0., mass * own);
                 }
                 return;
             }
@@ -280,11 +297,79 @@ impl Dual<'_> {
                     initial,
                 )
             };
-            delta += mass * (speed - u);
-            incoming += mass;
-        })?;
-        Ok((delta, incoming))
+            add(a, upper, mass, mass * (speed - u));
+        })
     }
+
+    /// Momentum in kg m/s that a blocked control receives in the voxels below
+    /// and above its face, and the fluid concerned in kg. The wall between
+    /// both keeps them apart.
+    fn received(
+        &self,
+        i: usize,
+        p: Point,
+        initial: &[f64],
+        weights: &[f64],
+        values: &[f64],
+    ) -> Result<[(f64, f64); 2], Error> {
+        let voxels = beside(self.state, self.axis, p);
+        let resident = voxels.map(|q| {
+            let cell = self.state.geometry().cell_unchecked(q);
+            let density = self
+                .state
+                .materials
+                .density(self.state.liquid_fraction()[cell]);
+            0.5 * self.state.size(q) * self.state.wet_volume(cell) * density
+        });
+        let mut sides = resident.map(|mass| (0., mass));
+        self.receive(
+            i,
+            p,
+            initial,
+            weights,
+            values,
+            |a, upper, mass, momentum| {
+                // The rate of the control is the mean of both voxels.
+                let part = if a == self.axis {
+                    [f64::from(u8::from(!upper)), f64::from(u8::from(upper))]
+                } else {
+                    let rates = voxels.map(|q| {
+                        let j = self.flux.j[a.index()][side_face(self.state, a, q, upper)];
+                        // Into the control if fluid enters and out of it otherwise.
+                        let inward = if upper { -j } else { j };
+                        if mass > 0. {
+                            inward.max(0.)
+                        } else {
+                            (-inward).max(0.)
+                        }
+                    });
+                    let low = rates[0] / (rates[0] + rates[1]);
+                    [low, 1. - low]
+                };
+                for (side, part) in sides.iter_mut().zip(part) {
+                    side.0 += part * momentum;
+                    side.1 += part * mass;
+                }
+            },
+        )?;
+        Ok(sides)
+    }
+}
+
+/// Voxels below and above a face inside the tank or at a periodic seam.
+fn beside(state: &State, a: Axis, p: Point) -> [Point; 2] {
+    let d = a.index();
+    let mut low = p;
+    low[d] = state
+        .periodic
+        .previous(d, p[d], state.geometry().counts()[d]);
+    [low, p]
+}
+
+/// Face of a voxel at its lower or upper end along `a`.
+fn side_face(state: &State, a: Axis, mut p: Point, upper: bool) -> usize {
+    p[a.index()] += usize::from(upper);
+    state.geometry().face_unchecked(a, p)
 }
 
 // Repeated transverse transfers can seed a previously quiescent component
@@ -309,13 +394,17 @@ struct Excess {
     mass: f64,
     /// Fluid at rest joins the flow through the face itself.
     mixes: bool,
+    /// The voxel below or above a blocked face that holds the fluid.
+    /// Otherwise it is in both.
+    side: Option<bool>,
     body: Option<usize>,
 }
 
 /// The wall sets the speed on a blocked face, but the fluid there still has
 /// the momentum it carried in. Pass the difference to the open faces around
-/// it, and to the face itself if a part of it is open. They change by no more
-/// than the speed the wall took away. A wall without enough fluid nearby
+/// it, and to the face itself if a part of it is open. The fluid must reach
+/// them without crossing a wall, which can be thinner than two voxels. They
+/// change by no more than the speed the wall took away. A wall without enough fluid nearby
 /// keeps the rest. `keep` receives that momentum.
 fn hand_over(
     next: &mut State,
@@ -337,6 +426,18 @@ fn hand_over(
         let around = if item.mixes { 0 } else { 6 };
         for (k, slot) in open[..around].iter_mut().enumerate() {
             let (b, high) = (k / 2, k % 2 == 1);
+            let mut voxels = beside(next, a, p).into_iter().zip([false, true]);
+            let reached = if b == d {
+                item.side.is_none_or(|side| side == high)
+            } else {
+                voxels.any(|(mut q, side)| {
+                    q[b] += usize::from(high);
+                    if next.periodic.0[b] && q[b] == next.geometry().counts()[b] {
+                        q[b] = 0;
+                    }
+                    item.side.is_none_or(|own| own == side) && next.interior_face(Axis::ALL[b], q)
+                })
+            };
             // The end of the tank beside a face acts as a mirror. Layers of a
             // flow that does not change along b then stay alike.
             let length = if b == d { n } else { dims[b] };
@@ -360,7 +461,8 @@ fn hand_over(
             } else {
                 continue;
             };
-            if next.interior_face(a, q) {
+            // At a mirror the face itself takes part again.
+            if (reached || q == p) && next.interior_face(a, q) {
                 let mass = dual_mass(next, a, q) * moving_share(&[next], a, q);
                 *slot = (next.geometry().face_unchecked(a, q), mass);
                 total += mass;
@@ -753,7 +855,7 @@ impl TransportWorkspace {
                     |found, i| {
                         if weights[i] > 0. {
                             let p = position(dims, i);
-                            let (delta, _) = dual.received(i, p, initial, weights, values)?;
+                            let delta = dual.gain(i, p, initial, weights, values)?;
                             let (mass, _, _) = dual.weights(next, p, volume_error)?;
                             found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
                             found.push((i, transported_speed(initial[i], delta, mass)?));
@@ -787,12 +889,29 @@ impl TransportWorkspace {
                     return Ok(());
                 }
                 let body = || end.face_body(a, i).or_else(|| cut.face_body(a, i));
-                let (momentum, mass, mixes) = if weights[i] == 0. {
+                let mut push = |momentum, mass, mixes, side| -> Result<(), Error> {
+                    if checked(momentum)? != 0. {
+                        found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                        found.push(Excess {
+                            face: i,
+                            momentum,
+                            mass,
+                            mixes,
+                            side,
+                            body: body(),
+                        });
+                    }
+                    Ok(())
+                };
+                if weights[i] == 0. {
                     if next.face_active(a, p) {
                         return Ok(());
                     }
-                    let (momentum, incoming) = dual.received(i, p, initial, weights, values)?;
-                    (momentum, dual_mass(state, a, p) + incoming, false)
+                    let sides = dual.received(i, p, initial, weights, values)?;
+                    for (side, (momentum, mass)) in [false, true].into_iter().zip(sides) {
+                        push(momentum, mass, false, Some(side))?;
+                    }
+                    Ok(())
                 } else {
                     let shares = dual.shares(next, p);
                     if shares == [1.; 3] {
@@ -807,19 +926,9 @@ impl TransportWorkspace {
                         None => 0.,
                     };
                     let speeds = [initial[i], end_speed(i, values[i])?].map(|u| u - speed);
-                    dual.settled(next, p, shares, speeds)
-                };
-                if checked(momentum)? != 0. {
-                    found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
-                    found.push(Excess {
-                        face: i,
-                        momentum,
-                        mass,
-                        mixes,
-                        body: body(),
-                    });
+                    let (momentum, mass, mixes) = dual.settled(next, p, shares, speeds);
+                    push(momentum, mass, mixes, None)
                 }
-                Ok(())
             };
             in_rows(
                 dims,
