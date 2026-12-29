@@ -719,7 +719,10 @@ impl MaterialViscosityWorkspace {
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), VoxelMaterialError> {
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
-        if self.gpu.is_some() && state.stretch.is_none() {
+        if self.gpu.is_some()
+            && !self.eddy.as_ref().is_some_and(|model| model.bodies)
+            && state.stretch.is_none()
+        {
             return self.assemble_cuda(state, region, near, cancelled);
         }
         if let Some(near) = near

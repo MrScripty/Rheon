@@ -101,12 +101,17 @@ struct Part {
 }
 
 impl Near<'_> {
-    fn speed(&self, site: usize) -> f64 {
+    pub(super) fn speed(&self, site: usize) -> f64 {
         let s = &self.sites[site];
         self.state.velocity[s.axis][s.index]
     }
 
-    fn wall_speed(&self, body: Option<usize>, d: usize, at: Point) -> Result<f64, Error> {
+    pub(super) fn wall_speed(
+        &self,
+        body: Option<usize>,
+        d: usize,
+        at: Point,
+    ) -> Result<f64, Error> {
         self.walls.get(body)?.speed(d, at)
     }
 
@@ -147,7 +152,7 @@ impl Near<'_> {
             let mut strains = Vec::new();
             for i in k * TASK..self.cells.len().min((k + 1) * TASK) {
                 strains.clear();
-                self.strains(i, &mut strains);
+                self.strains(i, &mut strains)?;
                 for strain in &strains {
                     let mut terms = [(0, 0.); 4];
                     for (out, term) in terms.iter_mut().zip(strain.terms()) {
@@ -306,7 +311,7 @@ impl Near<'_> {
             let mut list = Vec::new();
             for i in k * TASK..self.cells.len().min((k + 1) * TASK) {
                 list.clear();
-                self.strains(i, &mut list);
+                self.strains(i, &mut list)?;
                 let patches = self.cells[i].1.clone();
                 part.patches.extend(patches.map(|i| (i, [0.; 3], 0.)));
                 for strain in &list {

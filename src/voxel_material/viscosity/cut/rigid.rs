@@ -39,7 +39,7 @@ impl Workspace {
         if state.geometry() != &self.grid {
             return Err(Error::GeometryMismatch);
         }
-        if self.eddy.is_some()
+        if self.eddy.as_ref().is_some_and(|model| !model.bodies)
             || self.sst.is_some()
             || self.quadratic_outer
             || state.uses_wall_strips()
@@ -48,13 +48,22 @@ impl Workspace {
             return Err(Error::InvalidSettings);
         }
         self.reset();
+        if let Some(model) = &mut self.eddy {
+            model.prepare(state, &mut cancelled)?;
+        }
         let marks = Marks::new(cut)?;
         self.assemble_bulk_with_wall(state, Region::Whole, Some(&marks), &mut cancelled)?;
         self.assemble_exterior_shear(state, Region::Whole, Some(&marks), &mut cancelled)?;
         // The rows next to the walls do not limit the step.
         let bound = self.spectral_bound();
         if multiply(dt, bound)? <= 1. {
-            Near::new(state, cut, wall, fragments, &marks)?.solve(self, dt, &mut cancelled)?;
+            // The solver changes the rest of the workspace.
+            let eddies = self.eddy.take();
+            let viscosity = eddies.as_ref().map(|model| model.effective.as_slice());
+            let result = Near::new(state, cut, wall, fragments, &marks, viscosity)
+                .and_then(|near| near.solve(self, dt, &mut cancelled));
+            self.eddy = eddies;
+            result?;
         }
         // Partly covered faces lie in marked voxels, so the smaller mass
         // does not enter the bound.

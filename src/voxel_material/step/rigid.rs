@@ -17,8 +17,8 @@ use super::{
 use crate::{
     Axis, CollisionMesh, CutCellGeometry, GridGeometry,
     voxel_material::{
-        FluidFragment, ForceTorque, FragmentAperture, FragmentConnection, GasTagReport,
-        MovingTransportReport, RigidWallVelocity, StretchedGrid,
+        ChannelEddyViscosity, FluidFragment, ForceTorque, FragmentAperture, FragmentConnection,
+        GasTagReport, MovingTransportReport, RigidWallVelocity, StretchedGrid,
         flux_tree::FluxTree,
         moving::fragments::{Budget, Fragments, Interval, mean_fraction},
         moving::{Walls, next_pose},
@@ -168,6 +168,30 @@ impl MovingCutTank {
             _ => return Err(Error::InvalidSettings),
         };
         Ok(())
+    }
+
+    /// Model turbulent flow around the bodies as a large-eddy simulation. The
+    /// voxels resolve the large eddies. The [wall-adapting local
+    /// viscosity](https://doi.org/10.1023/A:1009995426001) with the
+    /// coefficient `cw`, usually 0.5, stands for the smaller ones. The law of
+    /// the wall for smooth walls gives the friction on bodies and on no-slip
+    /// ends of the tank. It assumes an attached turbulent layer, so the point
+    /// where a laminar layer turns turbulent is not predicted. The bulk
+    /// friction then runs on the CPU. Not available with a [StretchedGrid].
+    pub fn enable_large_eddies(&mut self, cw: f64) -> Result<(), Error> {
+        let sim = &mut self.sim;
+        if sim.state.stretch.is_some() {
+            return Err(Error::UnsupportedCutCellPhysics);
+        }
+        let (used, limit) = (sim.allocated_bytes, sim.config.memory_limit);
+        sim.allocated_bytes = sim.viscosity.enable_body_wale(cw, used, limit)?;
+        Ok(())
+    }
+
+    /// Mean and largest eddy viscosity in the last step, if
+    /// [Self::enable_large_eddies] is on.
+    pub fn eddy_viscosity(&self) -> Option<ChannelEddyViscosity> {
+        self.sim.viscosity.channel_eddy_viscosity()
     }
 
     /// Assemble the bulk viscosity on the first visible GPU. The host adds
