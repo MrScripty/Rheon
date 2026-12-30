@@ -51,10 +51,10 @@ times its area.
 
 | Open part | Theory | Donor, 160 voxels/m | Limited, 160 | Donor, 320 | Limited, 320 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.4 | 8.773 | 8.238 (-6%) | 8.506 (-3%) | 8.478 (-3%) | 8.604 (-2%) |
-| 0.5 | 4.434 | 4.340 (-2%) | 4.595 (+4%) | 4.464 (+1%) | 4.515 (+2%) |
-| 0.6 | 2.303 | 2.127 (-8%) | 2.259 (-2%) | 2.189 (-5%) | 2.173 (-6%) |
-| 0.7 | 1.165 | 1.044 (-10%) | 1.098 (-6%) | 1.095 (-6%) | 1.020 (-12%) |
+| 0.4 | 8.773 | 8.238 (-6%) | 8.641 (-1%) | 8.478 (-3%) | 8.764 (0%) |
+| 0.5 | 4.434 | 4.340 (-2%) | 4.660 (+5%) | 4.464 (+1%) | 4.545 (+3%) |
+| 0.6 | 2.303 | 2.127 (-8%) | 2.298 (0%) | 2.189 (-5%) | 2.167 (-6%) |
+| 0.7 | 1.165 | 1.044 (-10%) | 1.116 (-4%) | 1.095 (-6%) | 0.987 (-15%) |
 
 The runs with `donor` at 320 voxels per metre predate the current [wall
 friction](voxel-pipe.md#friction-at-a-wall). It changes the force at 0.5 from 4.464
@@ -63,7 +63,9 @@ to 4.447.
 The limited method is not always closer. At wide openings and 320 voxels per metre
 it is further from theory, and the force falls on the finer grid. The loss depends
 strongly on how far the jet contracts. A contraction that is 3% too weak lowers the
-force at 0.7 by 13%.
+force at 0.7 by 13%. The limited method now
+[centers the speeds in time](voxel-cylinder.md#momentum-transport). Before, the
+force at 0.7 and 320 voxels per metre was 12% too low, and at 0.4 it was 2% too low.
 
 The half duct is 8 voxels high at 160 voxels per metre and 16 at 320. The
 plate of 2 mm is thinner than a voxel in both.

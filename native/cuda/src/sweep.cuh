@@ -16,7 +16,7 @@ struct Parameters {
 struct View {
     cut::Shape s;
     double *flux[3], *fraction[2];
-    double *weight, *initial, *out;
+    double *weight, *initial, *shift, *out;
     double *width[3], *gap[3];
 };
 
@@ -178,12 +178,15 @@ __device__ double updated(const View& f, const Parameters& a, const Control& c) 
             const double ahead = (enters ? u : next) - donor;
             const double ahead_mass = enters ? own : next_mass;
             const double back = donor - before;
-            const double slope = fmin(fmin(0.25 * fabs(back + ahead), fabs(back)), fabs(ahead));
-            const double kept = fmax(1.0 - fabs(flow) / donor_mass, 0.0);
+            const double limit = fmin(fabs(back), fabs(ahead));
+            const double slope = fmin(0.25 * fabs(back + ahead), limit);
+            const double shift = f.shift[c.index + (enters ? step : 0)];
+            const double most = limit * fmax(1.0 - fabs(flow) / donor_mass, 0.0);
+            const double part = fmin(fmax(slope + (ahead > 0 ? shift : -shift), 0.0), most);
             const bool sloped = donor_mass > 0 && back * ahead > 0 && known;
             auto same = [&](double m) { return m == 0 || similar(m, donor_mass); };
             plain &= !sloped || flow == 0 || (same(before_mass) && same(ahead_mass));
-            const double half = sloped ? copysign(slope * kept, ahead) : 0.0;
+            const double half = sloped ? copysign(part, ahead) : 0.0;
             const double gain = flow * (enters ? donor + half - u : half);
             delta += flow != 0 ? gain : 0.0;
         }
@@ -228,7 +231,7 @@ struct Owner {
         }
         const size_t sums = widest / block_size + 1;
         int code = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-        if (!code) code = cudaMalloc(&storage, (values + 3 * widest + sums) * sizeof(double));
+        if (!code) code = cudaMalloc(&storage, (values + 4 * widest + sums) * sizeof(double));
         if (code) return code;
         double* next = storage;
         auto take = [&](size_t count) { double* v = next; next += count; return v; };
@@ -240,6 +243,7 @@ struct Owner {
         }
         view.weight = take(widest);
         view.initial = take(widest);
+        view.shift = take(widest);
         view.out = take(widest);
         largest = take(sums);
         return 0;
@@ -266,12 +270,13 @@ struct Owner {
         return code ? code : done;
     }
 
-    int run(int d, double share, double* weights, const double* initial, double* out,
-            double* error) {
+    int run(int d, double share, double* weights, const double* initial, const double* shift,
+            double* out, double* error) {
         const int faces = view.s.faces(d), count = blocks(faces);
         parameters.share = share;
         int code = upload(view.weight, weights, faces);
         if (!code) code = upload(view.initial, initial, faces);
+        if (!code && parameters.limited) code = upload(view.shift, shift, faces);
         if (!code) {
             weigh<<<count, block_size, 0, stream>>>(view, parameters, d, faces, largest);
             code = cudaGetLastError();
@@ -323,8 +328,9 @@ extern "C" int rheon_sweep_begin(sweep::Owner* owner, const double* parameters, 
     return owner->begin(parameters, limited, flux, fractions, widths, gaps);
 }
 extern "C" int rheon_sweep_momentum(sweep::Owner* owner, int axis, double share, double* weights,
-                                    const double* initial, double* out, double* error) {
+                                    const double* initial, const double* shift, double* out,
+                                    double* error) {
     DeviceScope scope(0);
     if (scope.status) return scope.status;
-    return owner->run(axis, share, weights, initial, out, error);
+    return owner->run(axis, share, weights, initial, shift, out, error);
 }
