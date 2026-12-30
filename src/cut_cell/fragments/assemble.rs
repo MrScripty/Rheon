@@ -124,10 +124,11 @@ impl FragmentGeometry {
         let mut middle = [[0.; 3]; MAX_BOXES];
         for (index, &bounds) in partition.boxes[..partition.count].iter().enumerate() {
             let part = partition.part(index);
-            if partition.proven(index) {
+            let volume = column.volume(bounds)?;
+            // A dry box has no fluid that could be divided.
+            if volume.value > 0. && partition.proven(index) {
                 column.check_part(bounds, cell)?;
             }
-            let volume = column.volume(bounds)?;
             let size = volume.value * full;
             middle[index] = volume.center();
             if volume.value == 0. {

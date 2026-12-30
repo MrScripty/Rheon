@@ -162,7 +162,7 @@ fn a_stream_with_a_surface_flows_through_unchanged() {
         }),
         LAKE,
     ];
-    let mut center = [0.72, 0.94, 0.77];
+    let mut center = [0.72, 0.91, 0.77];
     let (_, mut tank) = tank((2, -1.), level, open, center);
     tank.set_outside_level(Some(level)).unwrap();
     // The body drifts with the stream, through its surface.
