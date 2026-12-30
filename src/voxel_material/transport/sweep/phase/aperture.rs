@@ -18,7 +18,7 @@ pub(super) struct Openings<'a> {
 
 enum Path<'a> {
     Rest,
-    Mesh(PatchSweep<'a>),
+    Mesh(Box<PatchSweep<'a>>),
     Prism(ApertureSweep),
 }
 
@@ -60,7 +60,7 @@ impl<'a> Openings<'a> {
         } else {
             let motion = BodyMotion::for_walls(walls, dt)?;
             let motion = &motion[..walls.0.len()];
-            Path::Mesh(PatchSweep::from_bodies(a, b, motion, cancel)?)
+            Path::Mesh(Box::new(PatchSweep::from_bodies(a, b, motion, cancel)?))
         };
         Ok(Self { poses, dt, path })
     }
