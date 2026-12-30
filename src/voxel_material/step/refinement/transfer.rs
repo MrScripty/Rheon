@@ -149,7 +149,7 @@ fn fill_cell(
 
 pub(super) fn max_divergence(
     state: &State,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<f64, Error> {
     let mut maximum = 0_f64;
     for i in 0..state.grid.cell_len() {
@@ -193,7 +193,7 @@ pub(super) fn extend(
     new: &mut Simulation,
     block: WallBlock,
     mode: Mode,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<Transfer, Error> {
     let limit = parent.config.pressure.divergence_limit;
     parent

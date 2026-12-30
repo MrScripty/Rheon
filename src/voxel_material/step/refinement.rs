@@ -1009,7 +1009,7 @@ impl RefinedCutCells {
     fn step_internal(
         &mut self,
         requested_dt: f64,
-        cancelled: impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
         audit: Option<&mut momentum::Audit>,
     ) -> Result<RefinedStepReport, Error> {
         self.step_audited(
@@ -1022,7 +1022,7 @@ impl RefinedCutCells {
     fn step_audited(
         &mut self,
         requested_dt: f64,
-        mut cancelled: impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
         mut audit: StepAudit<'_, '_>,
     ) -> Result<RefinedStepReport, Error> {
         let cap = self.parent.limited_dt(requested_dt)?;
@@ -1065,7 +1065,7 @@ impl RefinedCutCells {
                 &mut next,
                 block,
                 self.two_way.into(),
-                &mut cancelled,
+                cancelled,
             )?);
             replacement = Some(next);
             device = bytes;
@@ -1078,7 +1078,7 @@ impl RefinedCutCells {
                 &child.state,
                 block,
                 change.momentum_change,
-                &mut cancelled,
+                cancelled,
             )?;
         }
         for attempt in 1..=MAX_STEP_ATTEMPTS {
@@ -1088,7 +1088,7 @@ impl RefinedCutCells {
                 block,
                 self.two_way,
                 (dt, attempt),
-                &mut cancelled,
+                cancelled,
                 &mut audit,
             ) {
                 Ok(mut report) => {
@@ -1131,7 +1131,7 @@ impl RefinedCutCells {
         block: WallBlock,
         trace: InterfaceAdvection,
         dt: f64,
-        cancelled: &mut impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(TransportReport, TransportReport), Error> {
         let outer = parent.prepare_transport(dt, None, cancelled)?;
         let inner = child.prepare_transport(dt, None, cancelled)?;
@@ -1144,7 +1144,7 @@ impl RefinedCutCells {
         block: WallBlock,
         strain: InterfaceStrain,
         dt: f64,
-        cancelled: &mut impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(ViscosityReport, ViscosityReport, InterfaceViscosity), Error> {
         parent.viscosity.apply_pair(
             &mut parent.candidate,
@@ -1162,7 +1162,7 @@ impl RefinedCutCells {
         block: WallBlock,
         dt: f64,
         coupling: Option<FeedbackPasses>,
-        cancelled: &mut impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
         audit: &mut StepAudit<'_, '_>,
     ) -> Result<
         (
@@ -1249,7 +1249,7 @@ impl RefinedCutCells {
         block: WallBlock,
         two_way: Option<FeedbackPasses>,
         (dt, attempt): (f64, usize),
-        cancelled: &mut impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
         audit: &mut StepAudit<'_, '_>,
     ) -> Result<RefinedStepReport, Error> {
         let partial = child.state.refinement_axes().contains(&true);

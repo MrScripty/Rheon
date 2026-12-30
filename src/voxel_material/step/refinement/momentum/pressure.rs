@@ -15,7 +15,7 @@ impl Levels<'_> {
         start: &State,
         control: &Control<'_>,
         result: &mut RefinedOpenMomentum,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<[f64; 3], Error> {
         let b = &mut result.balance;
         let dt = control.step.dt;

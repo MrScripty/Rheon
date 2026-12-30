@@ -820,17 +820,19 @@ impl MovingCutTank {
         &mut self,
         dt: f64,
         walls: &[RigidWallVelocity],
-        cancelled: impl FnMut(Stage) -> bool,
+        mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<MovingCutStep, Error> {
-        self.step_with(dt, walls, &mut [], cancelled)
+        self.step_with(dt, walls, &mut [], &mut cancelled)
     }
 
+    /// The callback is dynamic so that the solver compiles once, and not
+    /// again for each caller.
     fn step_with(
         &mut self,
         dt: f64,
         walls: &[RigidWallVelocity],
         free: &mut [free::FreeTrial],
-        mut cancelled: impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<MovingCutStep, Error> {
         let sim = &mut self.sim;
         if cancelled(Stage::BeforeTransport) {
@@ -891,7 +893,7 @@ impl MovingCutTank {
                 .as_mut()
                 .filter(|parts| parts.active() || !free.is_empty() || stretched),
             free,
-            &mut cancelled,
+            cancelled,
         );
         let (report, reference, budgets, loads) = match accepted {
             Ok(accepted) => accepted,
@@ -973,7 +975,7 @@ fn attempt(
     used: usize,
     mut interval: Option<&mut Interval>,
     free: &mut [free::FreeTrial],
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<Accepted, Error> {
     let time = checked(sim.state.time() + dt)?;
     if time <= sim.state.time() {
