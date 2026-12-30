@@ -13,10 +13,11 @@ rows along X.
 | Phases | Voxels full of pure water or pure gas in both poses |
 | Flow into the pressure solve | Faces that are fully open in both poses, with fluid on both sides |
 | Cut geometry | Voxels that no wall enters, behind three open faces |
+| Unresolved eddies around bodies | All voxels but those at rest, 64 at a time |
 
 Closed ends across Y and Z can lie within a row. Periodic axes, the ends along
-X, developed flow, turbulence models and friction on the GPU keep the general
-code. So does any piece of a row in which a number is too small or too large.
+X, developed flow, the other turbulence models and friction on the GPU keep the
+general code. So does any piece of a row in which a number is too small or too large.
 
 ## Results stay the same
 
@@ -99,6 +100,22 @@ Least of three runs each on four CPU threads, in turns, on a busy laptop:
 
 Scenes gain where most of the grid holds a single fluid away from walls. In the pump
 and the washer nearly every row meets a wall, and the difference is noise.
+
+### Eddies and the water surface
+
+On the [ship](voxel-ship.md) with 60 voxels per length two passes stood out. Both
+times are for one step with 168,000 voxels on four CPU threads.
+
+| Pass | Before (ms) | After (ms) |
+| --- | ---: | ---: |
+| Viscosity of unresolved eddies | 15.5 | 1.7 |
+| Fluid that leaves each voxel | 47 to 61 | 6 |
+
+The slopes of the speeds and the eddies now come from loops over a row without
+branches. The other pass ran almost on one thread, because the voxels that hold
+both a wall and the surface took turns. It also fitted a surface to traces of
+water that only rounding had left in the air. Such remainders are now removed. A
+mixture that is the same everywhere keeps even the smallest trace.
 
 ## Momentum on the GPU
 
