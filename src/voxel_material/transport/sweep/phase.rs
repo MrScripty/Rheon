@@ -109,6 +109,8 @@ fn relative_change(a: f64, b: f64) -> f64 {
 // can orient a plane and spuriously separate a uniform incoming mixture.
 struct Inventory {
     volume: [f64; 2],
+    /// Sum of the amounts of each phase without their signs.
+    gross: [f64; 2],
     uniform: Option<f64>,
 }
 
@@ -116,6 +118,7 @@ impl Inventory {
     fn new(v: f64, f: f64) -> Self {
         Self {
             volume: phases(v, f),
+            gross: phases(v, f),
             uniform: (v > 0.).then_some(f),
         }
     }
@@ -132,6 +135,30 @@ impl Inventory {
         let [water, gas] = phases(amount, f);
         self.volume[0] += water;
         self.volume[1] += gas;
+        self.gross[0] += water.abs();
+        self.gross[1] += gas.abs();
+    }
+
+    /// Amounts of both phases without what is only rounding. A surface that
+    /// leaves a voxel would otherwise leave such a trace behind. Traces spread,
+    /// and each needs a surface of its own.
+    fn settled(&self) -> [f64; 2] {
+        /// Water that thins out in gas never ends on its own. Gas in water
+        /// does, because its fraction is the difference to one.
+        const VANISHED: f64 = 1e-20;
+        let [water, gas] = std::array::from_fn(|i| {
+            let rounding = 16. * f64::EPSILON * self.gross[i];
+            if self.volume[i] > rounding {
+                self.volume[i]
+            } else {
+                0.
+            }
+        });
+        if water + gas == 0. {
+            // A voxel that all but closes can keep less than that of both.
+            return self.volume.map(|v| v.max(0.));
+        }
+        [if water > VANISHED * gas { water } else { 0. }, gas]
     }
 
     fn fraction(&self, cell: usize, tolerance: f64) -> Result<f64, Error> {
@@ -142,21 +169,16 @@ impl Inventory {
         if water < -tolerance || gas < -tolerance || water + gas <= 0. {
             return Err(Error::InvalidFraction { cell });
         }
-        let f = self
-            .uniform
-            .unwrap_or_else(|| water.max(0.) / (water.max(0.) + gas.max(0.)));
+        let f = self.uniform.unwrap_or_else(|| {
+            let [water, gas] = self.settled();
+            water / (water + gas)
+        });
         if !(0.0..=1.).contains(&f) {
             return Err(Error::InvalidFraction { cell });
         }
         Ok(f)
     }
 }
-
-/// A voxel becomes pure if it holds less than this fraction of one fluid.
-/// The surface leaves such traces behind by rounding. They would spread, and
-/// each would need a surface of its own. The budget of the volume balance
-/// allows for larger rounding errors.
-const TRACE: f64 = 1e-15;
 
 /// Phase traces on the outlets of one row.
 struct Row {
@@ -575,13 +597,6 @@ impl Rows<'_, '_> {
         } else {
             parts.fraction(i, roundoff(16, scale)?)?
         };
-        let value = if value < TRACE {
-            0.
-        } else if value > 1. - TRACE {
-            1.
-        } else {
-            value
-        };
         let actual = phases(v1, value);
         let difference = scalar(
             (actual[0] - parts.volume[0])
@@ -729,4 +744,35 @@ fn swept_volumes(state: &State) -> Result<[f64; 2], Error> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_remainder_of_a_sum_counts_as_rounding() {
+        let fraction = |terms: &[(f64, f64)]| {
+            let mut sum = Inventory::new(1., terms[0].1);
+            for &(amount, f) in &terms[1..] {
+                sum.add(amount, f);
+            }
+            sum.fraction(0, 1e-15).unwrap()
+        };
+        // All water leaves but for the last bit.
+        assert_eq!(fraction(&[(1., 0.3), (-0.3 + 1e-16, 1.), (0.3, 0.)]), 0.);
+        assert_eq!(fraction(&[(1., 0.7), (-0.3 + 1e-16, 0.), (0.3, 1.)]), 1.);
+        // Little water that really flows in stays, and so does a mixture.
+        assert_eq!(fraction(&[(1., 0.), (1., 2e-16)]), 1e-16);
+        assert_eq!(fraction(&[(1., 1e-16), (1., 1e-16)]), 1e-16);
+        // Water that thins out in gas ends.
+        assert_eq!(fraction(&[(1., 0.), (1., 1e-21)]), 0.);
+        // A voxel can close with less than the rounding of both.
+        let sum = Inventory {
+            volume: [1e-20, 3e-20],
+            gross: [1.; 2],
+            uniform: None,
+        };
+        assert!((sum.fraction(0, 1e-15).unwrap() - 0.25).abs() < 1e-15);
+    }
 }
