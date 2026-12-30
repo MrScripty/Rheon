@@ -108,6 +108,6 @@ They are no longer needed.
 - Where a thin plate divides a voxel, both sides share one speed per face. The
   friction there uses half the thickness of the fluid on each side.
 - The rule resolves no boundary layer. A layer thinner than a voxel still gets
-  too little friction, and there is no turbulent wall model for moving bodies.
+  too little friction, and the eddies need a model. See [turbulent walls](voxel-turbulent-walls.md).
 - [Fixed solids](voxel-cut-cells.md) outside of `MovingCutTank` still use the
   former rule.
