@@ -115,6 +115,12 @@ fn compare(make: impl Fn() -> MovingCutTank, method: MomentumTransport, steps: u
         let [rows, general] = pair.each_ref().map(|tank| tank.state());
         assert_alike(rows, general, &format!("{method:?}, step {step}"));
     }
+    // A kernel that gives up gets the same speeds, only slowly.
+    let [rows, general] = pair.map(|tank| tank.sim.transport.row_faces.map(|n| n.into_inner()));
+    println!("{method:?}: {} of {} faces handed back", rows[1], rows[0]);
+    assert!(rows[0] > 1000 * steps, "{rows:?}");
+    assert!(20 * rows[1] < rows[0], "{rows:?}");
+    assert_eq!(general, [0; 2]);
 }
 
 /// Both ways add the same terms in a different order. The pressure solve ends

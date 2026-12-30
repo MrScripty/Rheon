@@ -871,7 +871,13 @@ impl TransportWorkspace {
                             for start in (first..end).step_by(LANES) {
                                 let stop = end.min(start + LANES);
                                 let fresh = &mut fresh[..stop - start];
-                                if kernel.update(start - first, initial, weights, fresh) {
+                                let done = kernel.update(start - first, initial, weights, fresh);
+                                #[cfg(test)]
+                                for faces in &self.row_faces[..2 - usize::from(done)] {
+                                    use std::sync::atomic::Ordering::Relaxed;
+                                    faces.fetch_add(stop - start, Relaxed);
+                                }
+                                if done {
                                     values[start..stop].copy_from_slice(fresh);
                                 } else {
                                     leave(start, stop)?;
