@@ -8,12 +8,12 @@ mod bore;
 mod divided;
 mod regular;
 
-const H: f64 = 0.125;
-const RHO: f64 = 2.;
-const MU: f64 = 0.25;
+pub(super) const H: f64 = 0.125;
+pub(super) const RHO: f64 = 2.;
+pub(super) const MU: f64 = 0.25;
 const DT: f64 = 0.0001;
 const LIMIT: usize = 8 << 20;
-const REST: RigidWallVelocity = RigidWallVelocity {
+pub(super) const REST: RigidWallVelocity = RigidWallVelocity {
     pivot_m: [0.5; 3],
     angular_velocity_rad_s: [0.; 3],
     translation_m_s: [0.; 3],
@@ -41,6 +41,38 @@ fn cuboid(low: [f64; 3], high: [f64; 3]) -> CollisionMesh {
         MeshPolicy::ConvexSolid,
     )
     .unwrap()
+}
+
+/// A plate through a wide tank at an angle about Z, and the direction out of
+/// its upper side.
+pub(super) fn tilted(angle: f64) -> (State, [f64; 3]) {
+    let grid = GridGeometry::new([24, 24, 8], [H; 3], [0.; 3]).unwrap();
+    let (sin, cos) = angle.sin_cos();
+    let straight = cuboid([-0.8, -0.13, 0.13], [0.8, 0.13, 0.87]);
+    let vertices = straight
+        .vertices()
+        .iter()
+        .map(|&[x, y, z]| [1.51 + cos * x - sin * y, 1.52 + sin * x + cos * y, z]);
+    let mesh = CollisionMesh::new(
+        vertices.collect(),
+        straight.triangles().to_vec(),
+        MeshPolicy::ConvexSolid,
+    )
+    .unwrap();
+    let cut =
+        CutCellGeometry::from_fragmented_shell(&grid, &mesh, Default::default(), LIMIT).unwrap();
+    let material = MaterialProperties::new(RHO, MU).unwrap();
+    let count = grid.cell_len();
+    let state = State::new_with_solid(
+        grid,
+        MaterialPair::new(material, material),
+        &vec![1.; count],
+        [false; 3],
+        Some(OccupiedSolid::Cut(cut)),
+        LIMIT,
+    )
+    .unwrap();
+    (state, [-sin, cos, 0.])
 }
 
 fn block(high_x: f64, periodic_x: bool) -> State {

@@ -12,6 +12,7 @@ pub(super) use cut::{Profiles, WallStripAudit, WallStrips};
 pub use cut::{WallSourceResponse, WallStripFootprint, WallStripRegion};
 mod developed;
 mod eddy;
+mod wall_law;
 pub use eddy::ChannelEddyViscosity;
 mod interface;
 mod outer;
@@ -265,6 +266,27 @@ impl Dof {
     ) -> Result<Dof, VoxelMaterialError> {
         Region::Whole.sample(state, axis, p, coefficient)
     }
+}
+
+/// Friction of a turbulent layer on a tank wall beside a voxel, over that of a
+/// linear profile with the same speed.
+fn turbulence(state: &VoxelMaterialState, normal: Axis, p: [usize; 3]) -> f64 {
+    let grid = &state.grid;
+    let speed = Axis::ALL.into_iter().filter(|&axis| axis != normal);
+    let speed = speed.map(|axis| {
+        let mut high = p;
+        high[axis.index()] += 1;
+        let [a, b] = [p, high].map(|p| state.velocity(axis)[grid.face_unchecked(axis, p)]);
+        0.5 * (a + b)
+    });
+    let speed = speed.fold(0_f64, |sum, v| sum.hypot(v));
+    let distance = 0.5 * grid.spacing()[normal.index()];
+    let phase = state.liquid_fraction[grid.cell_unchecked(p)];
+    let kinematic = state.materials.viscosity(phase) / state.materials.density(phase);
+    if kinematic == 0. {
+        return 1.;
+    }
+    wall_law::factor(speed * distance / kinematic)
 }
 
 const EMPTY: Dof = Dof {
@@ -764,7 +786,10 @@ impl MaterialViscosityWorkspace {
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), VoxelMaterialError> {
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
-        if self.gpu.is_some() && state.stretch.is_none() {
+        if self.gpu.is_some()
+            && !self.eddy.as_ref().is_some_and(|model| model.bodies)
+            && state.stretch.is_none()
+        {
             return self.assemble_cuda(state, region, near, cancelled);
         }
         if let Some(near) = near
@@ -876,7 +901,10 @@ impl MaterialViscosityWorkspace {
                     {
                         continue;
                     }
-                    let stiffness = panel_stiffness(state, normal, fluid)?;
+                    let mut stiffness = panel_stiffness(state, normal, fluid)?;
+                    if self.eddy.as_ref().is_some_and(|model| model.bodies) {
+                        stiffness = multiply(stiffness, turbulence(state, normal, fluid))?;
+                    }
                     for tangent in Axis::ALL.into_iter().filter(|&axis| axis != normal) {
                         let a = tangent.index();
                         for offset in [0, 1] {
