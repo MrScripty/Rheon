@@ -21,7 +21,7 @@ pub(super) fn measure(
     block: WallBlock,
     shared: bool,
     dt: f64,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<Stress, Error> {
     let mut stress = Stress::default();
     let mu = parent.materials.viscosity(parent.liquid_fraction()[0]);
@@ -59,7 +59,7 @@ impl Stress {
         covered: Option<WallBlock>,
         shared: bool,
         scale: f64,
-        cancelled: &mut impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         let grid = state.geometry();
         let n = grid.counts();
@@ -169,7 +169,7 @@ impl Stress {
         parent: &State,
         block: WallBlock,
         scale: f64,
-        cancelled: &mut impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         let n = parent.grid.counts();
         let h = parent.grid.spacing();
@@ -231,7 +231,7 @@ impl Stress {
         child: &State,
         block: WallBlock,
         scale: f64,
-        cancelled: &mut impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         let n = child.grid.counts();
         let h = child.grid.spacing();

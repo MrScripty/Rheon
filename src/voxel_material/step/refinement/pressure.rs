@@ -311,7 +311,7 @@ pub(super) fn residual(
     dt: f64,
     iterations: Iterations,
     adjustment: Option<f64>,
-    cancelled: &mut impl FnMut(super::Stage) -> bool,
+    cancelled: &mut dyn FnMut(super::Stage) -> bool,
 ) -> Result<Residual, Error> {
     let applied = parent.transport.pressure_scratch();
     let pressures = Pressures::new(

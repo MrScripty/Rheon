@@ -10,7 +10,7 @@ fn offset(
     old: &State,
     previous: WallBlock,
     block: WallBlock,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<f64, Error> {
     let coarse = parent.pressure().ok_or(Error::UnsupportedWallRefinement)?;
     let fine = old.pressure().ok_or(Error::UnsupportedWallRefinement)?;
@@ -48,7 +48,7 @@ pub(super) fn extend(
     previous: WallBlock,
     dest: &mut State,
     block: WallBlock,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<(), Error> {
     // A pressure opening fixes the absolute gauge. Align a previously
     // closed overlap to the physical parent when the block first reaches

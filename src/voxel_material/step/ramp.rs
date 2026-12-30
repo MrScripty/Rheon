@@ -282,7 +282,7 @@ impl Simulation {
         dt: f64,
         midpoint: Option<&State>,
         set_interface: impl FnOnce(&mut State, &State) -> Result<(), Error>,
-        cancelled: &mut impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         let start = midpoint.unwrap_or(&self.state);
         if !self.sampling(start) {
@@ -346,7 +346,7 @@ impl Simulation {
     pub(super) fn restore_start_velocity(
         &mut self,
         midpoint: Option<&State>,
-        cancelled: &mut impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         let start = midpoint.unwrap_or(&self.state);
         if !self.sampling(start) {
