@@ -56,6 +56,12 @@ fn savitsky(trim_deg: f64, wetted: f64, speed_coefficient: f64) -> f64 {
     trim_deg.powf(1.1) * (0.012 * wetted.sqrt() + buoyancy)
 }
 
+/// Distance of the force from the trailing edge over the wetted length, from
+/// the same measurements.
+fn savitsky_center(wetted: f64, speed_coefficient: f64) -> f64 {
+    0.75 - 1. / (5.21 * (speed_coefficient / wetted).powi(2) + 2.39)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let (args, backend) = match args.as_slice() {
@@ -210,12 +216,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         eprintln!(
             "{:.1} to {:.1} beams: lift {lift:.4} (Savitsky {:.4} for a wetted length of \
              {wetted:.3} beams), drag {drag:.4} (friction {friction:.4}, lift times slope {:.4}), \
-             force {:.2} of the wetted length ahead of the trailing edge",
+             force {:.3} (Savitsky {:.3}) of the wetted length ahead of the trailing edge",
             from * way,
             to * way,
             savitsky(trim_deg, wetted, coefficient),
             lift * trim.tan(),
             center / wetted,
+            savitsky_center(wetted, coefficient),
         );
     }
     Ok(())
