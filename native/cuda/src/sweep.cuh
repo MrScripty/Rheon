@@ -1,6 +1,6 @@
-// Momentum transport of a moving tank for faces in open fluid. Every value
-// agrees in every bit with src/voxel_material/transport/sweep/rows.rs. The host
-// treats the faces near walls, water surfaces and the ends of the domain.
+// Momentum transport of a moving tank for faces in open fluid. The speeds agree
+// to rounding with src/voxel_material/transport/sweep/rows.rs. The host treats
+// the faces near walls, water surfaces and the ends of the domain.
 //
 // NaN marks work for the other side. A face with a NaN weight on entry is
 // plain. The host does what is still NaN on return.
