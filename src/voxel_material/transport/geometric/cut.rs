@@ -203,8 +203,9 @@ fn solve(
 }
 
 // A solve measures the same column many times. Keep its projected facets, and
-// visit the tree of the mesh again only if there are more than this.
-const CACHE: usize = 1024;
+// visit the tree of the mesh again only if there are more than this. Tests use
+// a low limit to cover that too.
+const CACHE: usize = if cfg!(test) { 16 } else { 1024 };
 struct Columns<'a> {
     geometry: &'a CutCellGeometry,
     p: [usize; 3],
