@@ -1047,6 +1047,9 @@ impl<'a> PressureOperator<'a> {
     }
 
     fn add_open_diagonal(&self, p: &[f64], out: &mut [f64]) -> Result<(), OperatorError> {
+        if let (Some(open), Some(prepared)) = (self.open, &self.prepared_box) {
+            return self.add_open_rows(open, prepared.face_weights, p, out);
+        }
         self.pressure_faces(|row, coefficient, _| {
             out[row] += coefficient * p[row];
             if !out[row].is_finite() {
@@ -1054,6 +1057,55 @@ impl<'a> PressureOperator<'a> {
             }
             Ok(())
         })
+    }
+
+    /// [Self::add_open_diagonal] for prepared weights, along whole rows of the
+    /// openings. This runs in every iteration.
+    fn add_open_rows(
+        &self,
+        open: OpenPressureBoundary<'_>,
+        weights: [&[f64]; 3],
+        p: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), OperatorError> {
+        let n = self.grid.counts();
+        let mut finite = true;
+        for axis in Axis::ALL {
+            let d = axis.index();
+            // Rows run along x, or along y on the ends of x.
+            let along = usize::from(d == 0);
+            let across = 3 - d - along;
+            let faces = self.grid.face_counts(axis);
+            let step = [[1, 1], [n[0], faces[0]]][along];
+            for side in [0, 1] {
+                if open.pressure[d][side].is_none() {
+                    continue;
+                }
+                for row in 0..n[across] {
+                    let mut face = [0; 3];
+                    face[across] = row;
+                    let mut cell = face;
+                    cell[d] = side * (n[d] - 1);
+                    face[d] = side * n[d];
+                    let cell = self.grid.cell_unchecked(cell);
+                    let face = self.grid.face_unchecked(axis, face);
+                    let mut add = |cell: usize, face: usize| {
+                        let coefficient = 2.0 * weights[d][face];
+                        let value = out[cell] + coefficient * p[cell];
+                        finite &= coefficient.is_finite() && value.is_finite();
+                        out[cell] = value;
+                    };
+                    for i in 0..n[along] {
+                        add(cell + i * step[0], face + i * step[1]);
+                    }
+                }
+            }
+        }
+        if finite {
+            Ok(())
+        } else {
+            Err(OperatorError::ArithmeticFailure)
+        }
     }
 
     fn add_periodic_edges(&self, pressure: &[f64], out: &mut [f64]) -> Result<(), OperatorError> {
@@ -1755,6 +1807,55 @@ mod fixed_box_tests {
                 expected[n - 1] -= 2.;
                 assert_eq!(product, expected);
             }
+        }
+    }
+
+    // Cells on edges and corners of the box touch several openings.
+    #[test]
+    fn rows_of_open_faces_match_single_faces_bit_for_bit() {
+        let grid = GridGeometry::new([5, 4, 3], [0.15, 0.26, 0.31], [0.0; 3]).unwrap();
+        let density = Axis::ALL.map(|axis| {
+            (0..grid.face_len(axis))
+                .map(|i| 1.0 + (i * 7 % 17) as f64 * 2.3)
+                .collect::<Vec<_>>()
+        });
+        let p = (0..grid.cell_len())
+            .map(|i| (i * 11 % 19) as f64 - 7.7)
+            .collect::<Vec<_>>();
+        for closed in 0..6 {
+            let mut pressure = [[Some(1.0); 2]; 3];
+            pressure[closed / 2][closed % 2] = None;
+            let op = PressureOperator::with_periodic_face_densities(
+                &grid,
+                density.each_ref().map(Vec::as_slice),
+                PeriodicAxes::default(),
+            )
+            .unwrap()
+            .with_open_faces(Some(OpenPressureBoundary {
+                profile: None,
+                pressure,
+                normal_velocity: [[0.0; 2]; 3],
+            }));
+            let mut weights = Axis::ALL.map(|axis| vec![0.0; grid.face_len(axis)]);
+            let mut diagonal = vec![0.0; grid.cell_len()];
+            let prepared = op
+                .prepare_box(weights.each_mut().map(Vec::as_mut_slice), &mut diagonal)
+                .unwrap();
+            let [mut single, mut rows] = [0.5, 0.5].map(|v| vec![v; p.len()]);
+            prepared
+                .pressure_faces(|cell, coefficient, _| {
+                    single[cell] += coefficient * p[cell];
+                    Ok(())
+                })
+                .unwrap();
+            prepared.add_open_diagonal(&p, &mut rows).unwrap();
+            assert_eq!(single, rows);
+            let mut endless = p.clone();
+            endless[0] = f64::INFINITY;
+            assert_eq!(
+                prepared.add_open_diagonal(&endless, &mut rows),
+                Err(OperatorError::ArithmeticFailure)
+            );
         }
     }
 
