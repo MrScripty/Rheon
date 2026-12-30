@@ -18,7 +18,7 @@ use crate::Axis;
 use crate::parallel::{for_each_row_of, maximum};
 
 /// Sweeps in each order on the coarsest level.
-const COARSE_SWEEPS: usize = 8;
+const COARSE_SWEEPS: usize = 3;
 // Piecewise constant prolongation concentrates the gradient on one face
 // in two. A positive correction scale preserves symmetry and definiteness.
 const CORRECTION: f32 = 1.7;
@@ -569,12 +569,16 @@ impl Level {
                 }
                 let children = layers[0].children(i);
                 let mut sum = 0.;
-                for (values, shift) in rows.iter().flatten() {
-                    // Every second cell of the row has this color.
-                    let first = (children.start + 1 - shift) / 2;
-                    let end = (children.end + 1 - shift) / 2;
-                    for value in &values[first..end] {
-                        sum += value;
+                if children.len() == 2 {
+                    // One of both has this color.
+                    for (values, shift) in rows.iter().flatten() {
+                        sum += values[(children.start + 1 - shift) / 2];
+                    }
+                } else {
+                    for (values, shift) in rows.iter().flatten() {
+                        if children.start % 2 == *shift {
+                            sum += values[children.start / 2];
+                        }
                     }
                 }
                 *out = sum;
