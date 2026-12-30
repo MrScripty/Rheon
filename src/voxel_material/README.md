@@ -87,6 +87,8 @@ and 4% of the lift of an independent solution. A
 A [centrifugal pump](../../docs/implementation/voxel-pump.md) reports its head and
 efficiency. A [pipe that widens](../../docs/implementation/voxel-pipe.md) and a cylinder that
 turns in a bore check wall friction against exact solutions.
+The walls of fast flow follow a [law for turbulent
+layers](../../docs/implementation/voxel-turbulent-walls.md).
 [Whole rows](../../docs/implementation/voxel-whole-rows.md) of plain voxels skip the
 general treatment next to walls.
 [Waves in a tank](../../docs/implementation/voxel-waves.md) check the height,

@@ -55,26 +55,29 @@ to 40. A time unit is the time in which the surface moves by one diameter.
 
 | Reynolds number | Voxels | Model | Cylinder | Bore |
 | ---: | ---: | --- | ---: | ---: |
-| 8,000 | 8 | on | 8.5 | 6.4 |
-| 8,000 | 16 | on | 8.9 | 10.0 |
+| 8,000 | 8 | on | 8.3 | 6.7 |
+| 8,000 | 16 | on | 8.7 | 10.0 |
 | 8,000 | 8 | off | 10.1 | 9.9 |
 | 8,000 | 16 | off | 14.9 | 16.4 |
 | 8,000 | | Reference | 9.2 to 9.6 | 9.2 to 9.6 |
-| 50,000 | 8 | on | 30.8 | 17.7 |
-| 50,000 | 16 | on | 26.3 | 22.9 |
+| 50,000 | 8 | on | 29.9 | 18.5 |
+| 50,000 | 16 | on | 25.6 | 23.6 |
 | 50,000 | 8 | off | 14.2 | 12.8 |
 | 50,000 | | Reference | 31.8 | 31.8 |
 
 The references are the [fit of Wendt's measurements and a resolved
 simulation](https://www.math.purdue.edu/~sdong/PDF/TaylorCouette_JFM07.pdf) at 8,000,
 and the fit alone at 50,000.
+The rows without the model were measured before the transport was [centered in
+time](voxel-cylinder.md#momentum-transport). With the model that changed the torques by
+5% at most.
 
 - Without the model the torque at 8,000 is close on the coarse grid only by
   chance. It moves away from the reference on the finer one.
 - With the model the mean of both torques at 8,000 is inside the reference range at
-  16 voxels, and 19% below it at 8. The cylinder is 3% below the range and the bore
-  4% above it at 16.
-- At 50,000 the cylinder is 17% and the bore 28% too low at 16 voxels. Without the
+  16 voxels, and 19% below it at 8. The cylinder is 6% below the range and the bore
+  5% above it at 16.
+- At 50,000 the cylinder is 20% and the bore 26% too low at 16 voxels. Without the
   model they are 55% and 60% too low at 8 voxels.
 - **Both torques should be equal in steady flow and are not.** The transport of
   momentum loses angular momentum on coarse grids. A budget at 8 voxels found
