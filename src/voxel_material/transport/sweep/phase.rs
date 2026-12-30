@@ -152,6 +152,12 @@ impl Inventory {
     }
 }
 
+/// A voxel becomes pure if it holds less than this fraction of one fluid.
+/// The surface leaves such traces behind by rounding. They would spread, and
+/// each would need a surface of its own. The budget of the volume balance
+/// allows for larger rounding errors.
+const TRACE: f64 = 1e-15;
+
 /// Phase traces on the outlets of one row.
 struct Row {
     /// Initial fraction, if the row needs the coupled solve.
@@ -568,6 +574,13 @@ impl Rows<'_, '_> {
             work.get(next, i)
         } else {
             parts.fraction(i, roundoff(16, scale)?)?
+        };
+        let value = if value < TRACE {
+            0.
+        } else if value > 1. - TRACE {
+            1.
+        } else {
+            value
         };
         let actual = phases(v1, value);
         let difference = scalar(
