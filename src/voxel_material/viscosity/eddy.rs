@@ -136,8 +136,11 @@ impl Wale {
                 let mu = state.materials.viscosity(phase);
                 *effective = mu;
                 if volume > 0. {
-                    let g = gradient(state, coordinate(grid, i))?;
-                    let nu = checked(wale::kinematic(g, width, cw))?;
+                    let p = coordinate(grid, i);
+                    let size = state.size(p);
+                    let volume = size * volume;
+                    let g = gradient(state, p)?;
+                    let nu = checked(wale::kinematic(g, size.cbrt() * width, cw))?;
                     let rho = state.materials.density(phase);
                     *effective = checked(mu + multiply(rho, nu)?)?;
                     *sum += nu * volume;
@@ -164,11 +167,13 @@ impl Wale {
 // derivatives use centred differences of component averages in adjacent
 // volumes. Use odd reflection at no-slip walls and zero normal slope
 // for tangential velocity at slip walls and open ends. The faces of a cut
-// solid hold the speed of its wall.
+// solid hold the speed of its wall. Between layers of different width weigh
+// the slopes on both sides so that a parabola keeps its exact slope.
 pub(super) fn gradient(state: &State, p: [usize; 3]) -> Result<[[f64; 3]; 3], Error> {
     let grid = state.geometry();
     let n = grid.counts();
     let h = grid.spacing();
+    let stretch = state.stretch.as_deref();
     let mut g = [[0.; 3]; 3];
     for axis in Axis::ALL {
         let a = axis.index();
@@ -177,7 +182,8 @@ pub(super) fn gradient(state: &State, p: [usize; 3]) -> Result<[[f64; 3]; 3], Er
         // 1.95 can apply the change to the caller's copy at opt-level 1.
         let next = |q: [usize; 3]| std::array::from_fn(|d| q[d] + usize::from(d == a));
         let avg = |q| 0.5 * speed(q) + 0.5 * speed(next(q));
-        g[a][a] = divide(checked(speed(next(p)) - speed(p))?, h[a])?;
+        let width = stretch.map_or(1., |s| s.width(a, p[a]));
+        g[a][a] = divide(checked(speed(next(p)) - speed(p))?, width * h[a])?;
         for b in 0..3 {
             if b == a {
                 continue;
@@ -204,11 +210,74 @@ pub(super) fn gradient(state: &State, p: [usize; 3]) -> Result<[[f64; 3]; 3], Er
                     avg(q)
                 }
             };
+            if let Some(s) = stretch {
+                let [below, above] = [0, 1].map(|side| s.gap(b, p[b] + side));
+                if below != above {
+                    let [low, high] = [
+                        (avg(p) - neighbour(false)) / below,
+                        (neighbour(true) - avg(p)) / above,
+                    ];
+                    let slope = (low * above + high * below) / (below + above);
+                    g[a][b] = divide(checked(slope)?, h[b])?;
+                    continue;
+                }
+            }
+            let width = stretch.map_or(1., |s| s.gap(b, p[b]));
             g[a][b] = divide(
                 checked(neighbour(true) - neighbour(false))?,
-                multiply(2., h[b])?,
+                multiply(2., width * h[b])?,
             )?;
         }
     }
     Ok(g)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GridGeometry;
+    use crate::voxel_material::{MaterialPair, stretch};
+
+    #[test]
+    fn gradients_of_a_parabola_are_exact_between_uneven_layers() {
+        let lattice = GridGeometry::new([9, 8, 10], [0.5, 0.25, 0.125], [0.; 3]).unwrap();
+        let cells = vec![1.; lattice.cell_len()];
+        let mut state = State::new(lattice, MaterialPair::water_air(), &cells, 1 << 20).unwrap();
+        let grid = state.geometry().clone();
+        let layers = stretch::sample(&grid, [[2, 3], [3, 1], [1, 4]]);
+        let edge =
+            |d: usize, i: usize| grid.spacing()[d] * layers.widths(d)[..i].iter().sum::<f64>();
+        let center = |d: usize, i: usize| 0.5 * (edge(d, i) + edge(d, i + 1));
+        // Linear along the speed itself and curved across it.
+        for axis in Axis::ALL {
+            let d = axis.index();
+            let [nx, ny, _] = grid.face_counts(axis);
+            for i in 0..grid.face_len(axis) {
+                let p = [i % nx, i / nx % ny, i / (nx * ny)];
+                let [a, b] = [1, 2].map(|k| center((d + k) % 3, p[(d + k) % 3]));
+                state.velocity[d][i] = 0.3 * edge(d, p[d]) + a * a - 2. * b * b + 0.5 * b;
+            }
+        }
+        state.stretch = Some(layers.clone());
+        let counts = grid.counts();
+        for i in 0..grid.cell_len() {
+            let p = coordinate(&grid, i);
+            if (0..3).any(|d| p[d] == 0 || p[d] + 1 == counts[d]) {
+                continue;
+            }
+            let g = gradient(&state, p).unwrap();
+            for d in 0..3 {
+                let [a, b] = [(d + 1) % 3, (d + 2) % 3];
+                let expected = [
+                    (d, 0.3),
+                    (a, 2. * center(a, p[a])),
+                    (b, 0.5 - 4. * center(b, p[b])),
+                ];
+                for (k, slope) in expected {
+                    let error = (g[d][k] - slope).abs();
+                    assert!(error < 1e-11, "{p:?} {d} {k}: {} {slope}", g[d][k]);
+                }
+            }
+        }
+    }
 }

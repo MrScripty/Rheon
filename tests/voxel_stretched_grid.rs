@@ -212,3 +212,75 @@ fn bodies_must_keep_away_from_wider_voxels() {
     ));
     assert_eq!(tank.state().time(), before);
 }
+
+/// Water of viscosity `nu` that slides past all of a tank at `speed`, with
+/// turbulent friction at the walls across Y. Returns the friction per area on
+/// both of these walls and the largest eddy viscosity after some steps.
+fn turbulent(grid: &StretchedGrid, speed: f64, nu: f64, steps: usize) -> ([f64; 2], f64) {
+    let water = MaterialProperties::new(1000., 1000. * nu).unwrap();
+    let mut physics = stream(speed);
+    physics.no_slip_walls.0[1] = [true; 2];
+    let mut tank = MovingCutTank::new_stretched(
+        grid,
+        MaterialPair::new(water, water),
+        &vec![1.; grid.cell_len()],
+        VoxelMaterialConfig {
+            gravity: [0.; 3],
+            pressure: PressureSettings {
+                relative_residual: 1e-10,
+                absolute_residual: 1e-14,
+                divergence_limit: 1e-7 * speed / H,
+                max_iterations: 2000,
+            },
+            memory_limit: 1 << 30,
+        },
+        physics,
+        PressureBackend::Multigrid,
+        CrossingBodies {
+            meshes: &[&octahedron([1.01, 1.02, 0.77], 0.31)],
+            crossed: Default::default(),
+        },
+    )
+    .unwrap();
+    tank.enable_large_eddies(0.5).unwrap();
+    tank.initialize_velocity(STILL, |axis, _| if axis == Axis::X { speed } else { 0. })
+        .unwrap();
+    let mut force = [0.; 2];
+    for _ in 0..steps {
+        let step = tank.step(1e-3 * H / speed, STILL, |_| false).unwrap();
+        force = step.viscosity.domain_wall_force_n[1].map(|f| f[0]);
+    }
+    let planes = [Axis::X, Axis::Z].map(|axis| grid.planes_m(axis));
+    let area = planes
+        .iter()
+        .map(|p| p[p.len() - 1] - p[0])
+        .product::<f64>();
+    let eddies = tank.eddy_viscosity().unwrap().max_m2_s;
+    (force.map(|f| f / area), eddies)
+}
+
+#[test]
+fn turbulent_friction_follows_the_width_of_the_layer_at_a_wall() {
+    let [nu, speed] = [1e-6, 2.];
+    let core = [[0., 2.], [0., 2.], [0., 1.5]];
+    let plain = StretchedGrid::new(H, core, core, 1.2).unwrap();
+    let wide = StretchedGrid::new(H, core, [core[0], [-1., 2.], core[2]], 1.2).unwrap();
+    let planes = wide.planes_m(Axis::Y);
+    let width = planes[1] - planes[0];
+    assert!(width > 1.5 * H, "{width}");
+    let ([near, _], _) = turbulent(&plain, speed, nu, 1);
+    let ([low, high], _) = turbulent(&wide, speed, nu, 1);
+    assert!((high / near - 1.).abs() < 0.02, "{high} {near}");
+    // The friction velocity from the logarithmic part of the profile.
+    let law = |distance: f64| {
+        let mut u = 0.05 * speed;
+        for _ in 0..100 {
+            u = speed / ((1. + 0.41 * u * distance / nu).ln() / 0.41 + 7.8);
+        }
+        1000. * u * u
+    };
+    for (stress, width) in [(near, H), (low, width)] {
+        let expected = law(0.5 * width);
+        assert!((stress / expected - 1.).abs() < 0.02, "{stress} {expected}");
+    }
+}

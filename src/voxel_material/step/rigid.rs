@@ -198,12 +198,10 @@ impl MovingCutTank {
     /// the wall for smooth walls gives the friction on bodies and on no-slip
     /// ends of the tank. It assumes an attached turbulent layer, so the point
     /// where a laminar layer turns turbulent is not predicted. The bulk
-    /// friction then runs on the CPU. Not available with a [StretchedGrid].
+    /// friction then runs on the CPU. In a [StretchedGrid] the size of each
+    /// voxel limits the eddies that it resolves.
     pub fn enable_large_eddies(&mut self, cw: f64) -> Result<(), Error> {
         let sim = &mut self.sim;
-        if sim.state.stretch.is_some() {
-            return Err(Error::UnsupportedCutCellPhysics);
-        }
         let (used, limit) = (sim.allocated_bytes, sim.config.memory_limit);
         sim.allocated_bytes = sim.viscosity.enable_body_wale(cw, used, limit)?;
         Ok(())
