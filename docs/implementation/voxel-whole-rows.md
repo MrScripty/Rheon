@@ -7,7 +7,8 @@ rows along X.
 
 | Part | Treated in rows |
 | --- | --- |
-| Friction | Faces whose neighborhood has full voxels, open faces and one liquid fraction, also where the layers [grow](voxel-stretched-grid.md) |
+| Friction forces | Faces whose neighborhood has full voxels, open faces and one liquid fraction, also where the layers [grow](voxel-stretched-grid.md) |
+| Speeds after friction | Open faces between full voxels of one liquid fraction |
 | Momentum | The same, before and after the step, with explicit neighbors |
 | Phases | Voxels full of pure water or pure gas in both poses |
 | Flow into the pressure solve | Faces that are fully open in both poses, with fluid on both sides |
@@ -19,10 +20,25 @@ code. So does any piece of a row in which a number is too small or too large.
 
 ## Results stay the same
 
-Speeds, pressures and fractions agree with the general code in every bit. Tests
-compare whole runs below a water surface and in a channel, and the friction
-forces on their own. Sums of energy and work use a different order, so the last
-digits of these reports can change.
+Speeds, pressures and fractions agree with the general code to rounding. The
+friction forces, the phases and the flow into the pressure solve still agree in
+every bit. Momentum uses a simpler form:
+
+- Each link between two faces gets one mass and one speed. The upper and the lower
+  face use the same two numbers, so no momentum gets lost between them.
+- Along X each link is computed once for both of its faces. Across Y and Z each
+  face computes its own copy.
+- The general code instead sums the gains of each face over its inflows and
+  outflows, with a separate rule for each.
+
+Tests compare whole runs below a water surface, in a channel and on growing
+layers. After four steps the speeds differed by less than 5e-15 m/s and the
+pressures by less than 2e-15 of the largest one. Sums of energy and work use a
+different order as well, so the last digits of these reports can change. No result
+depends on the number of threads.
+
+Two fluids are no obstacle. A row only has to hold one of them, and pieces that
+reach the surface between both go through the general code.
 
 ## Cost
 
@@ -60,6 +76,30 @@ Another program used the same GPU, which explains the wide range of the waves.
 In that tank the main thread now spends 24% of the time on the solves on the GPU,
 mostly waiting, and 2% on the geometry.
 
+### Fewer and simpler passes
+
+Counting every pass over the grid showed where a step still wasted time. On the wing
+with 48 voxels per chord it made 324 of them. These changes followed:
+
+- Momentum and the speeds after friction use the simpler forms above.
+- The sizes of growing layers are taken for a whole row at once.
+- Loops that only the main thread ran now use all threads. Two copies of the same
+  solid no longer get compared voxel by voxel.
+
+Least of three runs each on four CPU threads, in turns, on a busy laptop:
+
+| Scene | CPU time before (s) | CPU time after (s) | Clock before (s) | Clock after (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Wing, 48 voxels per chord, 1 s | 134 | 104 | 46.9 | 34.9 |
+| The same with the GPU | 103 | 85 | 41.4 | 36.3 |
+| Floating box, 100 voxels/m, 0.4 s | 62.6 | 54.6 | 24.7 | 21.7 |
+| Pump, 48 voxels, 0.1 turns | 107 | 107 | 42.9 | 42.5 |
+| Stirred tank, 32 voxels, 0.15 turns | 19.3 | 19.0 | 7.2 | 7.0 |
+| Washer, 64 voxels/m, 0.15 s | 19.0 | 18.8 | 8.8 | 8.4 |
+
+Scenes gain where most of the grid holds a single fluid away from walls. In the pump
+and the washer nearly every row meets a wall, and the difference is noise.
+
 ## Momentum on the GPU
 
 With `PressureBackend::CudaMultigrid` the GPU also moves the momentum of the whole
@@ -67,7 +107,7 @@ rows, on uniform and on growing layers. The host marks these faces and treats th
 rest. The GPU hands back any face next to one that it cannot decide, or whose
 numbers are too small or too large.
 
-Speeds, pressures, fractions and reports agree with the host in every bit. A test
+Speeds, pressures and fractions agree with the host to rounding. A test
 compares four steps in a channel and below a water surface, with both transport
 methods. The GPU took 52% to 78% of all faces there.
 
