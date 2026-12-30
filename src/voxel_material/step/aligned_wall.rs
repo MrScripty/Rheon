@@ -68,7 +68,7 @@ impl OpenSstSimulation {
     pub fn step_with_wall_loads(
         &mut self,
         requested_dt: f64,
-        cancelled: impl FnMut(Stage) -> bool,
+        mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<(Step, OpenMomentum, Vec<AlignedWallLoad>), Error> {
         let mut audit = self.inner.open_audit()?;
         let state = self.state();
@@ -112,7 +112,7 @@ impl OpenSstSimulation {
         })?;
         let step = self.inner.step_internal(
             requested_dt,
-            cancelled,
+            &mut cancelled,
             Some(TrialObserver::Open(&mut audit)),
         )?;
         Ok((step, audit.result, audit.aligned))

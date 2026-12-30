@@ -177,7 +177,7 @@ impl AdaptiveCutCells {
         &mut self,
         dt: f64,
         trials: &mut usize,
-        cancelled: &mut impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(Trial, AdaptiveStepReport), Error> {
         let h = divide(dt, 2.)?;
         let sim = &mut self.simulation;

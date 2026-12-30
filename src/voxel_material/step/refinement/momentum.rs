@@ -73,7 +73,7 @@ impl RefinedCutCells {
         let p = start.momentum(Stage::BeforeTransport, &mut cancelled)?;
         audit.result.balance.momentum_before_ns = p;
         audit.result.momentum_after_transfer_ns = p;
-        let report = self.step_internal(requested_dt, cancelled, Some(&mut audit))?;
+        let report = self.step_internal(requested_dt, &mut cancelled, Some(&mut audit))?;
         Ok((report, audit.result))
     }
 }
@@ -104,7 +104,7 @@ impl<'a> Levels<'a> {
     fn momentum(
         self,
         stage: Stage,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<[f64; 3], Error> {
         let mut result = [0.; 3];
         for (state, covered) in self.regions() {
@@ -170,7 +170,7 @@ impl Audit {
         inner: &State,
         block: WallBlock,
         transfer: [f64; 3],
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         let p = Levels::new(outer, inner, block).momentum(Stage::Transport, cancel)?;
         self.result.momentum_after_transfer_ns = p;
@@ -193,7 +193,7 @@ impl Audit {
         block: WallBlock,
         dt: f64,
         paired: bool,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(TransportReport, TransportReport), Error> {
         // Reset all trial accumulators on every retry. The transferred
         // state and the old accepted momentum remain fixed across trials.
@@ -236,7 +236,7 @@ impl Audit {
         block: WallBlock,
         shared: bool,
         dt: f64,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         let states = Levels::new(&parent.candidate, &child.candidate, block);
         self.transported = states.momentum(Stage::Viscosity, cancel)?;
@@ -249,7 +249,7 @@ impl Audit {
         parent: &Simulation,
         child: &Simulation,
         block: WallBlock,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         let states = Levels::new(&parent.candidate, &child.candidate, block);
         self.diffused = states.momentum(Stage::Viscosity, cancel)?;
@@ -289,7 +289,7 @@ impl Audit {
         coarse: &State,
         fine: &State,
         control: Control<'_>,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         let end = Levels::new(coarse, fine, control.block);
         let dt = control.step.dt;

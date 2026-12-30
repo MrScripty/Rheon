@@ -181,12 +181,12 @@ impl Simulation {
     pub fn step_with_open_momentum(
         &mut self,
         requested_dt: f64,
-        cancelled: impl FnMut(Stage) -> bool,
+        mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<(Step, OpenMomentum), Error> {
         let mut audit = self.open_audit()?;
         let report = self.step_internal(
             requested_dt,
-            cancelled,
+            &mut cancelled,
             Some(super::TrialObserver::Open(&mut audit)),
         )?;
         Ok((report, audit.result))
@@ -202,9 +202,10 @@ impl Simulation {
     pub fn step_with_open_wall_loads(
         &mut self,
         requested_dt: f64,
-        cancelled: impl FnMut(Stage) -> bool,
+        mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<(Step, OpenMomentum, Vec<CutWallLoad>), Error> {
-        let (report, audit, output) = self.step_with_wall_output(requested_dt, cancelled, false)?;
+        let (report, audit, output) =
+            self.step_with_wall_output(requested_dt, &mut cancelled, false)?;
         Ok((report, audit, output.loads))
     }
 
@@ -219,15 +220,15 @@ impl Simulation {
     pub fn step_with_open_wall_work(
         &mut self,
         requested_dt: f64,
-        cancelled: impl FnMut(Stage) -> bool,
+        mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<(Step, OpenMomentum, CutWallWork), Error> {
-        self.step_with_wall_output(requested_dt, cancelled, true)
+        self.step_with_wall_output(requested_dt, &mut cancelled, true)
     }
 
     fn step_with_wall_output(
         &mut self,
         requested_dt: f64,
-        cancelled: impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
         with_work: bool,
     ) -> Result<(Step, OpenMomentum, CutWallWork), Error> {
         let mut audit = self.open_audit()?;
