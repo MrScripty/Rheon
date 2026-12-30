@@ -317,7 +317,8 @@ impl<'a> Row<'a> {
             // The general way compares the densities of unequal masses.
             let same = |w: f64| (w == 0.) | similar(-w, donor);
             let even = same(pick(wm[i], w2[i])) & same(pick(w1[i], w0[i]));
-            bad |= (w0[i] > 0.) | (w1[i] > 0.) | ((donor != 0.) & !even);
+            let sloped = (limit > 0.) & (flow != 0.) & (donor != 0.);
+            bad |= (w0[i] > 0.) | (w1[i] > 0.) | (sloped & !even);
         }
         !bad
     }

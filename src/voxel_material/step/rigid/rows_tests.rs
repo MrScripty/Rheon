@@ -118,7 +118,7 @@ fn compare(make: impl Fn() -> MovingCutTank, method: MomentumTransport, steps: u
 }
 
 /// Both ways add the same terms in a different order. The pressure solve ends
-/// at a relative residual of 1e-9.
+/// at a relative residual of 1e-9, but both take the same path to it.
 fn assert_alike(a: &VoxelMaterialState, b: &VoxelMaterialState, name: &str) {
     let largest = |a: &[f64], b: &[f64]| {
         let pairs = a.iter().zip(b);
@@ -126,12 +126,13 @@ fn assert_alike(a: &VoxelMaterialState, b: &VoxelMaterialState, name: &str) {
     };
     let speed = Axis::ALL.map(|axis| largest(a.velocity(axis), b.velocity(axis)));
     let fraction = largest(a.liquid_fraction(), b.liquid_fraction());
-    let scale = largest(a.pressure(), &vec![0.; a.pressure().len()]);
-    let pressure = largest(a.pressure(), b.pressure()) / scale;
+    let [p, q] = [a, b].map(|state| state.pressure().unwrap());
+    let scale = p.iter().fold(0f64, |most, p| most.max(p.abs()));
+    let pressure = largest(p, q) / scale;
     println!("{name}: speed {speed:?}, fraction {fraction:e}, pressure {pressure:e}");
-    assert!(speed.iter().all(|&e| e < 1e-9), "{name}: {speed:?}");
-    assert!(fraction < 1e-9, "{name}: {fraction:e}");
-    assert!(pressure < 1e-7, "{name}: {pressure:e}");
+    assert!(speed.iter().all(|&e| e < 1e-12), "{name}: {speed:?}");
+    assert!(fraction < 1e-12, "{name}: {fraction:e}");
+    assert!(pressure < 1e-11, "{name}: {pressure:e}");
 }
 
 #[test]
