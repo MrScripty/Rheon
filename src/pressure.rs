@@ -355,6 +355,17 @@ pub(crate) fn residual_report(
     })
 }
 
+/// Report of a flow that is kept without a solve. Its pressure is zero, so the
+/// residual is the source of the system that was left out.
+pub(crate) fn unsolved_report(source: &[f64], divergence: f64) -> PressureReport {
+    PressureReport {
+        iterations: 0,
+        true_residual_l2: residual_l2(source, true),
+        true_residual_max: crate::parallel::maximum(0., source.len(), |i| source[i].abs()),
+        predicted_divergence_max: divergence,
+    }
+}
+
 // SGS shares previously completed tiles through atomic f64 bit storage. It
 // replaces the existing preconditioned array, retaining the same 8-byte payload
 // per cell; Jacobi and core-only builds retain ordinary f64 storage.
@@ -575,6 +586,11 @@ impl PressureWorkspace {
             self.pressure.copy_from_slice(earlier);
             self.start = Start::Earlier;
         }
+    }
+
+    /// Whether [Self::start_projected] has an effect.
+    pub(crate) fn accepts_projected(&self) -> bool {
+        self.multigrid.is_some()
     }
 
     pub(crate) fn start_projected(&mut self) {
