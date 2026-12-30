@@ -224,11 +224,14 @@ impl Rows<'_, '_> {
                 work.store(next, a, trace);
             }
         };
-        in_order(
+        // Voxels that hold both a wall and the surface cost far more than
+        // others, and often follow each other.
+        in_order_by(
+            8,
             &mut (&mut *next, &mut *flags, &mut *work),
             rest.len(),
             &mut cancel,
-            |(next, _, _), k| {
+            |(next, _, _), k| -> Result<_, Error> {
                 let i = rest[k];
                 if i >= self.graph.n || self.graph.contacts(i).next().is_some() {
                     let mut traces = vec![0.; self.edges(i).count()];
