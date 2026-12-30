@@ -793,7 +793,6 @@ impl PressureWorkspace {
                 operator,
                 &mut self.residual,
                 self.preconditioned.serial_mut(),
-                &mut self.product,
             )?;
             return Ok(self.dot(self.preconditioned.serial(), &self.residual));
         }
