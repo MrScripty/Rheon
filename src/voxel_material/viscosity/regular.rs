@@ -16,6 +16,7 @@ use crate::voxel_material::{
     face_mass,
     ordered::{in_rows, update},
     regular::{Irregular, Run, merge},
+    stretch::Stretch,
 };
 
 /// Faces per vectorized piece of a row.
@@ -266,13 +267,6 @@ fn lanes<const L: usize>(value: impl Fn(usize) -> f64) -> [f64; L] {
     std::array::from_fn(value)
 }
 
-/// [upper] for a normal positive value or zero.
-#[inline(always)]
-fn above(x: f64) -> f64 {
-    let next = f64::from_bits(x.to_bits() + 1);
-    if x == 0. { 0. } else { next }
-}
-
 /// Whether all values are normal and positive. The general rules accept these.
 #[inline(always)]
 fn sound<const L: usize>(values: &[f64; L]) -> bool {
@@ -310,68 +304,98 @@ fn collect_wide<const N: usize, const L: usize>(
     !odd
 }
 
-/// The limit that [bounds] gives for the sample `own`. The coefficients are
-/// their absolute values. Clears `sound` if a value needs the general rules.
-#[inline(always)]
-fn limit<const N: usize, const L: usize>(
-    weight: &[f64; L],
-    sizes: [&[f64; L]; N],
-    masses: [&[f64; L]; N],
-    fixed: [bool; N],
-    own: usize,
-    good: &mut bool,
-) -> [f64; L] {
-    let mut sum = [0.; L];
-    let mut mine = [0.; L];
-    for k in 0..N {
-        if fixed[k] {
-            continue;
-        }
-        let ratio = lanes::<L>(|i| {
-            let root = masses[k][i].sqrt();
-            // A positive normal root has a smaller neighbor.
-            sizes[k][i] / f64::from_bits(root.to_bits().wrapping_sub(1))
-        });
-        *good &= sound(masses[k]) & sound(sizes[k]) & sound(&ratio);
-        let alpha = ratio.map(above);
-        sum = lanes(|i| above(sum[i] + alpha[i]));
-        if k == own {
-            mine = alpha;
-        }
-    }
-    let part = lanes::<L>(|i| weight[i] * mine[i]);
-    let product = lanes::<L>(|i| above(part[i]) * sum[i]);
-    *good &= sound(&sum) & sound(&part) & sound(&product);
-    product.map(above)
+/// Sizes of the layers around a piece of a row along one axis, by lane.
+#[derive(Clone, Copy)]
+struct Layer<'a, const L: usize> {
+    /// Factors on the width of a layer and on the gap at its lower face.
+    width: &'a [f64; L],
+    gap: &'a [f64; L],
+    /// One over the width and over the gap in m.
+    across: &'a [f64; L],
+    between: &'a [f64; L],
+    /// One over the roots of the two factors.
+    width_root: &'a [f64; L],
+    gap_root: &'a [f64; L],
 }
 
-/// A size of the layers along axis `a` for the lanes of a row. Unused lanes
-/// repeat the last one.
-#[inline(always)]
-fn along<const L: usize>(
-    a: usize,
-    q: [usize; 3],
-    count: usize,
-    size: impl Fn(usize) -> f64,
-) -> [f64; L] {
-    if a == 0 {
-        lanes(|i| size(q[0] + i.min(count - 1)))
-    } else {
-        [size(q[a]); L]
+impl<'a, const L: usize> Layer<'a, L> {
+    fn new([width, gap, across, between, width_root, gap_root]: [&'a [f64; L]; 6]) -> Self {
+        Self {
+            width,
+            gap,
+            across,
+            between,
+            width_root,
+            gap_root,
+        }
+    }
+}
+
+/// The same for all layers of an axis. Equal voxels surround the grid. They
+/// fill the lanes that a row does not use.
+struct Layers([Vec<f64>; 6]);
+
+impl Layers {
+    fn new(state: &State, a: usize) -> Result<Self, Error> {
+        let grid = state.geometry();
+        let (n, h) = (grid.counts()[a], grid.spacing()[a]);
+        let stretch = state.stretch.as_deref();
+        let table = |sizes: fn(&Stretch, usize) -> &[f64], value: &dyn Fn(f64) -> f64| {
+            let mut out = crate::voxel_material::allocate(n + WIDE + 2)?;
+            out.fill(value(1.));
+            if let Some(stretch) = stretch {
+                for (out, &size) in out[1..].iter_mut().zip(sizes(stretch, a)) {
+                    *out = value(size);
+                }
+            }
+            Ok::<_, Error>(out)
+        };
+        let [width, gap] = [Stretch::widths, Stretch::gaps];
+        let inverse = |x: f64| 1. / h / x;
+        let root = |x: f64| 1. / x.sqrt();
+        Ok(Self([
+            table(width, &|x| x)?,
+            table(gap, &|x| x)?,
+            table(width, &inverse)?,
+            table(gap, &inverse)?,
+            table(width, &root)?,
+            table(gap, &root)?,
+        ]))
+    }
+
+    /// The layer before `i`, layer `i` and the one after it, for each lane
+    /// from there on.
+    fn along<const L: usize>(&self, i: usize) -> Option<[Layer<'_, L>; 3]> {
+        let mut tables = [[&[0.; L]; 6]; 3];
+        for (i, layer) in (i..).zip(&mut tables) {
+            for (values, table) in layer.iter_mut().zip(&self.0) {
+                *values = table.get(i..)?.first_chunk()?;
+            }
+        }
+        Some(tables.map(Layer::new))
+    }
+
+    /// The same three layers for lanes that all lie in layer `i`.
+    fn beside<const L: usize>(&self, i: usize) -> [[[f64; L]; 6]; 3] {
+        [i, i + 1, i + 2].map(|i| self.0.each_ref().map(|table| [table[i]; L]))
     }
 }
 
 /// Everything a thread needs to work on a row of faces.
 struct Rows<'a> {
     stress: &'a Workspace,
+    layers: &'a [Layers; 3],
     state: &'a State,
     axis: Axis,
 }
 
 impl Rows<'_> {
     /// End of the faces from `x` on, up to `stop`, whose strains all have the
-    /// same sizes along x or all lie near wider layers, and whether they have.
+    /// same sizes and viscosity along x, or all do not, and whether they have.
     fn alike(&self, x: usize, stop: usize) -> (usize, bool) {
+        if self.stress.eddy.is_some() {
+            return (stop, false);
+        }
         let Some(stretch) = &self.state.stretch else {
             return (stop, true);
         };
@@ -386,67 +410,90 @@ impl Rows<'_> {
         (end.unwrap_or(stop), same)
     }
 
-    /// The coefficients of up to `L` faces with layers of any width. They
-    /// agree in every bit with [Shared]. None if a value needs its checks.
-    fn wide<const L: usize>(&self, p: [usize; 3], count: usize) -> Option<Wide<L>> {
+    /// Values of the voxels along a row from `q` on. Unused lanes repeat the
+    /// last one.
+    fn row<const L: usize>(&self, values: &[f64], q: [usize; 3], count: usize) -> [f64; L] {
+        let first = self.state.geometry().cell_unchecked(q);
+        let row = &values[first..first + count];
+        let mut out = [row[count - 1]; L];
+        out[..count].copy_from_slice(row);
+        out
+    }
+
+    /// The coefficients of up to `L` faces with layers and eddies of any size.
+    /// Without eddies the strains agree in every bit with [Shared]. None if a
+    /// value needs its checks. `beside` has the layers around the row across
+    /// y and z.
+    ///
+    /// Both kinds of samples of a shear strain weigh a product of sizes along
+    /// the three axes, so the roots of their masses are products as well.
+    fn wide<const L: usize>(
+        &self,
+        p: [usize; 3],
+        count: usize,
+        beside: [[Layer<L>; 3]; 2],
+    ) -> Option<Wide<L>> {
         let state = self.state;
-        let stretch = state.stretch.as_deref()?;
         let grid = state.geometry();
         let counts = grid.counts();
         let d = self.axis.index();
-        let inverse = grid.spacing().map(|h| 1. / h);
+        let h = grid.spacing();
         let stride = |a: usize, along: usize| -> isize {
             let [nx, ny, _] = grid.face_counts(Axis::ALL[a]);
             [1, nx, nx * ny][along] as isize
         };
         let fraction = state.liquid_fraction()[grid.cell_unchecked(p)];
         let mu = state.materials.viscosity(fraction);
-        let shear_weight = mu * grid.cell_volume();
-        let normal_weight = 2. * shear_weight;
-        let unit = state.materials.density(fraction) * grid.cell_volume();
-        let mut good = sound(&[mu, shear_weight, normal_weight, unit])
-            && sound(&inverse)
-            && sound(&grid.spacing());
-
-        // Widths and gaps by lane, from the layer of `q` on.
-        let width =
-            |a: usize, q: [usize; 3]| -> [f64; L] { along(a, q, count, |i| stretch.width(a, i)) };
-        let gap =
-            |a: usize, q: [usize; 3]| -> [f64; L] { along(a, q, count, |i| stretch.gap(a, i)) };
-        let size = |q: [usize; 3]| {
-            let [x, y, z] = [width(0, q), width(1, q), width(2, q)];
-            lanes::<L>(|i| x[i] * y[i] * z[i])
-        };
-        let mass = |a: usize, q: [usize; 3]| {
-            let [g, b, c] = [gap(a, q), width((a + 1) % 3, q), width((a + 2) % 3, q)];
-            lanes::<L>(|i| unit * (g[i] * (b[i] * c[i])) * (1. - 16. * f64::EPSILON))
-        };
+        let lattice = grid.cell_volume();
+        let eddies = self.stress.eddy.as_ref();
+        let unit = state.materials.density(fraction) * lattice;
+        // Covers the rounding of the bounds with a wide margin.
+        let per_mass = (1. + 256. * f64::EPSILON) / unit;
+        let mut good = sound(&[mu, mu * lattice, 2. * (mu * lattice), unit, per_mass]) && sound(&h);
+        let [y, z] = beside;
+        let layers = [self.layers[0].along(p[0])?, y, z];
 
         let mut bound = [0.; L];
         let mut normal = |own: usize| {
             let first = if own == 1 { -stride(d, d) } else { 0 };
             let mut cell = p;
             cell[d] -= own;
-            let mut next = cell;
-            next[d] += 1;
-            let volume = size(cell);
-            let w = width(d, cell);
-            let a = lanes::<L>(|i| inverse[d] / w[i]);
-            let weight = lanes::<L>(|i| normal_weight * volume[i]);
+            let [b, c] = [(d + 1) % 3, (d + 2) % 3].map(|a| &layers[a][1]);
+            let [low, high] = [&layers[d][1 - own], &layers[d][2 - own]];
+            let volume = {
+                let [x, y, z] =
+                    [0, 1, 2].map(|a| &layers[a][if a == d { 1 - own } else { 1 }].width);
+                lanes::<L>(|i| x[i] * y[i] * z[i])
+            };
+            let a = low.across;
+            let viscosity = eddies.map_or([mu; L], |e| self.row(&e.effective, cell, count));
+            let weight = lanes::<L>(|i| 2. * (viscosity[i] * lattice) * volume[i]);
             let pull = lanes::<L>(|i| weight[i] * a[i]);
             let fixed = [own == 1 && p[d] == 1, own == 0 && p[d] + 1 == counts[d]];
-            // The mass of a fixed sample does not matter.
-            let at = |q: [usize; 3], fixed: bool| if fixed { [1.; L] } else { mass(d, q) };
-            let masses = [at(cell, fixed[0]), at(next, fixed[1])];
-            good &= sound(&volume) & sound(&a) & sound(&weight) & sound(&pull);
-            let limits = limit(&weight, [&a, &a], masses.each_ref(), fixed, own, &mut good);
-            bound = lanes(|i| above(bound[i] + limits[i]));
+            // A fixed sample has no speed of its own to limit.
+            let [below, above] = fixed.map(|fixed| if fixed { 0. } else { 1. });
+            let mine = if own == 0 {
+                &low.gap_root
+            } else {
+                &high.gap_root
+            };
+            let limits = lanes::<L>(|i| {
+                let roots = below * low.gap_root[i] + above * high.gap_root[i];
+                pull[i] * a[i] * mine[i] * roots * per_mass / (b.width[i] * c.width[i])
+            });
+            good &= sound(&volume) & sound(a) & sound(&weight) & sound(&pull) & sound(&limits);
+            bound = lanes(|i| bound[i] + limits[i]);
             let shares = if fixed == [false; 2] { 1. } else { 2. };
             WideLink {
                 offsets: [(d, first), (d, first + stride(d, d))],
-                coefficients: [a.map(|a| -a), a],
+                coefficients: [a.map(|a| -a), *a],
                 pull: if own == 0 { pull.map(|x| -x) } else { pull },
-                share: volume.map(|v| shares * v),
+                share: if eddies.is_some() {
+                    let per = 1. / mu;
+                    lanes(|i| shares * volume[i] * (viscosity[i] * per))
+                } else {
+                    volume.map(|v| shares * v)
+                },
             }
         };
         let normal = [normal(1), normal(0)];
@@ -458,30 +505,53 @@ impl Rows<'_> {
             }
             let other = if d == a { b } else { a };
             for upper_edge in [false, true] {
-                let edge = p[other] + usize::from(upper_edge);
+                let step = usize::from(upper_edge);
+                let edge = p[other] + step;
                 slot += 1;
                 if other != 0 && (edge == 0 || edge == counts[other]) {
                     continue;
                 }
                 let mut at = p;
                 at[other] = edge;
-                let c = 3 - a - b;
-                let [ga, gb, wc] = [gap(a, at), gap(b, at), width(c, at)];
-                let volume = lanes::<L>(|i| ga[i] * gb[i] * wc[i]);
-                let ca = lanes::<L>(|i| inverse[b] / gb[i]);
-                let cb = lanes::<L>(|i| inverse[a] / ga[i]);
-                let weight = lanes::<L>(|i| shear_weight * volume[i]);
-                let [mut below_a, mut below_b] = [at; 2];
-                below_a[b] -= 1;
-                below_b[a] -= 1;
-                let masses = [mass(a, below_a), mass(a, at), mass(b, below_b), mass(b, at)];
+                // The layers below and above the edge.
+                let around = |a: usize| {
+                    let o = if a == other { step } else { 0 };
+                    [&layers[a][o], &layers[a][o + 1]]
+                };
+                let ([la, ha], [lb, hb]) = (around(a), around(b));
+                let wc = &layers[3 - a - b][1].width;
+                let volume = lanes::<L>(|i| ha.gap[i] * hb.gap[i] * wc[i]);
+                let [ca, cb] = [hb.between, ha.between];
+                // The harmonic mean of the four voxels around the edge.
+                let viscosity = eddies.map_or([mu; L], |e| {
+                    let [mut below_a, mut below_b, mut both] = [at; 3];
+                    below_a[b] -= 1;
+                    below_b[a] -= 1;
+                    both[a] -= 1;
+                    both[b] -= 1;
+                    let around =
+                        [at, below_b, below_a, both].map(|q| self.row::<L>(&e.inverse, q, count));
+                    lanes(|i| 4. / (around[0][i] + around[1][i] + around[2][i] + around[3][i]))
+                });
+                let weight = lanes::<L>(|i| viscosity[i] * lattice * volume[i]);
                 let own = 2 * usize::from(d == b) + usize::from(!upper_edge);
-                let sizes = [&ca, &ca, &cb, &cb];
-                let pull = lanes::<L>(|i| weight[i] * sizes[own][i]);
-                good &= sound(&volume) & sound(&ca) & sound(&cb) & sound(&weight) & sound(&pull);
-                let fixed = [false; 4];
-                let limits = limit(&weight, sizes, masses.each_ref(), fixed, own, &mut good);
-                bound = lanes(|i| above(bound[i] + limits[i]));
+                let mine = if d == a { &ca } else { &cb };
+                let pull = lanes::<L>(|i| weight[i] * mine[i]);
+                // Roots of the masses of this face and of both kinds of samples.
+                let (gap, width) = if d == a {
+                    (&ha.gap_root, if upper_edge { lb } else { hb })
+                } else {
+                    (&hb.gap_root, if upper_edge { la } else { ha })
+                };
+                let limits = lanes::<L>(|i| {
+                    let along_a = ca[i] * ha.gap_root[i] * (lb.width_root[i] + hb.width_root[i]);
+                    let along_b = cb[i] * hb.gap_root[i] * (la.width_root[i] + ha.width_root[i]);
+                    let own = gap[i] * width.width_root[i];
+                    pull[i] * own * (along_a + along_b) * per_mass / wc[i]
+                });
+                good &= sound(&volume) & sound(ca) & sound(cb) & sound(&weight);
+                good &= sound(&pull) & sound(&limits);
+                bound = lanes(|i| bound[i] + limits[i]);
                 let step = |axis: usize| {
                     if upper_edge { stride(axis, other) } else { 0 }
                 };
@@ -492,13 +562,18 @@ impl Rows<'_> {
                         (b, step(b) - stride(b, a)),
                         (b, step(b)),
                     ],
-                    coefficients: [ca.map(|c| -c), ca, cb.map(|c| -c), cb],
+                    coefficients: [ca.map(|c| -c), *ca, cb.map(|c| -c), *cb],
                     pull: if own.is_multiple_of(2) {
                         pull.map(|x| -x)
                     } else {
                         pull
                     },
-                    share: volume,
+                    share: if eddies.is_some() {
+                        let per = 1. / mu;
+                        lanes(|i| volume[i] * (viscosity[i] * per))
+                    } else {
+                        volume
+                    },
                 });
             }
         }
@@ -509,7 +584,7 @@ impl Rows<'_> {
         })
     }
 
-    /// Collect a regular run near wider layers.
+    /// Collect a regular run near wider layers or with eddies.
     fn run_wide(
         &self,
         p: [usize; 3],
@@ -517,22 +592,34 @@ impl Rows<'_> {
         bound: &mut [f64],
         part: &mut Part,
     ) -> Result<(), Error> {
+        let beside = [1, 2].map(|a| self.layers[a].beside(p[a]));
+        let beside = beside
+            .each_ref()
+            .map(|axis| axis.each_ref().map(|layer| Layer::new(layer.each_ref())));
         let pieces = force.chunks_mut(WIDE).zip(bound.chunks_mut(WIDE));
         for (k, (force, bound)) in pieces.enumerate() {
             let mut q = p;
             q[0] += k * WIDE;
-            let wide = self.wide::<WIDE>(q, force.len());
+            let wide = self.wide::<WIDE>(q, force.len(), beside);
             if let Some(wide) = wide
                 && self.wide_piece(&wide, q, force, part)?
             {
                 bound.copy_from_slice(&wide.bound[..force.len()]);
                 #[cfg(test)]
-                for i in 0..force.len() {
+                for i in 0..if self.stress.eddy.is_some() {
+                    0
+                } else {
+                    force.len()
+                } {
                     let ([mut one], [mut limit]) = ([0.], [0.]);
                     let [f, b] = [&mut one, &mut limit].map(std::slice::from_mut);
                     self.run([q[0] + i, q[1], q[2]], f, b, &mut Part::default())?;
-                    let fast = [force[i], bound[i]].map(f64::to_bits);
-                    assert_eq!(fast, [one, limit].map(f64::to_bits), "face {q:?} + {i}");
+                    assert_eq!(force[i].to_bits(), one.to_bits(), "face {q:?} + {i}");
+                    let ratio = bound[i] / limit;
+                    assert!(
+                        (1. ..1. + 1e-12).contains(&ratio),
+                        "face {q:?} + {i}: {ratio}"
+                    );
                 }
                 continue;
             }
@@ -540,7 +627,14 @@ impl Rows<'_> {
                 let mut q = q;
                 q[0] += i;
                 let [force, bound] = [force, bound].map(std::slice::from_mut);
-                self.run(q, force, bound, part)?;
+                if self.stress.eddy.is_some() {
+                    let shared = Shared::new(self.state, self.axis, q)?;
+                    if shared.shear_weight != 0. {
+                        bound[0] = self.careful(&shared, q, force, part)?;
+                    }
+                } else {
+                    self.run(q, force, bound, part)?;
+                }
             }
         }
         Ok(())
@@ -649,7 +743,7 @@ impl Rows<'_> {
             plain &= collect(link, u.each_ref(), count, &mut sum, s, t);
         }
         if !plain {
-            return self.careful(shared, p, force, part);
+            return self.careful(shared, p, force, part).map(|_| ());
         }
         force.copy_from_slice(&sum[..count]);
         self.finish(
@@ -691,7 +785,8 @@ impl Rows<'_> {
     }
 
     /// The same sums through the general response, which also accepts numbers
-    /// close to the smallest and largest ones.
+    /// close to the smallest and largest ones. Returns the bound of the last
+    /// face.
     #[cold]
     fn careful(
         &self,
@@ -699,9 +794,11 @@ impl Rows<'_> {
         p: [usize; 3],
         force: &mut [f64],
         part: &mut Part,
-    ) -> Result<(), Error> {
+    ) -> Result<f64, Error> {
         let d = self.axis.index();
+        let mut bound = 0.;
         for (i, force) in force.iter_mut().enumerate() {
+            bound = 0.;
             let mut q = p;
             q[0] += i;
             let mut below = q;
@@ -710,7 +807,8 @@ impl Rows<'_> {
             for (cell, link) in [below, q].into_iter().zip(&shared.normal) {
                 let region = Region::Whole;
                 let (dofs, weight) = self.stress.normal_strain(self.state, region, cell, d)?;
-                self.add(&dofs, weight, link, force, part)?;
+                let limit = self.add(&dofs, weight, link, force, part)?;
+                bound = upper(bound + limit)?;
             }
             let mut slot = 0;
             for (a, b) in PAIRS {
@@ -733,11 +831,12 @@ impl Rows<'_> {
                     {
                         part.add(&response, 0.25)?;
                         *force = viscous_value(*force + response.force[link.own])?;
+                        bound = upper(bound + response.bound[link.own])?;
                     }
                 }
             }
         }
-        Ok(())
+        Ok(bound)
     }
 
     fn add(
@@ -747,11 +846,11 @@ impl Rows<'_> {
         link: &Link<2>,
         force: &mut f64,
         part: &mut Part,
-    ) -> Result<(), Error> {
+    ) -> Result<f64, Error> {
         let response = Response::<2>::new::<false>(self.state, dofs, weight, 0.)?;
         part.add(&response, 0.5 * link.shares)?;
         *force = viscous_value(*force + response.force[link.own])?;
-        Ok(())
+        Ok(response.bound[link.own])
     }
 }
 
@@ -856,8 +955,10 @@ impl Workspace {
             irregular: Irregular::new(state, cut, Some(near.cells()))?,
             counts: self.grid.counts(),
         };
+        let [x, y, z] = [0, 1, 2].map(|a| Layers::new(state, a));
+        let layers = [x?, y?, z?];
         for axis in Axis::ALL {
-            self.collect_rows(state, axis, &general, cancelled)?;
+            self.collect_rows(state, axis, &general, &layers, cancelled)?;
         }
         self.add_general(state, near, &general, cancelled)
     }
@@ -867,6 +968,7 @@ impl Workspace {
         state: &State,
         axis: Axis,
         general: &General,
+        layers: &[Layers; 3],
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), Error> {
         let d = axis.index();
@@ -874,6 +976,7 @@ impl Workspace {
         let mut bound = std::mem::take(&mut self.row_bound[d]);
         let rows = Rows {
             stress: &*self,
+            layers,
             state,
             axis,
         };

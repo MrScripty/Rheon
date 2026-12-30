@@ -49,6 +49,8 @@ as before.
   different sizes is less accurate, and wide voxels smear wakes and surfaces.
   Keep what matters inside the core.
 - Wide voxels next to a thin core are elongated.
+- The [eddy model](voxel-turbulent-walls.md) uses the cube root of the volume of each
+  voxel as its filter width. This suits long voxels less well.
 - Gas labels and friction on the GPU are not available.
 - `MovingCutTank::state` describes the lattice. Take positions and volumes from
   the `StretchedGrid`.

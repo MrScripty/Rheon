@@ -224,7 +224,6 @@ impl Stretch {
         &self.width[d]
     }
 
-    #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
     pub fn gaps(&self, d: usize) -> &[f64] {
         &self.gap[d]
     }

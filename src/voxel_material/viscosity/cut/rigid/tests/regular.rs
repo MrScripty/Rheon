@@ -59,9 +59,20 @@ fn scene_of(
 
 /// Compare both ways and return the share of forces that rows collected.
 fn compare(state: &State) -> f64 {
+    compare_with(state, None)
+}
+
+/// The same with a viscosity of its own in each voxel, if given.
+fn compare_with(state: &State, eddies: Option<&dyn Fn(usize) -> f64>) -> f64 {
     let marks = Marks::new(state.cut_cell_geometry().unwrap()).unwrap();
     let run = |rows: bool| {
         let mut out = Workspace::new(state.geometry(), 64 << 20).unwrap();
+        if let Some(eddies) = eddies {
+            out.enable_body_wale(0.5, 0, 64 << 20).unwrap();
+            let model = out.eddy.as_mut().unwrap();
+            model.effective = (0..state.geometry().cell_len()).map(eddies).collect();
+            model.inverse = model.effective.iter().map(|x| 1. / x).collect();
+        }
         if rows {
             out.assemble_around_walls(state, &marks, &mut || false)
         } else {
@@ -78,7 +89,8 @@ fn compare(state: &State) -> f64 {
         ] {
             // The sizes of wider voxels enter in a different order.
             let largest = b.iter().fold(0_f64, |m, b| m.max(b.abs()));
-            let error = if state.stretch.is_some() { 1e-13 } else { 0. };
+            let exact = state.stretch.is_none() && eddies.is_none();
+            let error = if exact { 0. } else { 1e-13 };
             for (i, (a, b)) in a.iter().zip(b).enumerate() {
                 let same = a.to_bits() == b.to_bits() || (a - b).abs() <= error * largest;
                 assert!(same, "axis {d}, face {i}: {a} {b}");
@@ -190,6 +202,26 @@ fn rows_match_beside_wider_voxels() {
     let mut state = scene(fraction, |i| noise(i) - 0.5);
     state.stretch = Some(crate::voxel_material::stretch::sample(&state.grid, wide));
     compare(&state);
+}
+
+#[test]
+fn rows_match_with_eddies_of_any_strength() {
+    // Up to a thousand times the viscosity of the fluid.
+    let eddies = |i: usize| 0.25 * (1. + 1000. * noise(7 * i).powi(4));
+    let speed = |i| noise(i) - 0.5;
+    let share = compare_with(&scene(|_, _| 1., speed), Some(&eddies));
+    assert!(share > 0.8, "{share}");
+    let mut state = scene(|_, _| 1., speed);
+    let wide = [[9, 31], [4, 3], [3, 2]];
+    state.stretch = Some(crate::voxel_material::stretch::sample(&state.grid, wide));
+    compare_with(&state, Some(&eddies));
+    // Numbers that need the checks of the general way.
+    let mixed = |i: usize| match i / 60 % 3 {
+        0 => 1e-160 * noise(i),
+        1 => -0.0,
+        _ => noise(i),
+    };
+    compare_with(&scene(|_, _| 1., mixed), Some(&eddies));
 }
 
 #[test]

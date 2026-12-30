@@ -101,5 +101,6 @@ its own surface:
 - The point one voxel away should lie within the lowest fifth of the boundary
   layer. A layer thinner than about five voxels is not resolved well.
 - The friction in the bulk runs on the CPU, also with a GPU.
-- It is not available on a [stretched grid](voxel-stretched-grid.md).
+- On a [stretched grid](voxel-stretched-grid.md) the wider voxels resolve fewer
+  eddies, and the model stands for more of them. Bodies stay among the equal voxels.
 - [Fixed solids](voxel-cut-cells.md) outside of `MovingCutTank` do not use it.

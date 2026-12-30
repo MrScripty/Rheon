@@ -280,7 +280,9 @@ fn turbulence(state: &VoxelMaterialState, normal: Axis, p: [usize; 3]) -> f64 {
         0.5 * (a + b)
     });
     let speed = speed.fold(0_f64, |sum, v| sum.hypot(v));
-    let distance = 0.5 * grid.spacing()[normal.index()];
+    let d = normal.index();
+    let width = state.stretch.as_ref().map_or(1., |s| s.width(d, p[d]));
+    let distance = 0.5 * width * grid.spacing()[d];
     let phase = state.liquid_fraction[grid.cell_unchecked(p)];
     let kinematic = state.materials.viscosity(phase) / state.materials.density(phase);
     if kinematic == 0. {
@@ -797,7 +799,6 @@ impl MaterialViscosityWorkspace {
             && state.periodic.0 == [false; 3]
             && state.strips.is_none()
             && state.developed_axis.is_none()
-            && self.eddy.is_none()
             && self.sst.is_none()
         {
             return self.assemble_around_walls(state, near, cancelled);
