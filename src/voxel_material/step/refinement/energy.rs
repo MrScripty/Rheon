@@ -115,7 +115,11 @@ impl RefinedCutCells {
             Stage::BeforeTransport,
             &mut cancelled,
         )?;
-        let report = self.step_audited(requested_dt, cancelled, StepAudit::Periodic(&mut audit))?;
+        let report = self.step_audited(
+            requested_dt,
+            &mut cancelled,
+            StepAudit::Periodic(&mut audit),
+        )?;
         Ok((report, audit.result))
     }
 }
@@ -141,7 +145,7 @@ impl Audit<'_> {
         inner: &State,
         scratch: &'a mut Faces,
         stage: Stage,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<Option<&'a Faces>, Error> {
         if !self.paired {
             return Ok(None);
@@ -164,7 +168,7 @@ impl Audit<'_> {
         inner: &State,
         scratch: &mut Faces,
         stage: Stage,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<RefinedEnergyStage, Error> {
         let offsets = self.offsets(outer, inner, scratch, stage, cancel)?;
         let mut sums = Sums::default();
@@ -195,7 +199,7 @@ impl Audit<'_> {
         offsets: Option<&Faces>,
         start: Option<(&Faces, &Faces)>,
         stage: Stage,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         let offsets = offsets.ok_or(Error::UnsupportedPeriodicFlow)?;
         let mass = multiply(
@@ -219,7 +223,7 @@ impl Audit<'_> {
         &mut self,
         parent: &mut Simulation,
         child: &Simulation,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         self.result.transported = self.snapshot(
             &parent.candidate,
@@ -236,7 +240,7 @@ impl Audit<'_> {
         &mut self,
         parent: &mut Simulation,
         child: &mut Simulation,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         // Both strain calculations are finished. Keep the actual two
         // predictors and their coarse offsets until projection finishes.
@@ -269,7 +273,7 @@ impl Audit<'_> {
         &mut self,
         parent: &mut Simulation,
         child: &mut Simulation,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         // The pressure residual and interface checks have consumed the
         // applied impulse arrays. The next transport rebuilds them.
@@ -407,7 +411,7 @@ impl Sums {
         offsets: Option<&Faces>,
         start: Option<(&Faces, Option<&Faces>)>,
         stage: Stage,
-        cancel: &mut impl FnMut(Stage) -> bool,
+        cancel: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         for axis in Axis::ALL {
             let d = axis.index();
