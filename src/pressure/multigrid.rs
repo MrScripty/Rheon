@@ -5,16 +5,23 @@
 //! edge retains its original conductance, including periodic seam edges.
 //! Full cells inside a solid have no transfer and no incident edges.
 //!
-//! The finest level uses damped Jacobi sweeps, since cut cells can add links
-//! between any two cells. Coarser levels relax the cells of a checkerboard,
-//! one color after the other, and in reverse order on the way back.
-use super::{PressureError, PressureOperator, allocate, block_sum};
+//! The cycle only prepares search directions. It works in single precision and
+//! leaves out what the operator adds at cut cells. The solver around it
+//! applies the whole operator in double precision.
+//!
+//! Every level relaxes the cells of a checkerboard, one color after the other,
+//! and in reverse order on the way back. The two colors are separate arrays. A
+//! cell only has neighbors of the other color, so a color can be updated in
+//! place, by whole rows and by all threads.
+use super::{PressureError, PressureOperator, block_sum};
+use crate::Axis;
+use crate::parallel::{for_each_row_of, maximum};
 
-const DAMPING: f64 = 0.9;
-const COARSE_SWEEPS: usize = 16;
+/// Sweeps in each order on the coarsest level.
+const COARSE_SWEEPS: usize = 3;
 // Piecewise constant prolongation concentrates the gradient on one face
 // in two. A positive correction scale preserves symmetry and definiteness.
-const CORRECTION: f64 = 1.7;
+const CORRECTION: f32 = 1.7;
 // Visits of each coarser level. With one visit, the error of the piecewise
 // constant transfers grows with the number of levels. A second visit adds
 // little work, because a level has an eighth of the cells of the one above.
@@ -27,26 +34,46 @@ const CORRECTION: f64 = 1.7;
 // v < 2. With single visits in between, the factors multiply beyond 2.
 const VISITS: usize = 2;
 
-#[derive(Clone, Copy, Default)]
-struct Row {
-    lower: [f64; 3],
-    boundary: f64,
-    /// Inverse of the diagonal, or zero without any edge.
-    inverse: f64,
+/// One value per cell, by color. Row `r` = j + ny k of a color holds the cells
+/// i = 2 h + s of that row with s = (j + k + color) mod 2, from index
+/// 1 + r (half + 1) on. A zero before and after each row stands for the missing
+/// neighbors.
+type Colors = [Vec<f32>; 2];
+
+/// An edge between the first and the last layer of a periodic axis.
+#[derive(Clone, Copy)]
+struct Seam {
+    /// Color and index of both cells.
+    ends: [(usize, usize); 2],
+    weight: f32,
 }
 
 struct Level {
     counts: [usize; 3],
-    layers: [Layers; 3],
-    rows: Vec<Row>,
-    rhs: Vec<f64>,
-    x: Vec<f64>,
-    work: Vec<f64>,
+    /// Cells of one color in a row, including one that may not exist.
+    half: usize,
+    /// How the layers of this level hold those of the finer one.
+    layers: Option<[Layers; 3]>,
+    /// Conductance towards the lower neighbor along each axis.
+    lower: [Colors; 3],
+    diagonal: Colors,
+    /// Inverse of the diagonal, or zero without any edge.
+    inverse: Colors,
+    rhs: Colors,
+    x: Colors,
+    residual: Colors,
+    /// Edges across seams. A sweep uses the old values at their other ends,
+    /// which may have the same color.
+    seams: Vec<Seam>,
+    /// Conductances of neighbors that do not exist.
+    none: Vec<f32>,
 }
 
 pub(super) struct Multigrid {
     pub(super) reference: usize,
     levels: Vec<Level>,
+    /// Inverse of the unit in which the levels hold conductances.
+    scale: f64,
 }
 
 /// How the layers of a level along one axis hold those of the finer one.
@@ -76,11 +103,6 @@ impl Layers {
 
     fn children(&self, i: usize) -> std::ops::Range<usize> {
         self.first[i] as usize..self.first[i + 1] as usize
-    }
-
-    /// Whether a finer layer is the first one in its layer.
-    fn leads(&self, child: usize) -> bool {
-        self.first[self.parent[child] as usize] as usize == child
     }
 }
 
@@ -133,76 +155,46 @@ fn shapes(counts: [usize; 3]) -> impl Iterator<Item = [usize; 3]> {
     .skip(1)
 }
 
-fn index([nx, ny, _]: [usize; 3], [i, j, k]: [usize; 3]) -> usize {
-    i + nx * (j + ny * k)
+/// Arrays of one value per cell in each level.
+const FIELDS: usize = 8;
+
+fn half(nx: usize) -> usize {
+    nx.div_ceil(2)
 }
 
-fn visit_cells(counts: [usize; 3], mut visit: impl FnMut([usize; 3], usize)) {
-    let [nx, ny, nz] = counts;
-    for k in 0..nz {
-        for j in 0..ny {
-            for i in 0..nx {
-                let p = [i, j, k];
-                visit(p, index(counts, p));
-            }
-        }
-    }
+/// Length of the array of one color.
+fn color_len([nx, ny, nz]: [usize; 3]) -> Option<usize> {
+    let rows = ny.checked_mul(nz)?;
+    (half(nx) + 1).checked_mul(rows)?.checked_add(1)
 }
 
-/// Set each cell from its position and index, in parallel on large levels.
-fn update_cells(
-    counts: [usize; 3],
-    values: &mut [f64],
-    update: impl Fn([usize; 3], usize, &mut f64) + Sync,
-) {
-    update_rows(counts, values, |first, p, row| {
-        for (i, value) in row.iter_mut().enumerate() {
-            update([p[0] + i, p[1], p[2]], first + i, value);
-        }
-    });
-}
-
-/// As [update_cells] for a row or a part of it, from its first cell on.
-fn update_rows(
-    counts: [usize; 3],
-    values: &mut [f64],
-    update: impl Fn(usize, [usize; 3], &mut [f64]) + Sync,
-) {
-    let result: Result<(), std::convert::Infallible> = crate::parallel::try_for_each_chunk_mut(
-        values,
-        crate::observation::CalculationStage::Jacobi,
-        2048,
-        |start, values| {
-            crate::parallel::for_each_row_mut(values, start, counts, |first, p, row| {
-                update(first, p, row);
-                Ok(())
-            })
-        },
-    );
-    match result {
-        Ok(()) => (),
-        Err(never) => match never {},
-    }
-}
-
-fn parent(layers: &[Layers; 3], p: [usize; 3]) -> usize {
-    let counts = [0, 1, 2].map(|d| layers[d].len());
-    index(counts, [0, 1, 2].map(|d| layers[d].parent[p[d]] as usize))
+fn allocate(len: usize) -> Result<Vec<f32>, PressureError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| PressureError::AllocationFailed)?;
+    out.resize(len, 0.);
+    Ok(out)
 }
 
 impl Multigrid {
     pub(super) fn minimum_bytes(counts: [usize; 3]) -> Option<usize> {
-        let mut finer = counts;
-        shapes(counts).try_fold(0usize, |total, n| {
-            // The first finer layer of each layer, the end and all parents.
-            let layers = n.iter().chain(&finer).sum::<usize>() + 3;
-            finer = n;
-            let cells = n.into_iter().try_fold(1usize, usize::checked_mul)?;
-            let data = cells.checked_mul(size_of::<Row>() + 3 * size_of::<f64>())?;
-            total
-                .checked_add(size_of::<Level>() + layers * size_of::<u32>())?
-                .checked_add(data)
-        })
+        let mut finer = [0; 3];
+        std::iter::once(counts)
+            .chain(shapes(counts))
+            .try_fold(0usize, |total, n| {
+                // The first finer layer of each layer, the end and all parents.
+                let layers = if finer == [0; 3] {
+                    0
+                } else {
+                    n.iter().chain(&finer).sum::<usize>() + 3
+                };
+                finer = n;
+                let values = color_len(n)?.checked_mul(2 * FIELDS)?;
+                let values = values.checked_add(half(n[0]))?;
+                total
+                    .checked_add(size_of::<Level>() + layers * size_of::<u32>())?
+                    .checked_add(values.checked_mul(size_of::<f32>())?)
+            })
     }
 
     pub(super) fn new(counts: [usize; 3]) -> Result<Self, PressureError> {
@@ -211,48 +203,34 @@ impl Multigrid {
 
     /// For layers of different widths, see [pair_layers].
     pub(super) fn with_layers(widths: [Vec<f64>; 3]) -> Result<Self, PressureError> {
+        let finest = widths.each_ref().map(Vec::len);
         let pairs = pair_layers(widths);
         let mut levels = Vec::new();
         levels
-            .try_reserve_exact(pairs.len())
+            .try_reserve_exact(pairs.len() + 1)
             .map_err(|_| PressureError::AllocationFailed)?;
+        levels.push(Level::new(finest, None)?);
         for first in pairs {
             let layers = first.map(Layers::new);
             let counts = layers.each_ref().map(Layers::len);
-            let cells = counts.iter().product();
-            let mut rows = Vec::new();
-            rows.try_reserve_exact(cells)
-                .map_err(|_| PressureError::AllocationFailed)?;
-            rows.resize(cells, Row::default());
-            levels.push(Level {
-                counts,
-                layers,
-                rows,
-                rhs: allocate(cells)?,
-                x: allocate(cells)?,
-                work: allocate(cells)?,
-            });
+            levels.push(Level::new(counts, Some(layers))?);
         }
         Ok(Self {
             levels,
             reference: 0,
+            scale: 1.,
         })
     }
 
     pub(super) fn allocated_bytes(&self) -> Result<usize, PressureError> {
         let mut total = self.levels.capacity() * size_of::<Level>();
         for level in &self.levels {
-            for bytes in [
-                level.rows.capacity() * size_of::<Row>(),
-                level.rhs.capacity() * size_of::<f64>(),
-                level.x.capacity() * size_of::<f64>(),
-                level.work.capacity() * size_of::<f64>(),
-                level
-                    .layers
-                    .iter()
-                    .map(|l| (l.first.len() + l.parent.len()) * size_of::<u32>())
-                    .sum(),
-            ] {
+            let layers = level.layers.iter().flatten();
+            let layers = layers.map(|l| (l.first.len() + l.parent.len()) * size_of::<u32>());
+            let values = level.fields().map(|v| v.capacity() * size_of::<f32>());
+            let seams = level.seams.capacity() * size_of::<Seam>();
+            let none = level.none.capacity() * size_of::<f32>();
+            for bytes in layers.chain(values).chain([seams, none]) {
                 total = total
                     .checked_add(bytes)
                     .ok_or(PressureError::AllocationFailed)?;
@@ -264,28 +242,20 @@ impl Multigrid {
     /// Reuse allocations, but rebuild coefficients on every changed RHS.
     /// The same workspace can see different fractions and boundary types.
     pub(super) fn prepare(&mut self, op: &PressureOperator<'_>) -> Result<(), PressureError> {
-        let counts = op.geometry().counts();
-        let (first, rest) = self
+        let diagonal = op.prepared_diagonal()?;
+        let largest = maximum(0., diagonal.len(), |i| diagonal[i]);
+        self.scale = if largest > 0. { 1. / largest } else { 1. };
+        if !self.scale.is_normal() {
+            return Err(PressureError::Breakdown { iteration: 0 });
+        }
+        let (finest, rest) = self
             .levels
             .split_first_mut()
             .ok_or(PressureError::InvalidSettings)?;
-        first.rows.fill(Row::default());
-        op.visit_box_edges(|p, lower| first.add_child(p, lower, 0.0))?;
-        let [nx, ny, _] = counts;
-        op.pressure_faces(|i, weight, _| {
-            let p = [i % nx, i / nx % ny, i / (nx * ny)];
-            first.rows[parent(&first.layers, p)].boundary += weight;
-            Ok(())
-        })?;
-        first.finish()?;
-        let mut previous = first;
+        finest.load_edges(op, self.scale)?;
+        let mut previous = finest;
         for next in rest {
-            next.rows.fill(Row::default());
-            visit_cells(previous.counts, |p, i| {
-                let cell = previous.rows[i];
-                next.add_child(p, cell.lower, cell.boundary);
-            });
-            next.finish()?;
+            next.gather_edges(previous)?;
             previous = next;
         }
         Ok(())
@@ -296,7 +266,6 @@ impl Multigrid {
         op: &PressureOperator<'_>,
         rhs: &mut [f64],
         x: &mut [f64],
-        work: &mut [f64],
     ) -> Result<(), PressureError> {
         // Lift a gauge-eliminated residual back to the full compatible
         // system. The adjoint map subtracts x[reference] on return. Only scratch
@@ -307,263 +276,540 @@ impl Multigrid {
             let values = &*rhs;
             rhs[self.reference] = -block_sum(values.len(), |i| values[i]);
         }
-        let counts = op.geometry().counts();
-        let diagonal = op.prepared_diagonal()?;
-        let (residual, n) = (&*rhs, x.len());
-        if residual.len() != n || work.len() != n || diagonal.len() != n {
+        let finest = &mut self.levels[0];
+        let cells = finest.counts.iter().product::<usize>();
+        if rhs.len() != cells || x.len() != cells {
             return Err(crate::OperatorError::LengthMismatch.into());
         }
-        update_cells(counts, x, |_, i, v| {
-            *v = DAMPING * residual[i] / diagonal[i]
-        });
-        op.apply_full(x, work)?;
-        correct(counts, rhs, work, x, &mut self.levels);
-        op.clear_solid_pressure(x);
-        op.apply_full(x, work)?;
-        let (residual, product) = (&*rhs, &*work);
-        update_cells(counts, x, |_, i, v| {
-            *v += DAMPING * (residual[i] - product[i]) / diagonal[i];
-        });
-        if gauge {
-            rhs[self.reference] = 0.0;
-            let shift = x[self.reference];
-            update_cells(counts, x, |_, _, v| *v -= shift);
-            op.clear_solid_pressure(x);
+        let values = &*rhs;
+        let largest = maximum(0., cells, |i| values[i].abs());
+        if !largest.is_finite() {
+            return Err(PressureError::Breakdown { iteration: 0 });
         }
+        if largest == 0. {
+            x.fill(0.);
+            return Ok(());
+        }
+        // Single precision has little room for physical units.
+        finest.load_rhs(rhs, 1. / largest);
+        correct(&mut self.levels, 1);
+        let finest = &self.levels[0];
+        let unit = largest * self.scale;
+        let shift = if gauge {
+            rhs[self.reference] = 0.0;
+            finest.value(&finest.x, self.reference)
+        } else {
+            0.
+        };
+        finest.store(x, |value| f64::from(value - shift) * unit);
+        op.clear_solid_pressure(x);
         Ok(())
+    }
+}
+
+/// Solve for the pressure of the first level from its RHS, starting at zero.
+fn correct(levels: &mut [Level], visits: usize) {
+    let (level, rest) = levels
+        .split_first_mut()
+        .expect("every grid has a coarsest level");
+    if rest.is_empty() {
+        // A fixed count keeps the preconditioner linear even for a singular
+        // sealed box. The incoming residual lies in its compatible subspace.
+        level.x.iter_mut().for_each(|x| x.fill(0.));
+        for order in [[0, 1], [1, 0]] {
+            for color in [order; COARSE_SWEEPS].into_iter().flatten() {
+                level.relax(color);
+            }
+        }
+        return;
+    }
+    // The first color starts from zero and has no neighbors yet.
+    level.start();
+    level.relax(1);
+    for visit in 0..visits {
+        // Right after its sweep the last color has no residual.
+        let whole = visit > 0 || !level.seams.is_empty();
+        level.find_residual(0);
+        if whole {
+            level.find_residual(1);
+        }
+        rest[0].restrict(level, whole);
+        correct(rest, VISITS);
+        // The next sweep replaces that color.
+        let whole = visit + 1 < visits || !level.seams.is_empty();
+        level.prolong(0, &rest[0]);
+        if whole {
+            level.prolong(1, &rest[0]);
+        }
+    }
+    level.relax(1);
+    level.relax(0);
+}
+
+/// Neighbors of the cells of one color in a row and the conductances of the
+/// edges to them.
+struct Links<'a> {
+    x: [&'a [f32]; 6],
+    weights: [&'a [f32]; 6],
+}
+
+impl Links<'_> {
+    #[inline(always)]
+    fn flow(&self, i: usize) -> f32 {
+        let ([a, b, c, d, e, f], [p, q, r, s, t, u]) = (self.x, self.weights);
+        ((p[i] * a[i] + q[i] * b[i]) + (r[i] * c[i] + s[i] * d[i])) + (t[i] * e[i] + u[i] * f[i])
     }
 }
 
 impl Level {
-    fn add_child(&mut self, p: [usize; 3], lower: [f64; 3], boundary: f64) {
-        let row = &mut self.rows[parent(&self.layers, p)];
-        row.boundary += boundary;
-        for d in 0..3 {
-            // Skip edges inside one aggregate, including a collapsed seam.
-            if self.counts[d] > 1 && self.layers[d].leads(p[d]) {
-                row.lower[d] += lower[d];
+    fn new(counts: [usize; 3], layers: Option<[Layers; 3]>) -> Result<Self, PressureError> {
+        let len = color_len(counts).ok_or(PressureError::AllocationFailed)?;
+        let field = || Ok::<Colors, PressureError>([allocate(len)?, allocate(len)?]);
+        Ok(Self {
+            counts,
+            half: half(counts[0]),
+            layers,
+            lower: [field()?, field()?, field()?],
+            diagonal: field()?,
+            inverse: field()?,
+            rhs: field()?,
+            x: field()?,
+            residual: field()?,
+            seams: Vec::new(),
+            none: allocate(half(counts[0]))?,
+        })
+    }
+
+    fn fields(&self) -> impl Iterator<Item = &Vec<f32>> {
+        let single = [
+            &self.diagonal,
+            &self.inverse,
+            &self.rhs,
+            &self.x,
+            &self.residual,
+        ];
+        self.lower.iter().chain(single).flatten()
+    }
+
+    fn stride(&self) -> usize {
+        self.half + 1
+    }
+
+    /// Index of the first cell of a row.
+    fn first(&self, row: usize) -> usize {
+        1 + row * self.stride()
+    }
+
+    /// Color and index of a cell.
+    fn place(&self, [i, j, k]: [usize; 3]) -> (usize, usize) {
+        let row = j + self.counts[1] * k;
+        ((i + j + k) % 2, self.first(row) + i / 2)
+    }
+
+    /// Value of a cell by its index in storage order.
+    fn value(&self, field: &Colors, cell: usize) -> f32 {
+        let [nx, ny, _] = self.counts;
+        let (color, i) = self.place([cell % nx, cell / nx % ny, cell / (nx * ny)]);
+        field[color][i]
+    }
+
+    /// Position of the first cell of a color along its row.
+    fn shift(&self, color: usize, row: usize) -> usize {
+        let ny = self.counts[1];
+        (row % ny + row / ny + color) % 2
+    }
+
+    /// Call `change` for the cells of a color in each row.
+    fn rows(&self, values: &mut [f32], change: impl Fn(usize, &mut [f32]) + Sync) {
+        for_each_row_of(&mut values[1..], self.stride(), |row, values| {
+            change(row, &mut values[..self.half]);
+        });
+    }
+
+    /// The part of a field that belongs to a row.
+    fn row<'a>(&self, values: &'a [f32], row: usize) -> &'a [f32] {
+        &values[self.first(row)..][..self.half]
+    }
+
+    fn links<'a>(&'a self, x: &'a [f32], color: usize, row: usize) -> Links<'a> {
+        let [_, ny, nz] = self.counts;
+        let other = 1 - color;
+        let shift = self.shift(color, row);
+        let first = self.first(row);
+        let (j, k) = (row % ny, row / ny);
+        let at = |values: &'a [f32], first: usize| &values[first..][..self.half];
+        // Rows without a neighbor find any values with zero conductance.
+        let below = |lies: bool, step: usize| if lies { row - step } else { row };
+        let above = |lies: bool, step: usize| if lies { row + step } else { row };
+        let [down, back] = [below(j > 0, 1), below(k > 0, ny)];
+        let [up, front] = [above(j + 1 < ny, 1), above(k + 1 < nz, ny)];
+        let upper = |d: usize, next: usize| {
+            if next == row {
+                &self.none[..]
+            } else {
+                self.row(&self.lower[d][other], next)
             }
+        };
+        Links {
+            x: [
+                at(x, first + shift - 1),
+                at(x, first + shift),
+                self.row(x, down),
+                self.row(x, up),
+                self.row(x, back),
+                self.row(x, front),
+            ],
+            weights: [
+                self.row(&self.lower[0][color], row),
+                at(&self.lower[0][other], first + shift),
+                self.row(&self.lower[1][color], row),
+                upper(1, up),
+                self.row(&self.lower[2][color], row),
+                upper(2, front),
+            ],
         }
     }
 
-    fn edges(counts: [usize; 3], rows: &[Row], mut visit: impl FnMut(usize, usize, f64)) {
-        let [nx, ny, _] = counts;
-        let stride = [1, nx, nx * ny];
-        visit_cells(counts, |p, i| {
-            for d in 0..3 {
-                let j = if p[d] == 0 {
-                    i + (counts[d] - 1) * stride[d]
+    /// Flows across seams into cells of a color.
+    fn across(&self, color: usize) -> Vec<(usize, f32)> {
+        let ends = |seam: &Seam| {
+            let [a, b] = seam.ends;
+            [(a, b, seam.weight), (b, a, seam.weight)]
+        };
+        self.seams
+            .iter()
+            .flat_map(ends)
+            .filter(|(to, _, _)| to.0 == color)
+            .map(|(to, from, weight)| (to.1, weight * self.x[from.0][from.1]))
+            .collect()
+    }
+
+    /// Solve each equation of the first color without its neighbors.
+    fn start(&mut self) {
+        let mut x = std::mem::take(&mut self.x[0]);
+        self.rows(&mut x, |row, x| {
+            let inverse = self.row(&self.inverse[0], row);
+            let rhs = self.row(&self.rhs[0], row);
+            for ((x, inverse), rhs) in x.iter_mut().zip(inverse).zip(rhs) {
+                *x = inverse * rhs;
+            }
+        });
+        self.x[0] = x;
+        if !self.seams.is_empty() {
+            self.x[1].fill(0.);
+        }
+    }
+
+    /// Solve each equation of one color for its own pressure.
+    fn relax(&mut self, color: usize) {
+        let across = self.across(color);
+        let mut x = std::mem::take(&mut self.x[color]);
+        self.rows(&mut x, |row, x| {
+            let n = x.len();
+            let links = self.links(&self.x[1 - color], color, row);
+            let inverse = &self.row(&self.inverse[color], row)[..n];
+            let rhs = &self.row(&self.rhs[color], row)[..n];
+            for i in 0..n {
+                x[i] = inverse[i] * (rhs[i] + links.flow(i));
+            }
+        });
+        for (i, flow) in across {
+            x[i] += self.inverse[color][i] * flow;
+        }
+        self.x[color] = x;
+    }
+
+    fn find_residual(&mut self, color: usize) {
+        let across = self.across(color);
+        let mut residual = std::mem::take(&mut self.residual[color]);
+        self.rows(&mut residual, |row, residual| {
+            let n = residual.len();
+            let links = self.links(&self.x[1 - color], color, row);
+            let diagonal = &self.row(&self.diagonal[color], row)[..n];
+            let rhs = &self.row(&self.rhs[color], row)[..n];
+            let x = &self.row(&self.x[color], row)[..n];
+            for i in 0..n {
+                residual[i] = (rhs[i] - diagonal[i] * x[i]) + links.flow(i);
+            }
+        });
+        for (i, flow) in across {
+            residual[i] += flow;
+        }
+        self.residual[color] = residual;
+    }
+
+    /// Sum a field of the finer level over the cells of each cell of `color`.
+    /// Leave out the second color of the finer level unless `whole`.
+    fn sum_children(
+        &self,
+        finer: &Level,
+        field: &Colors,
+        whole: bool,
+        color: usize,
+        out: &mut [f32],
+    ) {
+        let layers = self.layers.as_ref().expect("a coarser level has layers");
+        let ny = self.counts[1];
+        self.rows(out, |row, out| {
+            let [j, k] = [layers[1].children(row % ny), layers[2].children(row / ny)];
+            let mut rows: [Option<(&[f32], usize)>; 8] = [None; 8];
+            let fine = k.flat_map(|k| j.clone().map(move |j| (j, k)));
+            for (slot, (j, k)) in rows.as_chunks_mut::<2>().0.iter_mut().zip(fine) {
+                let row = j + finer.counts[1] * k;
+                for color in 0..1 + usize::from(whole) {
+                    let shift = finer.shift(color, row);
+                    slot[color] = Some((finer.row(&field[color], row), shift));
+                }
+            }
+            let shift = self.shift(color, row);
+            for (h, out) in out.iter_mut().enumerate() {
+                let i = 2 * h + shift;
+                if i >= self.counts[0] {
+                    continue;
+                }
+                let children = layers[0].children(i);
+                let mut sum = 0.;
+                if children.len() == 2 {
+                    // One of both has this color.
+                    for (values, shift) in rows.iter().flatten() {
+                        sum += values[(children.start + 1 - shift) / 2];
+                    }
                 } else {
-                    i - stride[d]
-                };
-                visit(i, j, rows[i].lower[d]);
+                    for (values, shift) in rows.iter().flatten() {
+                        if children.start % 2 == *shift {
+                            sum += values[children.start / 2];
+                        }
+                    }
+                }
+                *out = sum;
             }
         });
     }
 
-    fn finish(&mut self) -> Result<(), PressureError> {
-        // Use the RHS as temporary storage for the diagonal.
-        for (v, row) in self.rhs.iter_mut().zip(&self.rows) {
-            *v = row.boundary;
+    /// Set the RHS to the residual of the finer level.
+    fn restrict(&mut self, finer: &Level, whole: bool) {
+        for color in 0..2 {
+            let mut rhs = std::mem::take(&mut self.rhs[color]);
+            self.sum_children(finer, &finer.residual, whole, color, &mut rhs);
+            self.rhs[color] = rhs;
         }
-        let diagonal = &mut self.rhs;
-        Self::edges(self.counts, &self.rows, |i, j, w| {
-            diagonal[i] += w;
-            diagonal[j] += w;
-        });
-        for (row, &d) in self.rows.iter_mut().zip(&self.rhs) {
-            if !d.is_finite() || d < 0.0 {
-                return Err(PressureError::Breakdown { iteration: 0 });
+    }
+
+    /// Add the pressure of the coarser level to the cells of one color.
+    fn prolong(&mut self, color: usize, coarser: &Level) {
+        let layers = coarser.layers.as_ref().expect("a coarser level has layers");
+        let [nx, ny, _] = self.counts;
+        let mut x = std::mem::take(&mut self.x[color]);
+        self.rows(&mut x, |row, x| {
+            let [j, k] = [layers[1].parent[row % ny], layers[2].parent[row / ny]];
+            let [j, k] = [j, k].map(|v| v as usize);
+            let coarse = j + coarser.counts[1] * k;
+            let values = coarser.x.each_ref().map(|x| coarser.row(x, coarse));
+            let shift = self.shift(color, row);
+            let parents = &layers[0].parent[shift.min(nx)..];
+            for (x, &parent) in x.iter_mut().zip(parents.iter().step_by(2)) {
+                let i = parent as usize;
+                *x += CORRECTION * values[(i + j + k) % 2][i / 2];
             }
-            row.inverse = if d > 0.0 { 1.0 / d } else { 0.0 };
+        });
+        self.x[color] = x;
+    }
+
+    fn load_rhs(&mut self, values: &[f64], scale: f64) {
+        let nx = self.counts[0];
+        for color in 0..2 {
+            let mut rhs = std::mem::take(&mut self.rhs[color]);
+            self.rows(&mut rhs, |row, rhs| {
+                let values = &values[nx * row..][..nx];
+                let values = values[self.shift(color, row).min(nx)..].iter().step_by(2);
+                for (rhs, value) in rhs.iter_mut().zip(values) {
+                    *rhs = (value * scale) as f32;
+                }
+            });
+            self.rhs[color] = rhs;
         }
+    }
+
+    /// Write the pressure in storage order.
+    fn store(&self, out: &mut [f64], convert: impl Fn(f32) -> f64 + Sync) {
+        let nx = self.counts[0];
+        for_each_row_of(out, nx, |row, out| {
+            for color in 0..2 {
+                let x = self.row(&self.x[color], row);
+                let shift = self.shift(color, row).min(nx);
+                for (out, &x) in out[shift..].iter_mut().step_by(2).zip(x) {
+                    *out = convert(x);
+                }
+            }
+        });
+    }
+
+    /// Take the conductances of the finest level from the operator.
+    fn load_edges(&mut self, op: &PressureOperator<'_>, scale: f64) -> Result<(), PressureError> {
+        let (weights, periodic) = op.box_weights()?;
+        let grid = op.geometry();
+        let [nx, ny, nz] = self.counts;
+        self.seams.clear();
+        for (d, axis) in Axis::ALL.into_iter().enumerate() {
+            for color in 0..2 {
+                let mut lower = std::mem::take(&mut self.lower[d][color]);
+                self.rows(&mut lower, |row, lower| {
+                    let p = [0, row % ny, row / ny];
+                    lower.fill(0.);
+                    if d > 0 && p[d] == 0 {
+                        return;
+                    }
+                    let shift = self.shift(color, row).min(nx);
+                    let weights = &weights[d][grid.face_unchecked(axis, p)..][..nx];
+                    let weights = weights[shift..].iter().step_by(2);
+                    for (lower, weight) in lower.iter_mut().zip(weights) {
+                        *lower = (weight * scale) as f32;
+                    }
+                    if d == 0 && shift == 0 {
+                        lower[0] = 0.;
+                    }
+                });
+                self.lower[d][color] = lower;
+            }
+            if !periodic[d] {
+                continue;
+            }
+            let mut dims = [nx, ny, nz];
+            dims[d] = 1;
+            for k in 0..dims[2] {
+                for j in 0..dims[1] {
+                    for i in 0..dims[0] {
+                        let low = [i, j, k];
+                        let mut high = low;
+                        high[d] = self.counts[d] - 1;
+                        let weight = weights[d][grid.face_unchecked(axis, low)] * scale;
+                        if weight != 0. && low != high {
+                            let ends = [low, high].map(|p| self.place(p));
+                            self.push_seam(Seam {
+                                ends,
+                                weight: weight as f32,
+                            })?;
+                        }
+                    }
+                }
+            }
+        }
+        // The residual holds the conductances to open ends for now.
+        self.residual.iter_mut().for_each(|v| v.fill(0.));
+        op.pressure_faces(|cell, weight, _| {
+            let (color, i) = self.place([cell % nx, cell / nx % ny, cell / (nx * ny)]);
+            self.residual[color][i] += (weight * scale) as f32;
+            Ok(())
+        })?;
+        self.finish()
+    }
+
+    fn push_seam(&mut self, seam: Seam) -> Result<(), PressureError> {
+        self.seams
+            .try_reserve(1)
+            .map_err(|_| PressureError::AllocationFailed)?;
+        self.seams.push(seam);
         Ok(())
     }
 
-    /// Set `work` from the values of `x`, one row or part of a row at a time.
-    fn gather(&mut self, fill: impl Fn(&Self, [usize; 3], usize, &mut [f64]) + Sync) {
-        let mut work = std::mem::take(&mut self.work);
-        update_rows(self.counts, &mut work, |first, p, row| {
-            fill(self, p, first, row);
-        });
-        self.work = work;
-    }
-
-    /// Integrated divergence of the pressure gradient.
-    fn multiply(&mut self) {
-        self.gather(|level, p, first, out| {
-            let row = level.row(p, first);
-            for (k, v) in out.iter_mut().enumerate() {
-                *v = row.product(p[0] + k);
+    /// Take the conductances from the finer level.
+    fn gather_edges(&mut self, finer: &Level) -> Result<(), PressureError> {
+        let layers = self.layers.take().expect("a coarser level has layers");
+        let ny = self.counts[1];
+        for color in 0..2 {
+            for d in 0..3 {
+                let mut lower = std::mem::take(&mut self.lower[d][color]);
+                self.rows(&mut lower, |row, lower| {
+                    let shift = self.shift(color, row);
+                    for (h, lower) in lower.iter_mut().enumerate() {
+                        let p = [2 * h + shift, row % ny, row / ny];
+                        *lower = 0.;
+                        if p[0] >= self.counts[0] || p[d] == 0 {
+                            continue;
+                        }
+                        // Only the edges of the first layer leave the cell.
+                        let mut children = [0, 1, 2].map(|a| layers[a].children(p[a]));
+                        children[d].end = children[d].start + 1;
+                        let [x, y, z] = children;
+                        for k in z {
+                            for j in y.clone() {
+                                for i in x.clone() {
+                                    let (color, at) = finer.place([i, j, k]);
+                                    *lower += finer.lower[d][color][at];
+                                }
+                            }
+                        }
+                    }
+                });
+                self.lower[d][color] = lower;
             }
-        });
-    }
-
-    /// Add the damped defect, divided by the diagonal, to all cells.
-    fn relax(&mut self) {
-        self.gather(|level, p, first, out| {
-            let row = level.row(p, first);
-            for (k, v) in out.iter_mut().enumerate() {
-                *v = row.relaxed(p[0] + k, level.rhs[first + k], DAMPING);
+        }
+        self.seams.clear();
+        let mut seams = finer
+            .seams
+            .iter()
+            .map(|seam| {
+                let ends = seam.ends.map(|(color, at)| {
+                    let (row, h) = ((at - 1) / finer.stride(), (at - 1) % finer.stride());
+                    let i = 2 * h + finer.shift(color, row);
+                    let p = [i, row % finer.counts[1], row / finer.counts[1]];
+                    self.place([0, 1, 2].map(|d| layers[d].parent[p[d]] as usize))
+                });
+                (ends, seam.weight)
+            })
+            .filter(|(ends, _)| ends[0] != ends[1])
+            .collect::<Vec<_>>();
+        seams.sort_by_key(|&(ends, _)| ends);
+        for (ends, weight) in seams {
+            match self.seams.last_mut() {
+                Some(last) if last.ends == ends => last.weight += weight,
+                _ => self.push_seam(Seam { ends, weight })?,
             }
-        });
-        std::mem::swap(&mut self.x, &mut self.work);
+        }
+        self.layers = Some(layers);
+        // The finer level still holds its conductances to open ends.
+        for color in 0..2 {
+            let mut open = std::mem::take(&mut self.residual[color]);
+            self.sum_children(finer, &finer.residual, true, color, &mut open);
+            self.residual[color] = open;
+        }
+        self.finish()
     }
 
-    /// Solve each equation of one color for its own pressure. All of them
-    /// use old values, so an odd periodic axis may link two of these cells.
-    fn relax_color(&mut self, color: usize) {
-        self.gather(|level, p, first, out| {
-            out.copy_from_slice(&level.x[first..first + out.len()]);
-            let row = level.row(p, first);
-            let skip = usize::from(self::color(p) != color);
-            for (k, v) in out.iter_mut().enumerate().skip(skip).step_by(2) {
-                *v = row.relaxed(p[0] + k, level.rhs[first + k], 1.0);
+    /// Find the diagonal from all edges. The residual holds those to open ends.
+    fn finish(&mut self) -> Result<(), PressureError> {
+        let ones = |values: &Vec<f32>| vec![1.; values.len()]; // only here
+        let ones = ones(&self.x[0]);
+        for color in 0..2 {
+            let mut diagonal = std::mem::take(&mut self.diagonal[color]);
+            self.rows(&mut diagonal, |row, diagonal| {
+                let links = self.links(&ones, color, row);
+                let open = self.row(&self.residual[color], row);
+                for (i, (diagonal, open)) in diagonal.iter_mut().zip(open).enumerate() {
+                    *diagonal = open + links.flow(i);
+                }
+            });
+            self.diagonal[color] = diagonal;
+        }
+        for seam in &self.seams {
+            for (color, i) in seam.ends {
+                self.diagonal[color][i] += seam.weight;
             }
-        });
-        std::mem::swap(&mut self.x, &mut self.work);
-    }
-
-    /// The row through a cell at position `p` with index `i`.
-    fn row(&self, p: [usize; 3], i: usize) -> Line<'_> {
-        let [nx, ny, nz] = self.counts;
-        let [_, j, k] = p;
-        let start = |j: usize, k: usize| nx * (j + ny * k);
-        debug_assert_eq!(start(j, k) + p[0], i);
-        let x = |j, k| &self.x[start(j, k)..][..nx];
-        let rows = |j, k| &self.rows[start(j, k)..][..nx];
-        let [up_y, up_z] = [(j + 1) % ny, (k + 1) % nz];
-        Line {
-            last: [j + 1 == ny, k + 1 == nz],
-            x: x(j, k),
-            below: [x((j + ny - 1) % ny, k), x(j, (k + nz - 1) % nz)],
-            above: [x(up_y, k), x(j, up_z)],
-            rows: rows(j, k),
-            rows_above: [rows(up_y, k), rows(j, up_z)],
         }
-    }
-}
-
-/// One row along x with its neighbors on both sides in y and z.
-struct Line<'a> {
-    /// Whether the neighbors above lie across a seam.
-    last: [bool; 2],
-    x: &'a [f64],
-    below: [&'a [f64]; 2],
-    above: [&'a [f64]; 2],
-    rows: &'a [Row],
-    rows_above: [&'a [Row]; 2],
-}
-
-impl Line<'_> {
-    /// Gather the fluxes in the order in which a serial loop over the cells
-    /// would add each edge to both of its ends.
-    #[inline(always)]
-    fn product(&self, i: usize) -> f64 {
-        let n = self.x.len();
-        let x = self.x[i];
-        let row = &self.rows[i];
-        let end = i + 1 == n;
-        let next = if end { 0 } else { i + 1 };
-        let previous = if i == 0 { n - 1 } else { i - 1 };
-        let along = self.rows[next].lower[0] * (self.x[next] - x);
-        let [y, z] = [0, 1].map(|d| self.rows_above[d][i].lower[d + 1] * (self.above[d][i] - x));
-        let mut value = row.boundary * x;
-        if self.last[1] {
-            value -= z;
-        }
-        if self.last[0] {
-            value -= y;
-        }
-        if end {
-            value -= along;
-        }
-        value += row.lower[0] * (x - self.x[previous]);
-        value += row.lower[1] * (x - self.below[0][i]);
-        value += row.lower[2] * (x - self.below[1][i]);
-        if !end {
-            value -= along;
-        }
-        if !self.last[0] {
-            value -= y;
-        }
-        if !self.last[1] {
-            value -= z;
-        }
-        value
-    }
-
-    #[inline(always)]
-    fn relaxed(&self, i: usize, rhs: f64, damping: f64) -> f64 {
-        self.x[i] + damping * self.rows[i].inverse * (rhs - self.product(i))
-    }
-}
-
-/// Color of a cell on a checkerboard.
-fn color(p: [usize; 3]) -> usize {
-    (p[0] + p[1] + p[2]) % 2
-}
-
-fn correct(counts: [usize; 3], rhs: &[f64], ax: &[f64], x: &mut [f64], levels: &mut [Level]) {
-    let (level, rest) = levels
-        .split_first_mut()
-        .expect("voxel grids have at least four cells per axis");
-    let [nx, ny, _] = counts;
-    let layers = &level.layers;
-    update_rows(level.counts, &mut level.rhs, |_, p, out| {
-        // Up to four rows of the finer level, in storage order.
-        let [y, z] = [1, 2].map(|d| layers[d].children(p[d]));
-        let rows = [[0, 0], [1, 0], [0, 1], [1, 1]].map(|[j, k]| {
-            let start = nx * (y.start + j + ny * (z.start + k));
-            (j < y.len() && k < z.len()).then(|| (&rhs[start..][..nx], &ax[start..][..nx]))
-        });
-        for (i, out) in out.iter_mut().enumerate() {
-            let children = layers[0].children(p[0] + i);
-            let first = children.start;
-            let mut value = 0.0;
-            for (rhs, ax) in rows.iter().flatten() {
-                value += rhs[first] - ax[first];
-                if children.len() > 1 {
-                    value += rhs[first + 1] - ax[first + 1];
+        for (inverse, diagonal) in self.inverse.iter_mut().zip(&self.diagonal) {
+            for (inverse, &d) in inverse.iter_mut().zip(diagonal) {
+                if !d.is_finite() || d < 0.0 {
+                    return Err(PressureError::Breakdown { iteration: 0 });
+                }
+                *inverse = if d > 0.0 { 1.0 / d } else { 0.0 };
+                // The inverse of a tiny value may not be finite.
+                if !inverse.is_finite() {
+                    *inverse = 0.;
                 }
             }
-            *out = value;
         }
-    });
-    // The first sweep starts from zero.
-    let coarsest = rest.is_empty();
-    let (coarse, rows) = (&level.rhs, &level.rows);
-    update_cells(level.counts, &mut level.x, |p, i, v| {
-        *v = match (coarsest, color(p)) {
-            (true, _) => DAMPING * rows[i].inverse * coarse[i],
-            (false, 0) => rows[i].inverse * coarse[i],
-            (false, _) => 0.0,
-        };
-    });
-    if coarsest {
-        // A fixed count keeps the preconditioner linear even for a singular
-        // sealed box. The incoming residual lies in its compatible subspace.
-        for _ in 1..COARSE_SWEEPS {
-            level.relax();
-        }
-    } else {
-        level.relax_color(1);
-        for _ in 0..VISITS {
-            level.multiply();
-            correct(level.counts, &level.rhs, &level.work, &mut level.x, rest);
-        }
-        level.relax_color(1);
-        level.relax_color(0);
+        Ok(())
     }
-    let ([nx, ny, _], values) = (level.counts, &level.x);
-    let layers = &level.layers;
-    update_rows(counts, x, |_, [i, j, k], out| {
-        let [j, k] = [layers[1].parent[j], layers[2].parent[k]].map(|v| v as usize);
-        let row = &values[nx * (j + ny * k)..][..nx];
-        for (v, &parent) in out.iter_mut().zip(&layers[0].parent[i..]) {
-            *v += CORRECTION * row[parent as usize];
-        }
-    });
 }
 
 #[cfg(test)]
@@ -574,6 +820,21 @@ mod tests {
         Axis, GridGeometry, SolidMask, operator::OpenPressureBoundary, periodic::PeriodicAxes,
         solid_mask::SolidView,
     };
+
+    fn index([nx, ny, _]: [usize; 3], [i, j, k]: [usize; 3]) -> usize {
+        i + nx * (j + ny * k)
+    }
+
+    fn visit_cells(counts: [usize; 3], mut visit: impl FnMut([usize; 3], usize)) {
+        let [nx, ny, nz] = counts;
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    visit([i, j, k], index(counts, [i, j, k]));
+                }
+            }
+        }
+    }
 
     #[test]
     fn coarse_energy_matches_fine_fluxes_and_the_cycle_is_symmetric() {
@@ -608,37 +869,36 @@ mod tests {
                 .prepare_box(weights.each_mut().map(Vec::as_mut_slice), &mut diagonal)
                 .unwrap();
             mg.prepare(&prepared).unwrap();
+            let scale = mg.scale;
             for (depth, level) in mg.levels.iter_mut().enumerate() {
-                for (i, v) in level.x.iter_mut().enumerate() {
-                    *v = (i % 7) as f64 - 4.0;
-                }
-                level.multiply();
-                // Gathering must round exactly as the scattered edge loop.
-                let mut scattered = level
-                    .rows
-                    .iter()
-                    .zip(&level.x)
-                    .map(|(row, x)| row.boundary * x)
-                    .collect::<Vec<_>>();
-                Level::edges(level.counts, &level.rows, |i, j, w| {
-                    let flux = w * (level.x[i] - level.x[j]);
-                    scattered[i] += flux;
-                    scattered[j] -= flux;
+                let counts = level.counts;
+                let value = |i: usize| (i % 7) as f64 - 4.0;
+                visit_cells(counts, |p, i| {
+                    let (color, at) = level.place(p);
+                    level.x[color][at] = value(i) as f32;
+                    level.rhs[color][at] = 0.;
                 });
-                assert_eq!(level.work, scattered);
+                level.find_residual(0);
+                level.find_residual(1);
+                // The same through the operator on the voxels.
                 let mut values = vec![0.0; n];
-                let mut expected = vec![0.0; level.rows.len()];
+                let mut expected = vec![0.0; counts.iter().product()];
                 let mut product = vec![0.0; n];
-                let map = |p: [usize; 3]| index(level.counts, p.map(|v| v >> (depth + 1)));
+                let map = |p: [usize; 3]| index(counts, p.map(|v| v >> depth));
                 visit_cells(grid.counts(), |p, i| {
                     if !mask.contains_cell(p) {
-                        values[i] = level.x[map(p)];
+                        values[i] = value(map(p));
                     }
                 });
                 op.apply_full(&values, &mut product).unwrap();
-                visit_cells(grid.counts(), |p, i| expected[map(p)] += product[i]);
-                for (a, b) in level.work.iter().zip(expected) {
-                    assert!((a - b).abs() < 5e-13, "level {depth}: {a} vs {b}");
+                visit_cells(grid.counts(), |p, i| expected[map(p)] += product[i] * scale);
+                for (i, expected) in expected.into_iter().enumerate() {
+                    let found = -f64::from(level.value(&level.residual, i));
+                    let error = (found - expected).abs();
+                    assert!(
+                        error < 2e-5,
+                        "level {depth}, cell {i}: {found} vs {expected}"
+                    );
                 }
             }
             let mut cycle = |seed| {
@@ -650,15 +910,19 @@ mod tests {
                     r[mg.reference] = 0.0;
                 }
                 let mut x = vec![0.0; n];
-                mg.apply(&prepared, &mut r, &mut x, &mut vec![0.0; n])
-                    .unwrap();
+                mg.apply(&prepared, &mut r, &mut x).unwrap();
                 (r, x)
             };
             let (r, x) = cycle(5usize);
             let (s, y) = cycle(13usize);
             let dot = |a: &[f64], b: &[f64]| compensated_sum(a.iter().zip(b).map(|(a, b)| a * b));
             assert!(dot(&r, &x) > 0.0 && dot(&s, &y) > 0.0);
-            assert!((dot(&r, &y) - dot(&s, &x)).abs() < 1e-12 * dot(&r, &x));
+            let sides = [dot(&r, &y), dot(&s, &x)];
+            let size = (dot(&r, &x) * dot(&s, &y)).sqrt();
+            assert!(
+                (sides[0] - sides[1]).abs() < 1e-5 * size,
+                "{sides:?} of {size}"
+            );
         }
     }
 
@@ -688,13 +952,12 @@ mod tests {
                     .unwrap();
                 let mut mg = Multigrid::new(grid.counts()).unwrap();
                 mg.prepare(&prepared).unwrap();
-                assert!(mg.levels[0].rows.len() >= 16 * 1024);
+                assert!(mg.levels[1].x[0].len() >= 8 * 1024);
                 let mut r = (0..n)
                     .map(|i| ((i * 5) % 23) as f64 / 7.0 - 1.5)
                     .collect::<Vec<_>>();
                 let mut x = vec![0.0; n];
-                mg.apply(&prepared, &mut r, &mut x, &mut vec![0.0; n])
-                    .unwrap();
+                mg.apply(&prepared, &mut r, &mut x).unwrap();
                 x.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             };
             rayon::ThreadPoolBuilder::new()

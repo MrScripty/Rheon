@@ -94,7 +94,9 @@ fn cuda_reuses_the_last_flow_and_pressure_like_the_cpu() {
         compare(&device, &host);
         for (a, b) in a.iter().zip(&b).skip(1) {
             assert_eq!([a[0], b[0]], [0; 2]);
-            assert!(a[1].abs_diff(b[1]) <= 2, "{a:?} and {b:?}");
+            // Their multigrid cycles differ, so the counts do too.
+            let [few, many] = [a[1].min(b[1]), a[1].max(b[1])];
+            assert!(4 * many <= 5 * few, "{a:?} and {b:?}");
         }
     }
 }

@@ -102,10 +102,11 @@ The multigrid hierarchy sums the conductances of all edges crossing each
 2 × 2 × 2 block boundary. This is the Galerkin operator for a constant
 correction within each aggregate. A periodic seam appears once, a blocked
 face contributes zero, and a pressure boundary contributes its diagonal.
-Each descent and ascent uses damped Jacobi with weight 0.9. On the CPU, the
-coarse levels instead relax the cells of a checkerboard one color after the
-other. The coarse correction multiplier is 1.7, and the smallest grid uses 16
-fixed sweeps. The runs below used weight 2/3, multiplier 1.6 and Jacobi sweeps
+On the GPU each descent and ascent uses damped Jacobi with weight 0.9, and the
+smallest grid 16 fixed sweeps. On the CPU every level relaxes the cells of a
+checkerboard, one color after the other, and the smallest grid gets three sweeps in
+each order. The CPU cycle works in [single precision](solve-speed.md). The coarse
+correction multiplier is 1.7. The runs below used weight 2/3, multiplier 1.6 and Jacobi sweeps
 on every level, so they needed more iterations.
 These are preconditioner choices. The fine equations retain the original
 face densities and topology. Two fluid regions in the same coarse block can
