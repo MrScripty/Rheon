@@ -19,7 +19,7 @@ mod regular;
 pub mod sst;
 mod wale;
 use super::ordered::in_order;
-use super::regular::even_mass;
+use super::regular::even_density;
 use super::{
     ForceTorque, VoxelMaterialError, VoxelMaterialState, capacity, check_limit, checked, divide,
     face_mass, faces, gamma, multiply, payload, upper,
@@ -149,42 +149,43 @@ struct Advance {
 const LANES: usize = 32;
 
 impl Advance {
-    /// Update faces that carry the same mass. Returns false without a change
-    /// if a value needs the checked arithmetic.
-    fn piece(&mut self, speeds: &mut [f64], force: &[f64], dt: f64, mass: f64) -> bool {
+    /// Update a piece of a row whose faces have the given masses in kg.
+    /// Returns false without a change if a value needs the checked arithmetic.
+    fn piece(&mut self, speeds: &mut [f64], force: &[f64], dt: f64, masses: &[f64; LANES]) -> bool {
         let count = speeds.len();
-        let [mut old, mut push] = [[0.; LANES]; 2];
+        let [mut old, mut push, mut fresh] = [[0.; LANES]; 3];
         old[..count].copy_from_slice(speeds);
         push[..count].copy_from_slice(force);
-        let mut fresh = [0.; LANES];
-        // Speeds before and after, change and work.
+        // Energies before, after and of the change, work and its size.
         let mut sums = [[0.; 4]; 5];
         let mut plain = true;
-        let mut add = |sum: usize, lane: usize, value: f64| sums[sum][lane % 4] += value;
-        for i in 0..LANES {
-            let delta = -(dt * push[i] / mass);
-            fresh[i] = old[i] + delta;
-            for (sum, speed) in [old[i], fresh[i], delta].into_iter().enumerate() {
-                add(sum, i, speed * speed);
-                // The square of a smaller one would lose digits.
-                plain &= (speed == 0.) | (speed.abs() > 1e-140);
+        // Products of these stay in the range of normal numbers.
+        let sound = |x: f64| (x == 0.) | ((x.abs() > 1e-70) & (x.abs() < 1e70));
+        for lane in 0..LANES / 4 {
+            for k in 0..4 {
+                let i = 4 * lane + k;
+                let mass = masses[i];
+                let delta = -(dt * push[i] / mass);
+                let new = old[i] + delta;
+                let work = old[i] * push[i];
+                sums[0][k] += mass * (old[i] * old[i]);
+                sums[1][k] += mass * (new * new);
+                sums[2][k] += mass * (delta * delta);
+                sums[3][k] += work;
+                sums[4][k] += work.abs();
+                plain &= sound(old[i]) & sound(new) & sound(delta) & sound(push[i]);
+                plain &= (mass > 1e-70) & (mass < 1e70);
+                fresh[i] = new;
             }
-            let work = old[i] * push[i];
-            add(3, i, work);
-            add(4, i, work.abs());
-            plain &= (push[i] == 0.) | (push[i].abs() > 1e-140);
         }
-        let [before, after, update, work, absolute] = sums.map(|[a, b, c, d]| (a + b) + (c + d));
-        plain &= [before, after, update, absolute]
-            .into_iter()
-            .fold(true, |good, sum| good & (sum < 1e140));
         if !plain {
             return false;
         }
+        let [before, after, update, work, absolute] = sums.map(|[a, b, c, d]| (a + b) + (c + d));
         speeds.copy_from_slice(&fresh[..count]);
-        self.before += 0.5 * (mass * before);
-        self.after += 0.5 * (mass * after);
-        self.update += 0.5 * (mass * update);
+        self.before += 0.5 * before;
+        self.after += 0.5 * after;
+        self.update += 0.5 * update;
         self.work += work;
         self.absolute_work += absolute * (1. + 64. * f64::EPSILON);
         true
@@ -1087,14 +1088,17 @@ impl MaterialViscosityWorkspace {
                     let start = k * LANES;
                     let i = first + start;
                     let force = &ku[i..i + piece.len()];
-                    let mass = whole
-                        .then(|| {
-                            let p = [p[0] + start, p[1], p[2]];
-                            even_mass(state, axis, p, piece.len())
-                        })
-                        .flatten();
-                    if mass.is_some_and(|mass| part.piece(piece, force, dt, mass)) {
-                        continue;
+                    let p = [p[0] + start, p[1], p[2]];
+                    let density = whole.then(|| even_density(state, axis, p, piece.len()));
+                    if let Some(density) = density.flatten() {
+                        let mut masses = [1.; LANES];
+                        if let Some(stretch) = &state.stretch {
+                            stretch.duals(axis.index(), p, &mut masses[..piece.len()]);
+                        }
+                        let voxel = self.grid.cell_volume() * density;
+                        if part.piece(piece, force, dt, &masses.map(|size| size * voxel)) {
+                            continue;
+                        }
                     }
                     for (offset, speed) in piece.iter_mut().enumerate() {
                         one(part, i + offset, speed)?;

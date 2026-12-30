@@ -13,15 +13,13 @@ pub(super) fn same(values: &[f64], value: f64) -> bool {
     values.iter().fold(true, |same, &v| same & (v == value))
 }
 
-/// Mass in kg beside each of `count` faces along x from `p` on, if they all
-/// lie open between entirely wet voxels of one size and one liquid fraction.
-pub(super) fn even_mass(state: &State, axis: Axis, p: [usize; 3], count: usize) -> Option<f64> {
+/// Density in kg/m³ at a piece of a row of faces from `p` on, if they all lie
+/// open between entirely wet voxels of one liquid fraction.
+pub(super) fn even_density(state: &State, axis: Axis, p: [usize; 3], count: usize) -> Option<f64> {
     let grid = state.geometry();
     let d = axis.index();
     let n = grid.counts();
-    let last = p[0] + count - 1;
-    let inside = (1..n[d]).contains(&p[d]) && last < n[0];
-    if !inside || state.stretch.is_some() {
+    if !(1..n[d]).contains(&p[d]) || p[0] + count > n[0] {
         return None;
     }
     let cut = state.cut_cell_geometry()?;
@@ -37,8 +35,7 @@ pub(super) fn even_mass(state: &State, axis: Axis, p: [usize; 3], count: usize) 
             same(&cut.fluid_volumes()[range(first)], full)
                 && same(&state.liquid_fraction()[range(first)], fraction)
         });
-    let mass = full * state.materials.density(fraction);
-    (even && mass.is_normal()).then_some(mass)
+    even.then(|| state.materials.density(fraction))
 }
 
 /// Irregular voxels of each row along x as sorted, separate runs.

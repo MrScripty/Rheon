@@ -240,6 +240,30 @@ impl Stretch {
         self.gap[d][p[d]] * self.area(d, p)
     }
 
+    /// [Self::area] of the faces of a row from `p` on.
+    pub fn areas(&self, d: usize, p: Cell, out: &mut [f64]) {
+        if d == 0 {
+            return out.fill(self.area(d, p));
+        }
+        let side = self.width[3 - d][p[3 - d]];
+        for (area, width) in out.iter_mut().zip(&self.width[0][p[0]..]) {
+            *area = side * width;
+        }
+    }
+
+    /// [Self::dual] of the faces of a row from `p` on.
+    pub fn duals(&self, d: usize, p: Cell, out: &mut [f64]) {
+        self.areas(d, p, out);
+        if d == 0 {
+            for (dual, gap) in out.iter_mut().zip(&self.gap[0][p[0]..]) {
+                *dual *= gap;
+            }
+        } else {
+            let gap = self.gap[d][p[d]];
+            out.iter_mut().for_each(|dual| *dual *= gap);
+        }
+    }
+
     /// Number of core voxels with the same volume as the domain.
     pub fn total(&self) -> f64 {
         let sum = |d: usize| self.width[d].iter().sum::<f64>();

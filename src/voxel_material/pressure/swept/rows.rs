@@ -3,8 +3,7 @@
 //! checked arithmetic could refuse goes to the general function instead.
 use super::{Error, Sweep, divide};
 use crate::Axis;
-use crate::voxel_material::{coordinate, ordered::in_rows, regular::same};
-use std::ops::Range;
+use crate::voxel_material::{coordinate, ordered::in_rows};
 
 /// Items per vectorized piece of a row.
 const LANES: usize = 32;
@@ -65,14 +64,11 @@ impl Sweep<'_> {
             } else {
                 (1..n).contains(&q[d])
             };
-            let done =
-                if inside && self.even_faces(axis, q, shift.is_some(), pressure, rates, values) {
-                    [true; LANES]
-                } else if inside {
-                    self.open_faces(axis, q, shift.is_some(), pressure, rates, values)
-                } else {
-                    [false; LANES]
-                };
+            let done = if inside {
+                self.open_faces(axis, q, shift.is_some(), pressure, rates, values)
+            } else {
+                [false; LANES]
+            };
             for (i, (rate, value)) in rates.iter_mut().zip(values).enumerate() {
                 // Tests compare both ways.
                 if done[i] && !CHECK {
@@ -95,91 +91,6 @@ impl Sweep<'_> {
             }
         }
         Ok(())
-    }
-
-    /// Set a piece of open faces between voxels with the same contents. They
-    /// all have the same weight. Returns false if the piece has to go another
-    /// way.
-    fn even_faces(
-        &self,
-        axis: Axis,
-        p: [usize; 3],
-        axial: bool,
-        pressure: Option<&[f64]>,
-        rates: &mut [f64],
-        values: &mut [f64],
-    ) -> bool {
-        let grid = self.state.geometry();
-        let d = axis.index();
-        let count = rates.len();
-        let face = grid.face_unchecked(axis, p);
-        if self.state.stretch.is_some()
-            || (axial && !same(rates, 0.))
-            || self.apertures.as_ref().is_some_and(|crossing| {
-                (face..face + count).any(|i| crossing.may_cross(axis, i, false))
-            })
-        {
-            return false;
-        }
-        let h = grid.spacing();
-        let full = h[(d + 1) % 3] * h[(d + 2) % 3];
-        let [nx, ny, _] = grid.counts();
-        let high = grid.cell_unchecked(p);
-        let low = high - [1, nx, nx * ny][d];
-        let faces = face..face + count;
-        let [low, high] = [low, high].map(|first| first..first + count);
-        let fractions = self.state.liquid_fraction();
-        let fraction = fractions[high.start];
-        let still = std::ptr::eq(self.old, self.next);
-        let volumes = self.old.fluid_volumes();
-        let wet = |cells: &Range<usize>| {
-            volumes[cells.clone()]
-                .iter()
-                .fold(true, |wet, &v| wet & (v > 0.))
-        };
-        if !same(&self.old.open_areas(axis)[faces.clone()], full)
-            || !(still || same(&self.next.open_areas(axis)[faces.clone()], full))
-            || ![&low, &high]
-                .into_iter()
-                .all(|cells| wet(cells) && same(&fractions[cells.clone()], fraction))
-        {
-            return false;
-        }
-        let weight = self.state.materials().density(fraction) * h[d];
-        if !normal(weight) {
-            return false;
-        }
-        let speeds = &self.state.velocity[d][faces];
-        let mut good = true;
-        if let Some(pressure) = pressure {
-            let (low, high) = (&pressure[low], &pressure[high]);
-            for i in 0..count {
-                let jump = low[i] - high[i];
-                let push = self.dt * jump;
-                let gain = push / weight;
-                let speed = speeds[i] + gain;
-                let rate = full * speed;
-                good &= (normal(push) | (jump == 0.))
-                    & (normal(gain) | (push == 0.))
-                    & allowed(speed)
-                    & (normal(rate) | (speed == 0.));
-                values[i] = speed;
-                rates[i] = rate;
-            }
-        } else {
-            let value = full / weight;
-            good &= normal(value);
-            values.fill(value);
-            for (rate, &speed) in rates.iter_mut().zip(speeds) {
-                *rate = full * speed;
-                good &= normal(*rate) | (speed == 0.);
-            }
-        }
-        if !good && axial {
-            // The general way expects what was uncovered below the faces.
-            rates.fill(0.);
-        }
-        good
     }
 
     /// Set the faces of a piece that are open at both poses, with fluid on
@@ -279,11 +190,16 @@ impl Sweep<'_> {
             gap: [1.; LANES],
         };
         if let Some(stretch) = &self.state.stretch {
-            for i in 0..count {
-                let q = [p[0] + i, p[1], p[2]];
-                out.share[i] = self.state.low_share(d, q[d] - 1, q[d]);
-                out.area[i] = stretch.area(d, q);
-                out.gap[i] = stretch.gap(d, q[d]);
+            stretch.areas(d, p, &mut out.area[..count]);
+            let share = |i| self.state.low_share(d, i - 1, i);
+            if d == 0 {
+                for i in 0..count {
+                    out.share[i] = share(p[0] + i);
+                    out.gap[i] = stretch.gap(0, p[0] + i);
+                }
+            } else {
+                out.share = [share(p[d]); LANES];
+                out.gap = [stretch.gap(d, p[d]); LANES];
             }
         }
         out

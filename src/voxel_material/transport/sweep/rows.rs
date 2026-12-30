@@ -183,10 +183,7 @@ impl<'a> Row<'a> {
     fn sizes(&self, [x, j, k]: [usize; 3], count: usize) -> Lanes {
         let mut out = [1.; LANES];
         if let Some(stretch) = &self.dual.state.stretch {
-            let d = self.dual.axis.index();
-            for (i, size) in out[..count].iter_mut().enumerate() {
-                *size = stretch.dual(d, [x + i, j, k]);
-            }
+            stretch.duals(self.dual.axis.index(), [x, j, k], &mut out[..count]);
         }
         out
     }
@@ -308,7 +305,8 @@ impl<'a> Row<'a> {
             let slope = if slope < limit { slope } else { limit };
             let half = slope + sign * pick(s0[i], s1[i]);
             let half = if half > 0. { half } else { 0. };
-            let donor = -pick(w0[i], w1[i]);
+            // Zero stays positive here, which leaves no room below.
+            let donor = pick(w0[i], w1[i]).abs();
             let left = 1. - flow.abs() / donor;
             let most = limit * if left > 0. { left } else { 0. };
             let half = if half < most { half } else { most };
