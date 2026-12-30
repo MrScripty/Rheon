@@ -207,6 +207,11 @@ impl Stretch {
         0.5 * self.planes[d][i] + 0.5 * self.planes[d][i + 1]
     }
 
+    /// Position of a layer of faces in m.
+    pub fn plane(&self, d: usize, i: usize) -> f64 {
+        self.planes[d][i]
+    }
+
     /// Volume of a voxel.
     pub fn size(&self, p: Cell) -> f64 {
         self.width[0][p[0]] * self.width[1][p[1]] * self.width[2][p[2]]
@@ -364,6 +369,21 @@ impl State {
             match result {
                 Ok(()) => (),
                 Err(never) => match never {},
+            }
+            // Scaling back can change the last bit of a prescribed speed.
+            for side in [0, 1] {
+                let open = self.open.0[d][side];
+                if open.and_then(|face| face.prescribed_speed(side)).is_none() {
+                    continue;
+                }
+                let n = self.grid.counts();
+                let [a, b] = [(d + 1) % 3, (d + 2) % 3];
+                for i in 0..n[a] * n[b] {
+                    let mut p = [0; 3];
+                    [p[d], p[a], p[b]] = [side * n[d], i % n[a], i / n[a]];
+                    let face = self.grid.face_unchecked(axis, p);
+                    velocity[d][face] = self.velocity[d][face];
+                }
             }
         }
     }

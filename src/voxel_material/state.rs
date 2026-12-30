@@ -431,6 +431,8 @@ pub struct VoxelMaterialState {
     pub(super) pressure_layer: Option<super::transport::PressureLayer>,
     /// Real sizes of the voxels, if they are not all equal.
     pub(super) stretch: Option<std::sync::Arc<super::stretch::Stretch>>,
+    /// Water and gas beyond the openings, if they differ with the height.
+    pub(super) outside: Option<std::sync::Arc<super::outside::Outside>>,
     pub(crate) generation: u64,
     pub(crate) time: f64,
     allocated_bytes: usize,
@@ -544,6 +546,7 @@ impl VoxelMaterialState {
             pressure_available: false,
             pressure_layer: None,
             stretch: None,
+            outside: None,
             generation: 0,
             time: 0.0,
             allocated_bytes,

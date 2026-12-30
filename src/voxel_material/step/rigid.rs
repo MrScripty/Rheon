@@ -23,6 +23,7 @@ use crate::{
         moving::fragments::{Budget, Fragments, Interval, mean_fraction},
         moving::{Walls, next_pose},
         ordered::total,
+        outside::Outside,
         pressure::{FragmentProjection, coupling},
         transport::{GasTag, History, Sweep},
     },
@@ -189,6 +190,37 @@ impl MovingCutTank {
         sim.allocated_bytes = room(history.allocated_bytes())?;
         sim.transport.history = Some(history);
         Ok(())
+    }
+
+    /// Place water with a still surface at `level_m` outside of all openings,
+    /// such as a river or the sea. The level is a position along the axis of
+    /// gravity, and gravity must follow one of the axes. Water enters below
+    /// the level and gas above it, in place of the liquid fraction of each
+    /// [super::super::Inflow]. A pressure opening adds the weight of the fluid
+    /// above each voxel to its own pressure, which then holds at the level.
+    /// The level can change between steps, as in a lock or with the tide.
+    /// `None` returns to equal conditions across each opening.
+    pub fn set_outside_level(&mut self, level_m: Option<f64>) -> Result<(), Error> {
+        let sim = &mut self.sim;
+        let outside = match level_m {
+            Some(_) if sim.state.open.is_empty() => return Err(Error::InvalidSettings),
+            Some(level) => {
+                let gravity = sim.config.gravity;
+                Some(std::sync::Arc::new(Outside::new(
+                    &sim.state, gravity, level,
+                )?))
+            }
+            None => None,
+        };
+        sim.state.outside.clone_from(&outside);
+        sim.candidate.outside = outside;
+        Ok(())
+    }
+
+    /// Position of the still surface outside of the openings, if
+    /// [Self::set_outside_level] placed one.
+    pub fn outside_level_m(&self) -> Option<f64> {
+        self.sim.state.outside.as_ref().map(|o| o.level_m())
     }
 
     /// Model turbulent flow around the bodies as a large-eddy simulation. The
@@ -1140,6 +1172,7 @@ fn attempt(
         return Err(Error::Cancelled);
     }
     sim.gravity(dt)?;
+    sim.candidate.push_openings(dt)?;
     // A moving wall changes the pressure too much to save iterations.
     if still {
         sim.projection.start_from(&sim.state);
