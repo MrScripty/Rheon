@@ -1493,7 +1493,7 @@ impl VoxelMaterialSimulation {
     fn apply_forces(
         &mut self,
         dt: f64,
-        cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        cancelled: &mut dyn FnMut(VoxelMaterialStage) -> bool,
     ) -> Result<(), VoxelMaterialError> {
         if cancelled(VoxelMaterialStage::Gravity) {
             return Err(VoxelMaterialError::Cancelled);
@@ -1568,7 +1568,7 @@ impl VoxelMaterialSimulation {
         dt: f64,
         attempts: usize,
         midpoint: Option<(&VoxelMaterialState, &Trial)>,
-        cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        cancelled: &mut dyn FnMut(VoxelMaterialStage) -> bool,
         observer: Option<&mut TrialObserver<'_>>,
     ) -> Result<Trial, VoxelMaterialError> {
         let start = midpoint.map(|(state, _)| state);
@@ -1581,7 +1581,7 @@ impl VoxelMaterialSimulation {
         &mut self,
         dt: f64,
         midpoint: Option<&VoxelMaterialState>,
-        cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        cancelled: &mut dyn FnMut(VoxelMaterialStage) -> bool,
         mut observer: Option<&mut TrialObserver<'_>>,
     ) -> Result<Prediction, VoxelMaterialError> {
         let mut impulse = super::transport::DualImpulse::default();
@@ -1604,7 +1604,7 @@ impl VoxelMaterialSimulation {
         &'a mut self,
         dt: f64,
         midpoint: Option<&'a VoxelMaterialState>,
-        cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        cancelled: &mut dyn FnMut(VoxelMaterialStage) -> bool,
     ) -> Result<super::transport::TransportStep<'a>, VoxelMaterialError> {
         let start = midpoint.unwrap_or(&self.state);
         let start = self
@@ -1639,7 +1639,7 @@ impl VoxelMaterialSimulation {
         &mut self,
         input: DiffusionInput,
         midpoint: Option<&VoxelMaterialState>,
-        cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        cancelled: &mut dyn FnMut(VoxelMaterialStage) -> bool,
         mut observer: Option<&mut TrialObserver<'_>>,
     ) -> Result<Prediction, VoxelMaterialError> {
         let dt = input.dt;
@@ -1725,7 +1725,7 @@ impl VoxelMaterialSimulation {
         transport: TransportReport,
         dt: f64,
         midpoint: Option<&VoxelMaterialState>,
-        cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        cancelled: &mut dyn FnMut(VoxelMaterialStage) -> bool,
         relative_open_impulse_ns: [f64; 3],
     ) -> Result<DiffusionInput, VoxelMaterialError> {
         let start = midpoint.unwrap_or(&self.state);
@@ -1778,7 +1778,7 @@ impl VoxelMaterialSimulation {
         input: DiffusionInput,
         viscosity: ViscosityReport,
         midpoint: Option<&VoxelMaterialState>,
-        cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        cancelled: &mut dyn FnMut(VoxelMaterialStage) -> bool,
     ) -> Result<Prediction, VoxelMaterialError> {
         self.restore_start_velocity(midpoint, cancelled)?;
         let DiffusionInput {
@@ -1870,7 +1870,7 @@ impl VoxelMaterialSimulation {
         prediction: Prediction,
         attempts: usize,
         midpoint: Option<(&VoxelMaterialState, &Trial)>,
-        cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        cancelled: &mut dyn FnMut(VoxelMaterialStage) -> bool,
     ) -> Result<Trial, VoxelMaterialError> {
         let Prediction {
             dt,
@@ -1982,7 +1982,7 @@ impl VoxelMaterialSimulation {
     fn commit_trial(
         &mut self,
         trial: Trial,
-        cancelled: &mut impl FnMut(VoxelMaterialStage) -> bool,
+        cancelled: &mut dyn FnMut(VoxelMaterialStage) -> bool,
     ) -> Result<VoxelMaterialStepReport, VoxelMaterialError> {
         if cancelled(VoxelMaterialStage::BeforeCommit) {
             return Err(VoxelMaterialError::Cancelled);
@@ -2049,9 +2049,9 @@ impl VoxelMaterialSimulation {
     pub fn step(
         &mut self,
         requested_dt: f64,
-        cancelled: impl FnMut(VoxelMaterialStage) -> bool,
+        mut cancelled: impl FnMut(VoxelMaterialStage) -> bool,
     ) -> Result<VoxelMaterialStepReport, VoxelMaterialError> {
-        self.step_internal(requested_dt, cancelled, None)
+        self.step_internal(requested_dt, &mut cancelled, None)
     }
 
     /// Advance as in [Self::step] and inspect trial velocities immediately
@@ -2069,21 +2069,23 @@ impl VoxelMaterialSimulation {
     pub fn step_with_periodic_stages(
         &mut self,
         requested_dt: f64,
-        cancelled: impl FnMut(VoxelMaterialStage) -> bool,
+        mut cancelled: impl FnMut(VoxelMaterialStage) -> bool,
         mut observe: impl FnMut(VoxelMaterialStage, &VoxelMaterialState),
     ) -> Result<VoxelMaterialStepReport, VoxelMaterialError> {
         self.check_periodic_flow()?;
         self.step_internal(
             requested_dt,
-            cancelled,
+            &mut cancelled,
             Some(TrialObserver::Periodic(&mut observe)),
         )
     }
 
+    /// The callback is dynamic so that the solver compiles once, and not
+    /// again for each caller.
     fn step_internal(
         &mut self,
         requested_dt: f64,
-        cancelled: impl FnMut(VoxelMaterialStage) -> bool,
+        cancelled: &mut dyn FnMut(VoxelMaterialStage) -> bool,
         observer: Option<TrialObserver<'_>>,
     ) -> Result<VoxelMaterialStepReport, VoxelMaterialError> {
         self.advance_single(requested_dt, cancelled, observer, None)
@@ -2092,20 +2094,20 @@ impl VoxelMaterialSimulation {
     fn advance_single(
         &mut self,
         requested_dt: f64,
-        mut cancelled: impl FnMut(VoxelMaterialStage) -> bool,
+        cancelled: &mut dyn FnMut(VoxelMaterialStage) -> bool,
         mut observer: Option<TrialObserver<'_>>,
         mut drive: Option<&mut forced::ChannelDrive>,
     ) -> Result<VoxelMaterialStepReport, VoxelMaterialError> {
         let mut dt = self.limited_dt(requested_dt)?;
         for attempt in 1..=MAX_STEP_ATTEMPTS {
             let trial = if let Some(drive) = drive.as_deref_mut() {
-                self.predict(dt, None, &mut cancelled, None)
+                self.predict(dt, None, cancelled, None)
                     .and_then(|prediction| {
-                        drive.apply(&mut self.candidate, &mut cancelled)?;
-                        self.project_trial(prediction, attempt, None, &mut cancelled)
+                        drive.apply(&mut self.candidate, cancelled)?;
+                        self.project_trial(prediction, attempt, None, cancelled)
                     })
             } else {
-                self.trial(dt, attempt, None, &mut cancelled, observer.as_mut())
+                self.trial(dt, attempt, None, cancelled, observer.as_mut())
             };
             match trial {
                 Ok(trial) => {
@@ -2117,7 +2119,7 @@ impl VoxelMaterialSimulation {
                             self.config.gravity,
                         )?;
                     }
-                    return self.commit_trial(trial, &mut cancelled);
+                    return self.commit_trial(trial, cancelled);
                 }
                 Err(error) => {
                     let ratio = match error {

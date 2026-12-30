@@ -9,7 +9,7 @@ use crate::voxel_material::roundoff;
 fn momentum(
     state: &State,
     shell: Option<(WallBlock, WallBlock)>,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<[f64; 3], Error> {
     let grid = state.geometry();
     let volumes = state
@@ -49,7 +49,7 @@ fn tiles(
     interface: Interface<'_>,
     previous: WallBlock,
     pressure: bool,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
     mut visit: impl FnMut(Axis, [usize; 3], [[usize; 3]; 4], bool) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let block = interface.block;
@@ -94,7 +94,7 @@ fn pairs(
     interface: Interface<'_>,
     previous: WallBlock,
     pressure: bool,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
     mut visit: impl FnMut(Axis, Axis, [usize; 3], [usize; 3], bool) -> Result<(), Error>,
 ) -> Result<(), Error> {
     tiles(
@@ -136,7 +136,7 @@ fn periodic_lines(
     block: WallBlock,
     previous: WallBlock,
     delta: f64,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<bool, Error> {
     let d = axis.index();
     if !dest.periodic.0[d] {
@@ -180,7 +180,7 @@ pub(super) fn balance(
     previous: WallBlock,
     dest: &mut State,
     mode: Mode,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<[f64; 3], Error> {
     let block = interface.block;
     let before = momentum(old, None, cancelled)?;

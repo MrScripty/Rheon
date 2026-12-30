@@ -45,15 +45,15 @@ Waves of 40 mm, swing from peak to peak:
 | --- | --- | ---: | ---: | ---: |
 | 3.6 to 6 s, before the waves return | Theory | 36.7 mm | 49.7 mm | 3.30° |
 | | 60 voxels/m | 38.1 mm | 49.6 mm | 4.45° |
-| | 100 voxels/m | 38.7 mm | 49.3 mm | 3.27° |
+| | 100 voxels/m | 38.7 mm | 49.3 mm | 3.39° |
 | 6 to 8.4 s | Theory | 33.3 mm | 45.1 mm | 3.00° |
 | | 60 voxels/m | 33.1 mm | 42.8 mm | 3.41° |
-| | 100 voxels/m | 33.1 mm | 42.3 mm | 2.98° |
+| | 100 voxels/m | 33.0 mm | 42.5 mm | 2.94° |
 | 8.4 to 10.8 s | Theory | 32.9 mm | 44.5 mm | 2.97° |
 | | 60 voxels/m | 34.3 mm | 43.8 mm | 3.24° |
-| | 100 voxels/m | 33.8 mm | 43.7 mm | 3.32° |
+| | 100 voxels/m | 33.8 mm | 43.7 mm | 3.20° |
 
-- At 100 voxels per metre surge is within 6%, heave within 7% and pitch within 12% of
+- At 100 voxels per metre surge is within 6%, heave within 6% and pitch within 8% of
   theory. Pitch at 60 is up to 35% too large.
 - The motion still settles in the first interval. Theory describes waves that have
   always been there.
