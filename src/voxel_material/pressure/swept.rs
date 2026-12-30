@@ -251,7 +251,8 @@ impl Sweep<'_> {
             *value = divide(*value, self.dt)?;
             Ok(())
         })?;
-        for i in 0..grid.cell_len() {
+        let still = std::ptr::eq(self.old, self.next);
+        for i in 0..if still { 0 } else { grid.cell_len() } {
             let (a, b) = self.volumes(i);
             if a != b {
                 changed += 1;

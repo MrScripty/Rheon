@@ -342,12 +342,29 @@ impl State {
         };
         for axis in Axis::ALL {
             let d = axis.index();
-            let [nx, ny, _] = self.grid.face_counts(axis);
-            for (row, speeds) in velocity[d].chunks_mut(nx).enumerate() {
-                let [j, k] = [row % ny, row / ny];
-                for (i, u) in speeds.iter_mut().enumerate() {
-                    *u /= stretch.area(d, [i, j, k]);
-                }
+            let dims = self.grid.face_counts(axis);
+            let result = crate::parallel::try_for_each_chunk_mut(
+                &mut velocity[d],
+                crate::observation::CalculationStage::FieldUpdate,
+                2048,
+                |start, speeds| {
+                    crate::parallel::for_each_row_mut(speeds, start, dims, |_, p, speeds| {
+                        let mut areas = [0.; 64];
+                        for (part, speeds) in speeds.chunks_mut(areas.len()).enumerate() {
+                            let p = [p[0] + part * areas.len(), p[1], p[2]];
+                            let areas = &mut areas[..speeds.len()];
+                            stretch.areas(d, p, areas);
+                            for (u, area) in speeds.iter_mut().zip(areas) {
+                                *u /= *area;
+                            }
+                        }
+                        Ok::<_, std::convert::Infallible>(())
+                    })
+                },
+            );
+            match result {
+                Ok(()) => (),
+                Err(never) => match never {},
             }
         }
     }

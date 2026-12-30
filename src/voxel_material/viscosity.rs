@@ -622,11 +622,9 @@ impl MaterialViscosityWorkspace {
     }
 
     fn spectral_bound(&self) -> f64 {
-        self.row_bound
-            .iter()
-            .flat_map(|v| v.iter())
-            .copied()
-            .fold(0.0_f64, f64::max)
+        self.row_bound.iter().fold(0., |most, bounds| {
+            crate::parallel::maximum(most, bounds.len(), |i| bounds[i])
+        })
     }
 
     // The wall limit of the eddy viscosity is zero. Only interior strains use the

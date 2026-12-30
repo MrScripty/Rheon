@@ -251,6 +251,27 @@ pub(super) fn fold<P: Send>(
     in_blocks(&mut a, &mut b, cancelled, init, visit, merge)
 }
 
+/// Compensated sum of one value for each index. The blocks do not depend on
+/// the number of threads, and neither does the result.
+pub(super) fn total(
+    count: usize,
+    cancelled: &mut impl FnMut() -> bool,
+    value: impl Fn(usize) -> Result<f64, Error> + Sync,
+) -> Result<f64, Error> {
+    let mut sum = super::Compensated::default();
+    fold(
+        count,
+        cancelled,
+        super::Compensated::default,
+        |part, i| part.add(value(i)?),
+        |part| {
+            sum.add(part.total)?;
+            sum.add(part.correction)
+        },
+    )?;
+    sum.total()
+}
+
 #[cfg(all(test, feature = "parallel"))]
 mod tests {
     use super::*;
