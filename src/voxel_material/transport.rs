@@ -20,8 +20,8 @@ pub(super) use impulse::{CompositeImpulse, DualImpulse};
 pub(super) use stages::TransportStep;
 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
 pub(super) use sweep::Device as SweepDevice;
-pub(super) use sweep::Sweep;
 pub(super) use sweep::fragment_plane;
+pub(super) use sweep::{History, Sweep};
 pub(super) mod subcycle;
 use super::OpenFace;
 use super::boundary::{Donor, adjacent_cell, donor, face_side};
@@ -336,7 +336,7 @@ pub(crate) struct TransportWorkspace {
     pub(super) gas_tag: Option<GasTag>,
     pub(super) flux_tree: Option<FluxTree>,
     /// Correct the donor speeds of the sweep of a moving cut.
-    pub(super) limited_sweep: bool,
+    pub(super) history: Option<Box<History>>,
     /// Send every face of a moving sweep through the general transport.
     #[cfg(test)]
     pub(super) general_rows: bool,
@@ -476,7 +476,7 @@ impl TransportWorkspace {
             interface_faces: None,
             gas_tag: None,
             flux_tree: None,
-            limited_sweep: false,
+            history: None,
             #[cfg(test)]
             general_rows: false,
             #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]

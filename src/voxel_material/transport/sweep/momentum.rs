@@ -56,14 +56,17 @@ pub(super) struct Dual<'a> {
     pub dt: f64,
     pub axis: Axis,
     pub limited: bool,
+    /// Expected change of the speeds over half of the step.
+    pub shift: &'a [f64],
 }
 
 impl Dual<'_> {
     /// Correction of the speed that `donor` passes to its neighbour
     /// `receiver` on side `high` of axis `a`, together with `mass` in kg.
-    /// Half of the monotonized central slope, less the part that the donor
-    /// loses during the step. A face in a wall takes part with the speed of
-    /// the wall. The slope does not reach across the surface between water
+    /// Half of the monotonized central slope and the change of the donor over
+    /// half of the step. Neither may pass a part of the difference to the
+    /// neighbours, less what the donor loses during the step. A face in a wall
+    /// takes part with the speed of the wall. The slope does not reach across the surface between water
     /// and air, and an implicit donor has none.
     fn correction(
         &self,
@@ -95,10 +98,12 @@ impl Dual<'_> {
         if !same(q, upstream) || !same(r, receiver) {
             return 0.;
         }
-        let slope = (0.25 * (behind + ahead).abs())
-            .min(behind.abs())
-            .min(ahead.abs());
-        (slope * (1. - mass / own).max(0.)).copysign(ahead)
+        let limit = behind.abs().min(ahead.abs());
+        let slope = (0.25 * (behind + ahead).abs()).min(limit);
+        let shift = self.shift[d];
+        let half = slope + if ahead > 0. { shift } else { -shift };
+        let most = limit * (1. - mass / own).max(0.);
+        half.max(0.).min(most).copysign(ahead)
     }
 
     /// Whether two controls hold fluid of about the same density.
@@ -534,18 +539,49 @@ impl TransportWorkspace {
         sweep: &mut Sweep<'_>,
         report: &mut MovingTransportReport,
         memory: &mut Budget,
+        mut cancel: impl FnMut() -> bool,
+    ) -> Result<(), Error> {
+        let mut shift = Vec::new();
+        if let Some(history) = &mut self.history {
+            history.record(state, sweep.velocity, sweep.dt, &mut cancel)?;
+            shift = std::mem::take(&mut history.shift);
+        }
+        let result = self.sweep_with(state, next, sweep, report, memory, cancel, &mut shift);
+        if let Some(history) = &mut self.history {
+            history.shift = shift;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_with(
+        &mut self,
+        state: &State,
+        next: &mut State,
+        sweep: &mut Sweep<'_>,
+        report: &mut MovingTransportReport,
+        memory: &mut Budget,
         cancel: impl FnMut() -> bool,
+        shift: &mut Vec<f64>,
     ) -> Result<(), Error> {
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
         {
             let mut device = self.sweep_device.take();
-            let result =
-                self.sweep_axes(state, next, sweep, report, memory, cancel, device.as_mut());
+            let result = self.sweep_axes(
+                state,
+                next,
+                sweep,
+                report,
+                memory,
+                cancel,
+                device.as_mut(),
+                shift,
+            );
             self.sweep_device = device;
             result
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux", target_arch = "x86_64")))]
-        self.sweep_axes(state, next, sweep, report, memory, cancel, None)
+        self.sweep_axes(state, next, sweep, report, memory, cancel, None, shift)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -558,6 +594,7 @@ impl TransportWorkspace {
         memory: &mut Budget,
         mut cancel: impl FnMut() -> bool,
         device: Option<&mut Device>,
+        shift: &mut Vec<f64>,
     ) -> Result<(), Error> {
         let grid = state.geometry();
         let cut = state.cut_cell_geometry().ok_or(Error::GeometryMismatch)?;
@@ -573,7 +610,7 @@ impl TransportWorkspace {
         let mut device = device.filter(|_| regular.is_some());
         if let Some(some) = &mut device {
             let errors = (sweep.dt, report.max_volume_error_m3);
-            if !some.begin(state, next, &self.j, errors, self.limited_sweep)? {
+            if !some.begin(state, next, &self.j, errors, self.history.is_some())? {
                 device = None;
             }
         }
@@ -581,6 +618,9 @@ impl TransportWorkspace {
             let d = a.index();
             let dims = grid.face_counts(a);
             let n = grid.counts()[d];
+            if let Some(history) = &self.history {
+                history.center(a, shift, &mut cancel)?;
+            }
             let dual = Dual {
                 flux: MomentumFluxes {
                     uniform_velocity: [false; 3],
@@ -595,7 +635,8 @@ impl TransportWorkspace {
                 state,
                 dt: sweep.dt,
                 axis: a,
-                limited: self.limited_sweep,
+                limited: self.history.is_some(),
+                shift,
             };
             // The corrected volume and phase rates in q and h remain
             // live until the exchange ledger is complete. Reuse the

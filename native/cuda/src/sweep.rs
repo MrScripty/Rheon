@@ -19,6 +19,7 @@ unsafe extern "C" {
         share: f64,
         weights: *mut f64,
         initial: *const f64,
+        shift: *const f64,
         out: *mut f64,
         error: *mut f64,
     ) -> i32;
@@ -45,6 +46,7 @@ pub struct SweepWorkspace {
     native: NonNull<c_void>,
     counts: [usize; 3],
     ready: bool,
+    limited: bool,
 }
 
 // SAFETY: The exclusive owner selects device 0 and drains its private stream
@@ -70,6 +72,7 @@ impl SweepWorkspace {
             native: NonNull::new(out).ok_or(Error::InvalidInput)?,
             counts,
             ready: false,
+            limited: false,
         })
     }
 
@@ -114,31 +117,35 @@ impl SweepWorkspace {
             )
         })?;
         self.ready = true;
+        self.limited = input.limited;
         Ok(())
     }
 
     /// Move the momentum of one axis. A NaN in `weights` asks for the weight
     /// and the new speed of a control in open fluid. What is still NaN on
     /// return needs the general way, and so does every other control. `share`
-    /// is the part of the mass of a control that moves. Returns the largest
-    /// error of a mass balance in kg.
+    /// is the part of the mass of a control that moves. `initial` holds the
+    /// speeds, and for the reconstruction their change over half of the step.
+    /// Returns the largest error of a mass balance in kg.
     pub fn momentum(
         &mut self,
         axis: usize,
         share: f64,
         weights: &mut [f64],
-        initial: &[f64],
+        [initial, shift]: [&[f64]; 2],
         out: &mut [f64],
     ) -> Result<f64, Error> {
         if !self.ready
             || axis >= 3
             || !(share > 0. && share <= 1.)
             || [weights.len(), initial.len(), out.len()] != [self.faces(axis); 3]
+            || (self.limited && shift.len() != self.faces(axis))
         {
             return Err(Error::InvalidInput);
         }
         let mut error = 0.;
-        // SAFETY: The three arrays have one element per face of the axis. The
+        // SAFETY: The arrays have one element per face of the axis. Native
+        // only reads `shift` in the limited mode, where its size is checked. The
         // kernels check the position of a control before they read around it.
         // Native drains its stream before the borrows end.
         status("move momentum", unsafe {
@@ -148,6 +155,7 @@ impl SweepWorkspace {
                 share,
                 weights.as_mut_ptr(),
                 initial.as_ptr(),
+                shift.as_ptr(),
                 out.as_mut_ptr(),
                 &mut error,
             )
