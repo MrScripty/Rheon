@@ -16,7 +16,7 @@ fn slope(y: f64) -> f64 {
 /// which is speed times distance over kinematic viscosity. At least one.
 pub(in crate::voxel_material) fn factor(reynolds: f64) -> f64 {
     // The profile is linear up to y⁺ = 1 within 1%.
-    if !(reynolds > 1.) {
+    if reynolds.is_nan() || reynolds <= 1. {
         return 1.;
     }
     // Solve y⁺ u⁺(y⁺) = Re. The left side grows with an increasing slope in
