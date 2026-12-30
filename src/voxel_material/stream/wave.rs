@@ -57,10 +57,31 @@ pub struct WaveSettings {
 }
 
 /// sinh(a z) / cosh(a d) and cosh(a z) / cosh(a d) without overflow.
-fn shape(a: f64, z: f64, d: f64) -> [f64; 2] {
+pub(super) fn shape(a: f64, z: f64, d: f64) -> [f64; 2] {
     let grow = (a * (z - d)).exp() / (1. + (-2. * a * d).exp());
     let mirror = (-2. * a * z).exp();
     [grow * (1. - mirror), grow * (1. + mirror)]
+}
+
+/// Wave number in 1/m of low waves with an angular frequency in 1/s at a fixed
+/// point. An opposing current can stop them.
+pub(super) fn wave_number(gravity: f64, depth: f64, current: f64, omega: f64) -> Option<f64> {
+    let slow = |k: f64| k * ((gravity / k * (k * depth).tanh()).sqrt() + current) < omega;
+    // Short waves against a current have low frequencies too, but their
+    // energy moves backwards. Search from the long ones.
+    let first = 1e-6 / depth;
+    let mut ks = (0..600).map(|i| first * 1.05_f64.powi(i));
+    let mut high = ks.find(|&k| !slow(k))?;
+    let mut low = high / 1.05;
+    for _ in 0..60 {
+        let k = 0.5 * (low + high);
+        if slow(k) {
+            low = k;
+        } else {
+            high = k;
+        }
+    }
+    Some(0.5 * (low + high))
 }
 
 struct Problem {
@@ -72,29 +93,6 @@ struct Problem {
 }
 
 impl Problem {
-    /// Wave number of low waves. An opposing current can stop them.
-    fn low(&self) -> Option<f64> {
-        let slow = |k: f64| {
-            let speed = (self.gravity / k * (k * self.depth).tanh()).sqrt() + self.current;
-            k * speed < TAU / self.period
-        };
-        // Short waves against a current have low frequencies too, but their
-        // energy moves backwards. Search from the long ones.
-        let first = 1e-6 / self.depth;
-        let mut ks = (0..600).map(|i| first * 1.05_f64.powi(i));
-        let mut high = ks.find(|&k| !slow(k))?;
-        let mut low = high / 1.05;
-        for _ in 0..60 {
-            let k = 0.5 * (low + high);
-            if slow(k) {
-                low = k;
-            } else {
-                high = k;
-            }
-        }
-        Some(0.5 * (low + high))
-    }
-
     fn residual(&self, x: &[f64; UNKNOWNS]) -> [f64; UNKNOWNS] {
         let mut r = [0.; UNKNOWNS];
         let k = x[NUMBER];
@@ -138,7 +136,7 @@ impl Problem {
     }
 
     fn solve(&self) -> Option<[f64; UNKNOWNS]> {
-        let k = self.low()?;
+        let k = wave_number(self.gravity, self.depth, self.current, TAU / self.period)?;
         let speed = (self.gravity / k * (k * self.depth).tanh()).sqrt();
         let mut x = [0.; UNKNOWNS];
         // Raise the waves step by step, so that each start lies close by.
