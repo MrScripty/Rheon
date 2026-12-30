@@ -4,6 +4,7 @@ mod carried;
 mod fill;
 mod free;
 mod load;
+mod pace;
 #[cfg(test)]
 mod rows_tests;
 mod tag;
@@ -31,6 +32,7 @@ use crate::{
 use carried::Carried;
 pub use free::{FreeBody, FreeBodyStep};
 pub use load::BodyLoad;
+use pace::Pace;
 
 /// An experimental world-fixed Cartesian tank with prescribed rigid
 /// cut meshes. Supply motion to [Self::step] or [Self::step_bodies].
@@ -40,6 +42,7 @@ pub struct MovingCutTank {
     report: Option<MovingCutStep>,
     fragments: Option<Fragments>,
     loads: Vec<BodyLoad>,
+    pace: Pace,
 }
 
 /// Diagnostics of one accepted interval for a moving solid.
@@ -72,15 +75,11 @@ pub struct MovingCutStep {
 }
 
 impl MovingCutStep {
-    /// Duration to ask for next, at most `max_dt` and little more than that of
-    /// this step. Otherwise a thin blade that must not move farther would cost
-    /// several rejected trials in every step. Keeps the flow of this
+    /// Duration to ask for next, at most `max_dt`. Keeps the flow of this
     /// step 10% below both Courant limits, so that few trials are rejected.
     /// The limit of the friction only depends on the geometry, so 2% are
     /// enough. The motion of the bodies has a limit of its own.
     pub fn next_dt(&self, max_dt: f64) -> f64 {
-        const GROWTH: f64 = 1.2;
-        let max_dt = max_dt.min(GROWTH * self.dt);
         let friction = self.viscosity.spectral_bound;
         let max_dt = if friction * max_dt > 0.98 {
             0.98 / friction
@@ -156,6 +155,7 @@ impl MovingCutTank {
         Ok(Self {
             sim,
             report: None,
+            pace: Pace::default(),
             fragments: None,
             loads: Vec::new(),
         })
@@ -733,8 +733,9 @@ impl MovingCutTank {
     /// Retry with 50 to 90% of the duration for a stability limit, and with
     /// half of it for excessive divergence. A moving cut can also be
     /// unresolved or degenerate at the end pose. Then try other durations
-    /// down to a quarter of the interval, and a shorter interval after those. All bodies and fields
-    /// advance together. A failed attempt leaves the accepted state
+    /// down to a quarter of the interval, and a shorter interval after those. If
+    /// that happens in consecutive steps, the next ones start with little more than
+    /// the last accepted duration. All bodies and fields advance together. A failed attempt leaves the accepted state
     /// unchanged. There are at most 24 retries.
     ///
     /// Do not pass the accepted duration of a retried step as the next
@@ -774,14 +775,16 @@ impl MovingCutTank {
         if !max_dt.is_normal() || max_dt < 0. {
             return Err(Error::InvalidTimeStep);
         }
-        let mut top = max_dt;
-        let mut dt = max_dt;
+        let mut top = self.pace.first(max_dt);
+        let mut dt = top;
         let mut retries = 0;
         let mut poses = 0;
+        let mut refused = false;
         loop {
             let err = match advance(self, dt) {
                 Ok((mut step, extra)) => {
                     step.retries = retries;
+                    self.pace.accept(max_dt, dt, refused);
                     self.report = Some(step);
                     return Ok((step, extra));
                 }
@@ -808,6 +811,7 @@ impl MovingCutTank {
                     | crate::CutCellError::BodyClearance
                     | crate::CutCellError::InsufficientPrecision,
                 ) => {
+                    refused = true;
                     poses += 1;
                     if poses == POSES.len() {
                         top *= SHORTER;
