@@ -20,8 +20,6 @@ tank.set_stream(Axis::X, false, Arc::new(wave.clone()))?;
 tank.initialize_velocity(wall, |axis, face| /* the wave at time zero */)?;
 ```
 
-The tank then has these properties:
-
 - Fluid can leave through the inlet as well, as it does below the trough of a wave.
 - The other end is usually a pressure opening with [still water
   outside](voxel-outside-level.md). Voxels that [grow](voxel-stretched-grid.md)
