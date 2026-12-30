@@ -60,18 +60,23 @@ fn rotating<const D: usize, const N: usize>(
     depth: u32,
     sample: &mut impl FnMut(f64) -> Result<[[f64; N]; D]>,
 ) -> Result<[[f64; N]; D]> {
-    let coarse = gauss(span, &FOUR, sample)?;
-    let fine = gauss(span, &EIGHT, sample)?;
+    let coarse = gauss(span, &TWO, sample)?;
+    let middle = gauss(span, &FOUR, sample)?;
     // Check every component, including time. Refine any unresolved
     // rational clipping intersection. A separate face-prefix and
     // rigid-volume check follows assembly of the fine estimates.
-    let tolerance = 1e-10 * (span[1] - span[0]) + 2. * f64::EPSILON;
-    if coarse
-        .iter()
-        .flatten()
-        .zip(fine.iter().flatten())
-        .all(|(a, b)| (a - b).abs() <= tolerance)
-    {
+    let agree = |a: &[[f64; N]; D], b: &[[f64; N]; D], relative: f64| {
+        let tolerance = relative * (span[1] - span[0]) + 2. * f64::EPSILON;
+        let mut pairs = a.iter().flatten().zip(b.iter().flatten());
+        pairs.all(|(a, b)| (a - b).abs() <= tolerance)
+    };
+    // The integrand is smooth between events. Twice the points then square
+    // the error, so the finer rule is far better than this difference.
+    if agree(&coarse, &middle, 1e-7) {
+        return Ok(middle);
+    }
+    let fine = gauss(span, &EIGHT, sample)?;
+    if agree(&middle, &fine, 1e-10) {
         return Ok(fine);
     }
     if depth == 20 {
