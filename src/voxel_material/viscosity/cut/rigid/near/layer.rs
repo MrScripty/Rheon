@@ -78,7 +78,7 @@ impl Near<'_> {
         let mut holds = Vec::with_capacity(24);
         let mut speed = [0.; 3];
         let mut distance = 0.;
-        for d in 0..3 {
+        for (d, speed) in speed.iter_mut().enumerate() {
             let along = 0.5 * (1. - data.normal[d] * data.normal[d]);
             let first = holds.len();
             let mean = self.around_point(d, point, (data.normal, center), &mut holds)?;
@@ -93,7 +93,7 @@ impl Near<'_> {
             for hold in &mut holds[first..] {
                 hold.weight /= total;
                 let wall = self.wall_speed(Some(data.body), d, hold.position)?;
-                speed[d] += hold.weight * (self.state.velocity[d][hold.index] - wall);
+                *speed += hold.weight * (self.state.velocity[d][hold.index] - wall);
             }
             distance += along * mean / total;
         }
