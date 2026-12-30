@@ -19,7 +19,7 @@ pub(super) struct Openings<'a> {
 enum Path<'a> {
     Rest,
     Mesh(Box<PatchSweep<'a>>),
-    Prism(ApertureSweep),
+    Prism(Box<ApertureSweep>),
 }
 
 /// Whether the trace on this outlet follows a trajectory of the walls.
@@ -53,10 +53,9 @@ impl<'a> Openings<'a> {
             Path::Rest
         } else if a.is_fragmented() && !a.is_fragmented_shell() {
             let w = BodyMotion::for_walls(walls, dt)?[0];
-            Path::Prism(
-                ApertureSweep::new(a, b, w.pivot_m, w.displacement_m, w.rotation_rad[1])
-                    .map_err(Error::MovingGeometry)?,
-            )
+            let prism = ApertureSweep::new(a, b, w.pivot_m, w.displacement_m, w.rotation_rad[1])
+                .map_err(Error::MovingGeometry)?;
+            Path::Prism(Box::new(prism))
         } else {
             let motion = BodyMotion::for_walls(walls, dt)?;
             let motion = &motion[..walls.0.len()];

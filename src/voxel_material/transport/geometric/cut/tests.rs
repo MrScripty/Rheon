@@ -248,7 +248,7 @@ fn reentrant_corner_in_the_cad_bracket_is_not_a_filled_cube() -> Result<()> {
 }
 
 #[test]
-fn dense_shells_exceeding_the_stack_cache_keep_every_facet() -> Result<()> {
+fn dense_shells_exceeding_the_cache_keep_every_facet() -> Result<()> {
     let points = (0..40)
         .map(|i| {
             let (sin, cos) = (i as f64 * std::f64::consts::TAU / 40.).sin_cos();
