@@ -19,6 +19,7 @@ mod regular;
 pub mod sst;
 mod wale;
 use super::ordered::in_order;
+use super::regular::even_mass;
 use super::{
     ForceTorque, VoxelMaterialError, VoxelMaterialState, capacity, check_limit, checked, divide,
     face_mass, faces, gamma, multiply, payload, upper,
@@ -144,7 +145,51 @@ struct Advance {
     power: WorkRoundoff,
 }
 
+/// Faces of a row that are updated together.
+const LANES: usize = 32;
+
 impl Advance {
+    /// Update faces that carry the same mass. Returns false without a change
+    /// if a value needs the checked arithmetic.
+    fn piece(&mut self, speeds: &mut [f64], force: &[f64], dt: f64, mass: f64) -> bool {
+        let count = speeds.len();
+        let [mut old, mut push] = [[0.; LANES]; 2];
+        old[..count].copy_from_slice(speeds);
+        push[..count].copy_from_slice(force);
+        let mut fresh = [0.; LANES];
+        // Speeds before and after, change and work.
+        let mut sums = [[0.; 4]; 5];
+        let mut plain = true;
+        let mut add = |sum: usize, lane: usize, value: f64| sums[sum][lane % 4] += value;
+        for i in 0..LANES {
+            let delta = -(dt * push[i] / mass);
+            fresh[i] = old[i] + delta;
+            for (sum, speed) in [old[i], fresh[i], delta].into_iter().enumerate() {
+                add(sum, i, speed * speed);
+                // The square of a smaller one would lose digits.
+                plain &= (speed == 0.) | (speed.abs() > 1e-140);
+            }
+            let work = old[i] * push[i];
+            add(3, i, work);
+            add(4, i, work.abs());
+            plain &= (push[i] == 0.) | (push[i].abs() > 1e-140);
+        }
+        let [before, after, update, work, absolute] = sums.map(|[a, b, c, d]| (a + b) + (c + d));
+        plain &= [before, after, update, absolute]
+            .into_iter()
+            .fold(true, |good, sum| good & (sum < 1e140));
+        if !plain {
+            return false;
+        }
+        speeds.copy_from_slice(&fresh[..count]);
+        self.before += 0.5 * (mass * before);
+        self.after += 0.5 * (mass * after);
+        self.update += 0.5 * (mass * update);
+        self.work += work;
+        self.absolute_work += absolute * (1. + 64. * f64::EPSILON);
+        true
+    }
+
     fn absorb(&mut self, part: Self) -> Result<(), VoxelMaterialError> {
         self.before = checked(self.before + part.before)?;
         self.after = checked(self.after + part.after)?;
@@ -930,7 +975,7 @@ impl MaterialViscosityWorkspace {
             state,
             dt,
             spectral_bound,
-            matches!(region, Region::Whole),
+            (matches!(region, Region::Whole), false),
             |s, axis, p, _| region.mass(s, axis, p),
             cancelled,
         )
@@ -967,7 +1012,7 @@ impl MaterialViscosityWorkspace {
             state,
             dt,
             bound,
-            true,
+            (true, false),
             |_, axis, _, i| Ok(masses[axis.index()][i]),
             cancelled,
         )
@@ -980,7 +1025,7 @@ impl MaterialViscosityWorkspace {
     fn advance_axis(
         &self,
         state: &VoxelMaterialState,
-        (axis, dt): (Axis, f64),
+        (axis, dt, whole): (Axis, f64, bool),
         velocity: &mut [f64],
         mass_at: &(
              impl Fn(&VoxelMaterialState, Axis, [usize; 3], usize) -> Result<f64, VoxelMaterialError>
@@ -992,12 +1037,8 @@ impl MaterialViscosityWorkspace {
         let [nx, ny, _] = self.grid.face_counts(axis);
         let ku = &self.ku[axis.index()];
         let mut none = vec![(); velocity.len()]; // takes no memory
-        super::ordered::in_blocks(
-            velocity,
-            &mut none,
-            cancelled,
-            Advance::default,
-            |part, i, speed, ()| {
+        let one =
+            |part: &mut Advance, i: usize, speed: &mut f64| -> Result<(), VoxelMaterialError> {
                 let p = [i % nx, i / nx % ny, i / (nx * ny)];
                 let mass = mass_at(state, axis, p, i)?;
                 if mass == 0. {
@@ -1033,6 +1074,33 @@ impl MaterialViscosityWorkspace {
                 part.absolute_work = upper(part.absolute_work + upper(work.abs())?)?;
                 *speed = new;
                 Ok(())
+            };
+        super::ordered::in_rows(
+            self.grid.face_counts(axis),
+            velocity,
+            &mut none,
+            cancelled,
+            Advance::default,
+            |part, p, row, _| {
+                let first = self.grid.face_unchecked(axis, p);
+                for (k, piece) in row.chunks_mut(LANES).enumerate() {
+                    let start = k * LANES;
+                    let i = first + start;
+                    let force = &ku[i..i + piece.len()];
+                    let mass = whole
+                        .then(|| {
+                            let p = [p[0] + start, p[1], p[2]];
+                            even_mass(state, axis, p, piece.len())
+                        })
+                        .flatten();
+                    if mass.is_some_and(|mass| part.piece(piece, force, dt, mass)) {
+                        continue;
+                    }
+                    for (offset, speed) in piece.iter_mut().enumerate() {
+                        one(part, i + offset, speed)?;
+                    }
+                }
+                Ok(())
             },
             |part| total.absorb(part),
         )
@@ -1043,7 +1111,8 @@ impl MaterialViscosityWorkspace {
         state: &mut VoxelMaterialState,
         dt: f64,
         spectral_bound: f64,
-        check_decay: bool,
+        // The second one tells that open water carries its whole mass.
+        (check_decay, whole): (bool, bool),
         mass_at: impl Fn(
             &VoxelMaterialState,
             Axis,
@@ -1063,7 +1132,7 @@ impl MaterialViscosityWorkspace {
             let mut velocity = std::mem::take(&mut state.velocity[d]);
             let result = self.advance_axis(
                 state,
-                (axis, dt),
+                (axis, dt, whole),
                 &mut velocity,
                 &mass_at,
                 &mut total,
