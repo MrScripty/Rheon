@@ -16,7 +16,7 @@ pub(in crate::voxel_material) use phase::fragment_plane;
 
 use super::{
     FluxTree, TransportWorkspace, VoxelMaterialError as Error, VoxelMaterialState as State,
-    checked, close_flux_edge, coordinate, divide, multiply, roundoff, sum,
+    checked, coordinate, divide, multiply, roundoff,
 };
 use crate::voxel_material::pressure::coupling::Motion;
 use crate::{
@@ -25,7 +25,7 @@ use crate::{
     voxel_material::{
         MovingTransportReport,
         moving::{Walls, fragments::Budget},
-        ordered::{fill, in_blocks},
+        ordered::{fill, in_blocks, total},
     },
 };
 
@@ -131,8 +131,10 @@ impl TransportWorkspace {
             }
             Ok(residual)
         })?;
-        let initial = sum(self.residual.iter().map(|x| x.abs()))?;
+        let residual = &self.residual;
+        let initial = total(residual.len(), &mut cancel, |i| Ok(residual[i].abs()))?;
         let mut max_rate = 0f64;
+        let [nx, ny, _] = self.grid.counts();
         let sealed = !state.open.has_pressure();
         // Every cell comes after its parent, and each region ends at a root.
         for (k, node) in tree.cells.iter().rev().enumerate() {
@@ -140,14 +142,16 @@ impl TransportWorkspace {
                 return Err(Error::Cancelled);
             }
             let cell = node.index as usize;
-            let p = coordinate(&self.grid, cell);
+            let d = node.axis.index();
+            // The face towards the parent. Rows of faces across x and planes
+            // of faces across y are longer than those of voxels.
+            let low = cell + [cell / nx, nx * (cell / (nx * ny)), 0][d];
+            let step = [1, nx, nx * ny][d];
+            let face = low + if node.parent_high { step } else { 0 };
             if node.root {
                 if !sealed {
                     let correction = self.residual[cell];
-                    let mut face = p;
-                    face[node.axis.index()] += usize::from(node.parent_high);
-                    let q =
-                        &mut self.q[node.axis.index()][self.grid.face_unchecked(node.axis, face)];
+                    let q = &mut self.q[d][face];
                     max_rate = max_rate.max(correction.abs());
                     *q = checked(
                         *q + if node.parent_high {
@@ -159,14 +163,19 @@ impl TransportWorkspace {
                 }
                 continue;
             }
-            max_rate = max_rate.max(close_flux_edge(
-                &self.grid,
-                &mut self.q,
-                &mut self.residual,
-                p,
-                node.axis,
-                node.parent_high,
-            )?);
+            let sign = if node.parent_high { -1. } else { 1. };
+            let parent = if node.parent_high {
+                cell + step
+            } else {
+                cell - step
+            };
+            let q = &mut self.q[d][face];
+            let old = *q;
+            *q = checked(old + sign * self.residual[cell])?;
+            let correction = checked(*q - old)?;
+            let residual = &mut self.residual[parent];
+            *residual = checked(*residual + sign * correction)?;
+            max_rate = max_rate.max(correction.abs());
         }
         let mut scale = 0.;
         let mut absolute = 0.;

@@ -61,7 +61,7 @@ pub(super) fn restrict(
     dt: f64,
     passes: u8,
     iterations: Iterations,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<f64, Error> {
     let fine = FinePredictor {
         state: &child.state,
@@ -125,7 +125,7 @@ pub(super) fn initialize(
     block: WallBlock,
     passes: u8,
     balanced: bool,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<(), Error> {
     // Both interior predictors already vanish, so a preliminary
     // restriction is unnecessary. Unit time scales the potential only.
@@ -166,7 +166,7 @@ fn exchange(
     dt: f64,
     pass: Pass,
     iterations: Iterations,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<f64, Error> {
     let incremental = parent.momentum_transport() == MomentumTransport::Incremental;
     let initial = matches!(pass, Pass::InitialInterior | Pass::InitialVelocity);
@@ -271,7 +271,7 @@ fn transfer(
     block: WallBlock,
     dt: f64,
     gravity: [f64; 3],
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<f64, Error> {
     let incremental = parent.momentum_transport() == MomentumTransport::Incremental;
     let outer = &parent.state;

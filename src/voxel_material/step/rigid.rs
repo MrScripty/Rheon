@@ -22,8 +22,8 @@ use crate::{
         flux_tree::FluxTree,
         moving::fragments::{Budget, Fragments, Interval, mean_fraction},
         moving::{Walls, next_pose},
+        ordered::total,
         pressure::{FragmentProjection, coupling},
-        sum,
         transport::{GasTag, History, Sweep},
     },
 };
@@ -822,17 +822,19 @@ impl MovingCutTank {
         &mut self,
         dt: f64,
         walls: &[RigidWallVelocity],
-        cancelled: impl FnMut(Stage) -> bool,
+        mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<MovingCutStep, Error> {
-        self.step_with(dt, walls, &mut [], cancelled)
+        self.step_with(dt, walls, &mut [], &mut cancelled)
     }
 
+    /// The callback is dynamic so that the solver compiles once, and not
+    /// again for each caller.
     fn step_with(
         &mut self,
         dt: f64,
         walls: &[RigidWallVelocity],
         free: &mut [free::FreeTrial],
-        mut cancelled: impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<MovingCutStep, Error> {
         let sim = &mut self.sim;
         if cancelled(Stage::BeforeTransport) {
@@ -893,7 +895,7 @@ impl MovingCutTank {
                 .as_mut()
                 .filter(|parts| parts.active() || !free.is_empty() || stretched),
             free,
-            &mut cancelled,
+            cancelled,
         );
         let (report, reference, budgets, loads) = match accepted {
             Ok(accepted) => accepted,
@@ -939,7 +941,10 @@ fn aggregate(err: Error, used: usize, limit: usize) -> Error {
 // endpoint independently of the time-integrated transport. A retry then
 // resamples the whole motion, preserving both pressure constraints.
 fn endpoint_courant(state: &State, fragments: Option<&Fragments>, dt: f64) -> Result<f64, Error> {
-    let mut speeds = Axis::ALL.map(|a| state.velocity(a).iter().fold(0_f64, |m, u| m.max(u.abs())));
+    let mut speeds = Axis::ALL.map(|a| {
+        let speeds = state.velocity(a);
+        crate::parallel::maximum(0., speeds.len(), |i| speeds[i].abs())
+    });
     if let Some(fragments) = fragments {
         for patch in fragments.apertures() {
             let d = patch.axis.index();
@@ -972,7 +977,7 @@ fn attempt(
     used: usize,
     mut interval: Option<&mut Interval>,
     free: &mut [free::FreeTrial],
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<Accepted, Error> {
     let time = checked(sim.state.time() + dt)?;
     if time <= sim.state.time() {
@@ -1047,11 +1052,11 @@ fn attempt(
     } = projection;
     let geometry_residual_m3 = sweep.geometry_residual_m3;
     let sweep_projection = sweep.report;
-    let mut sweep_pressure_work_j = sum(next
-        .fluid_volumes()
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| sweep.pressure[i] * (sim.state.wet_volume(i) - v)))?;
+    let volumes = next.fluid_volumes();
+    let mut sweep_pressure_work_j =
+        total(volumes.len(), &mut || cancelled(Stage::Projection), |i| {
+            Ok(sweep.pressure[i] * (sim.state.wet_volume(i) - volumes[i]))
+        })?;
     if let Some(data) = interval.as_mut() {
         sweep_pressure_work_j =
             checked(sweep_pressure_work_j + data.work_correction(&pressure, sweep.pressure)?)?;

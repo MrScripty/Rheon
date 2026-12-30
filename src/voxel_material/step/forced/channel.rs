@@ -31,7 +31,7 @@ impl ChannelDrive {
     pub(in crate::voxel_material::step) fn apply(
         &mut self,
         state: &mut State,
-        cancelled: &mut impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<(), Error> {
         let d = self.axis.index();
         let grid = state.geometry();
@@ -73,7 +73,7 @@ impl ForcedCutSimulation {
         requested_dt: f64,
         axis: Axis,
         speed_m_s: f64,
-        cancelled: impl FnMut(Stage) -> bool,
+        mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<ForcedCutReport, Error> {
         if !self.state().periodic_axes()[axis.index()]
             || self.inner.config.gravity != [0.; 3]
@@ -87,9 +87,9 @@ impl ForcedCutSimulation {
             work: 0.,
             impulse: 0.,
         };
-        let step = self
-            .inner
-            .advance_single(requested_dt, cancelled, None, Some(&mut drive))?;
+        let step =
+            self.inner
+                .advance_single(requested_dt, &mut cancelled, None, Some(&mut drive))?;
         self.eddy = self.inner.viscosity.channel_eddy_viscosity();
         let mut impulse_ns = [0.; 3];
         impulse_ns[axis.index()] = drive.impulse;

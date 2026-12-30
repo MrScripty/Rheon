@@ -163,8 +163,15 @@ struct Fields {
 
 /// Immutable cut geometry. Cloning shares all payloads. The validated
 /// mesh is retained for source-independent recording and replay.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct CutCellGeometry(Arc<Fields>);
+
+impl PartialEq for CutCellGeometry {
+    fn eq(&self, other: &Self) -> bool {
+        // Most pairs share their fields, which are long to compare.
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
 
 impl CutCellGeometry {
     /// Clip an admitted convex mesh with at least one cell of clearance on

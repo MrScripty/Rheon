@@ -84,6 +84,32 @@ impl MaterialProjectionWorkspace {
         // the linear solve and can then hold the corrected normal velocities.
         let rates = &mut self.velocity;
         let weights = &mut self.face_density;
+        let projected = std::mem::take(&mut self.projected);
+        let resting = projected && sweep.resting();
+        #[cfg(test)]
+        let resting = resting && self.left_out.is_some();
+        if resting {
+            self.rhs.fill(0.);
+            sweep.fill_faces(rates, weights, Some(&self.rhs), &mut cancelled)?;
+            if let Some(report) =
+                sweep.unchanged(rates, 0., &mut self.divergence, settings, &mut cancelled)?
+            {
+                #[cfg(test)]
+                {
+                    self.left_out = self.left_out.map(|n| n + 1);
+                }
+                return Ok(SweepProjection {
+                    rates,
+                    velocity: weights,
+                    report,
+                    pressure: &self.rhs,
+                    geometry_residual_m3: 0.,
+                });
+            }
+        }
+        if projected {
+            self.pressure.start_projected();
+        }
         sweep.fill_faces(rates, weights, None, &mut cancelled)?;
         let operator = base.prepare_swept_box(
             next,
@@ -162,6 +188,47 @@ impl Sweep<'_> {
         wall.at(time)?.speed(d, aperture.centroid_m)
     }
 
+    /// Nothing moves, so the flow of the last step may still fit. Then the
+    /// solve can be left out together with its system.
+    pub(super) fn resting(&self) -> bool {
+        self.wall.stationary() && self.old.fluid_volumes() == self.next.fluid_volumes()
+    }
+
+    /// Report of the flow without any pressure, if it already meets the
+    /// limit of the solver. `local` is the largest divergence of a part of a
+    /// divided voxel.
+    pub(super) fn unchanged(
+        &self,
+        rates: &[Vec<f64>; 3],
+        local: f64,
+        source: &mut [f64],
+        settings: PressureSettings,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<Option<ProjectionReport>, Error> {
+        self.balances(rates, source, cancelled)?;
+        let volume = self.old.fluid_volumes();
+        let grid = self.state.geometry();
+        let worst = crate::parallel::maximum(local, source.len(), |i| {
+            // A flow into a solid has no volume and never passes.
+            match (source[i], volume[i]) {
+                (0., _) => 0.,
+                (_, 0.) => f64::INFINITY,
+                (q, v) => q.abs() / (v * self.state.size(coordinate(grid, i))),
+            }
+        });
+        if !(0. ..=settings.with_margin().divergence_limit).contains(&worst) {
+            return Ok(None);
+        }
+        update(source, cancelled, |_, value| {
+            *value = divide(*value, self.dt)?;
+            Ok(())
+        })?;
+        Ok(Some(ProjectionReport {
+            pressure: crate::pressure::unsolved_report(source, worst),
+            actual_divergence_max: worst,
+        }))
+    }
+
     fn volumes(&self, i: usize) -> (f64, f64) {
         (self.old.fluid_volumes()[i], self.next.fluid_volumes()[i])
     }
@@ -184,7 +251,8 @@ impl Sweep<'_> {
             *value = divide(*value, self.dt)?;
             Ok(())
         })?;
-        for i in 0..grid.cell_len() {
+        let still = std::ptr::eq(self.old, self.next);
+        for i in 0..if still { 0 } else { grid.cell_len() } {
             let (a, b) = self.volumes(i);
             if a != b {
                 changed += 1;

@@ -190,11 +190,16 @@ impl Sweep<'_> {
             gap: [1.; LANES],
         };
         if let Some(stretch) = &self.state.stretch {
-            for i in 0..count {
-                let q = [p[0] + i, p[1], p[2]];
-                out.share[i] = self.state.low_share(d, q[d] - 1, q[d]);
-                out.area[i] = stretch.area(d, q);
-                out.gap[i] = stretch.gap(d, q[d]);
+            stretch.areas(d, p, &mut out.area[..count]);
+            let share = |i| self.state.low_share(d, i - 1, i);
+            if d == 0 {
+                for i in 0..count {
+                    out.share[i] = share(p[0] + i);
+                    out.gap[i] = stretch.gap(0, p[0] + i);
+                }
+            } else {
+                out.share = [share(p[d]); LANES];
+                out.gap = [stretch.gap(d, p[d]); LANES];
             }
         }
         out

@@ -81,8 +81,8 @@ piston rod can. A [piston](../../docs/implementation/voxel-piston.md) fills its
 duct and pushes water through a slit. A
 [cylinder that sheds vortices](../../docs/implementation/voxel-cylinder.md)
 compares the donor and limited momentum transport of moving solids. A
-[wing section](../../docs/implementation/voxel-wing.md) comes within 2% of the drag
-and 5% of the lift of an independent solution. A
+[wing section](../../docs/implementation/voxel-wing.md) comes within 1% of the drag
+and 4% of the lift of an independent solution. A
 [jug](../../docs/implementation/voxel-pour.md) pours water into a cup.
 A [centrifugal pump](../../docs/implementation/voxel-pump.md) reports its head and
 efficiency. A [pipe that widens](../../docs/implementation/voxel-pipe.md) and a cylinder that
@@ -157,11 +157,13 @@ The existing constructors still use `PressureBackend::Cpu` and Jacobi PCG.
 Both wake examples accept `multigrid` and `cuda-mg` in the pressure argument.
 
 The [multigrid cycle](../pressure/multigrid.rs) sums face conductances and
-integrated residuals over successively coarser Cartesian aggregates. A pair of
-damped Jacobi sweeps surrounds the coarse corrections. On the CPU the coarse
-levels relax the cells of a checkerboard in two colors. Each coarse level is
+integrated residuals over successively coarser Cartesian aggregates. Sweeps
+surround the coarse corrections. On the CPU every level relaxes the cells of a
+checkerboard, one color after the other. The CPU cycle works in single precision
+and leaves out the extra links at cut voxels. It only proposes directions. The
+solve around it keeps the whole operator and double precision. Each coarse level is
 visited twice, so the iteration count barely grows with the grid. CUDA uses
-Jacobi sweeps throughout. It visits the levels of a small grid once, because
+damped Jacobi sweeps throughout. It visits the levels of a small grid once, because
 there the many short kernels cost more than the iterations they save. Blocked
 faces contribute zero, pressure outlets add their half-cell diagonal, and
 periodic connections wrap across each level. The hierarchy is rebuilt from the

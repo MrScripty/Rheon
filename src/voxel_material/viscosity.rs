@@ -20,6 +20,7 @@ mod regular;
 pub mod sst;
 mod wale;
 use super::ordered::in_order;
+use super::regular::even_density;
 use super::{
     ForceTorque, VoxelMaterialError, VoxelMaterialState, capacity, check_limit, checked, divide,
     face_mass, faces, gamma, multiply, payload, upper,
@@ -145,7 +146,53 @@ struct Advance {
     power: WorkRoundoff,
 }
 
+/// Faces of a row that are updated together.
+const LANES: usize = 32;
+
 impl Advance {
+    /// Update a piece of a row whose faces have the given masses in kg.
+    /// Returns false without a change if a value needs the checked arithmetic.
+    fn piece(&mut self, speeds: &mut [f64], force: &[f64], dt: f64, masses: &[f64; LANES]) -> bool {
+        let count = speeds.len();
+        let [mut old, mut push, mut fresh] = [[0.; LANES]; 3];
+        old[..count].copy_from_slice(speeds);
+        push[..count].copy_from_slice(force);
+        // Energies before, after and of the change, work and its size.
+        let mut sums = [[0.; 5]; 4];
+        let mut plain = true;
+        // Products of these stay in the range of normal numbers.
+        let sound = |x: f64| (x == 0.) | ((x.abs() > 1e-70) & (x.abs() < 1e70));
+        for first in (0..LANES).step_by(4) {
+            for (k, sums) in sums.iter_mut().enumerate() {
+                let i = first + k;
+                let mass = masses[i];
+                let delta = -(dt * push[i] / mass);
+                let new = old[i] + delta;
+                let work = old[i] * push[i];
+                sums[0] += mass * (old[i] * old[i]);
+                sums[1] += mass * (new * new);
+                sums[2] += mass * (delta * delta);
+                sums[3] += work;
+                sums[4] += work.abs();
+                plain &= sound(old[i]) & sound(new) & sound(delta) & sound(push[i]);
+                plain &= (mass > 1e-70) & (mass < 1e70);
+                fresh[i] = new;
+            }
+        }
+        if !plain {
+            return false;
+        }
+        let [before, after, update, work, absolute] =
+            std::array::from_fn(|n| (sums[0][n] + sums[1][n]) + (sums[2][n] + sums[3][n]));
+        speeds.copy_from_slice(&fresh[..count]);
+        self.before += 0.5 * before;
+        self.after += 0.5 * after;
+        self.update += 0.5 * update;
+        self.work += work;
+        self.absolute_work += absolute * (1. + 64. * f64::EPSILON);
+        true
+    }
+
     fn absorb(&mut self, part: Self) -> Result<(), VoxelMaterialError> {
         self.before = checked(self.before + part.before)?;
         self.after = checked(self.after + part.after)?;
@@ -598,11 +645,9 @@ impl MaterialViscosityWorkspace {
     }
 
     fn spectral_bound(&self) -> f64 {
-        self.row_bound
-            .iter()
-            .flat_map(|v| v.iter())
-            .copied()
-            .fold(0.0_f64, f64::max)
+        self.row_bound.iter().fold(0., |most, bounds| {
+            crate::parallel::maximum(most, bounds.len(), |i| bounds[i])
+        })
     }
 
     // The wall limit of the eddy viscosity is zero. Only interior strains use the
@@ -958,7 +1003,7 @@ impl MaterialViscosityWorkspace {
             state,
             dt,
             spectral_bound,
-            matches!(region, Region::Whole),
+            (matches!(region, Region::Whole), false),
             |s, axis, p, _| region.mass(s, axis, p),
             cancelled,
         )
@@ -995,7 +1040,7 @@ impl MaterialViscosityWorkspace {
             state,
             dt,
             bound,
-            true,
+            (true, false),
             |_, axis, _, i| Ok(masses[axis.index()][i]),
             cancelled,
         )
@@ -1008,7 +1053,7 @@ impl MaterialViscosityWorkspace {
     fn advance_axis(
         &self,
         state: &VoxelMaterialState,
-        (axis, dt): (Axis, f64),
+        (axis, dt, whole): (Axis, f64, bool),
         velocity: &mut [f64],
         mass_at: &(
              impl Fn(&VoxelMaterialState, Axis, [usize; 3], usize) -> Result<f64, VoxelMaterialError>
@@ -1020,12 +1065,8 @@ impl MaterialViscosityWorkspace {
         let [nx, ny, _] = self.grid.face_counts(axis);
         let ku = &self.ku[axis.index()];
         let mut none = vec![(); velocity.len()]; // takes no memory
-        super::ordered::in_blocks(
-            velocity,
-            &mut none,
-            cancelled,
-            Advance::default,
-            |part, i, speed, ()| {
+        let one =
+            |part: &mut Advance, i: usize, speed: &mut f64| -> Result<(), VoxelMaterialError> {
                 let p = [i % nx, i / nx % ny, i / (nx * ny)];
                 let mass = mass_at(state, axis, p, i)?;
                 if mass == 0. {
@@ -1061,6 +1102,36 @@ impl MaterialViscosityWorkspace {
                 part.absolute_work = upper(part.absolute_work + upper(work.abs())?)?;
                 *speed = new;
                 Ok(())
+            };
+        super::ordered::in_rows(
+            self.grid.face_counts(axis),
+            velocity,
+            &mut none,
+            cancelled,
+            Advance::default,
+            |part, p, row, _| {
+                let first = self.grid.face_unchecked(axis, p);
+                for (k, piece) in row.chunks_mut(LANES).enumerate() {
+                    let start = k * LANES;
+                    let i = first + start;
+                    let force = &ku[i..i + piece.len()];
+                    let p = [p[0] + start, p[1], p[2]];
+                    let density = whole.then(|| even_density(state, axis, p, piece.len()));
+                    if let Some(density) = density.flatten() {
+                        let mut masses = [1.; LANES];
+                        if let Some(stretch) = &state.stretch {
+                            stretch.duals(axis.index(), p, &mut masses[..piece.len()]);
+                        }
+                        let voxel = self.grid.cell_volume() * density;
+                        if part.piece(piece, force, dt, &masses.map(|size| size * voxel)) {
+                            continue;
+                        }
+                    }
+                    for (offset, speed) in piece.iter_mut().enumerate() {
+                        one(part, i + offset, speed)?;
+                    }
+                }
+                Ok(())
             },
             |part| total.absorb(part),
         )
@@ -1071,7 +1142,8 @@ impl MaterialViscosityWorkspace {
         state: &mut VoxelMaterialState,
         dt: f64,
         spectral_bound: f64,
-        check_decay: bool,
+        // The second one tells that open water carries its whole mass.
+        (check_decay, whole): (bool, bool),
         mass_at: impl Fn(
             &VoxelMaterialState,
             Axis,
@@ -1091,7 +1163,7 @@ impl MaterialViscosityWorkspace {
             let mut velocity = std::mem::take(&mut state.velocity[d]);
             let result = self.advance_axis(
                 state,
-                (axis, dt),
+                (axis, dt, whole),
                 &mut velocity,
                 &mass_at,
                 &mut total,

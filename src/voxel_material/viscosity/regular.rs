@@ -11,6 +11,7 @@ use super::{
     upper, viscous_value,
 };
 use crate::Axis;
+use crate::parallel::map_costly;
 use crate::voxel_material::{
     face_mass,
     ordered::{in_rows, update},
@@ -833,6 +834,13 @@ fn push(list: &mut Vec<Found>, item: Found) -> Result<(), Error> {
     Ok(())
 }
 
+fn append(list: &mut Vec<Found>, more: Vec<Found>) -> Result<(), Error> {
+    list.try_reserve(more.len())
+        .map_err(|_| Error::AllocationFailed)?;
+    list.extend(more);
+    Ok(())
+}
+
 impl Workspace {
     /// The bulk strains around moving bodies. Gives the same forces and
     /// bounds as the general assembly. Sums over all strains, such as the
@@ -929,7 +937,8 @@ impl Workspace {
         let mut list = Vec::new();
         // Normal strains of all axes go voxel by voxel. Six bits hold the
         // samples of the three axes.
-        for k in 0..n[2] {
+        let planes = map_costly(n[2], |k| {
+            let mut list = Vec::new();
             for j in 0..n[1] {
                 let row = n[0] * (j + n[1] * k);
                 let samples = [
@@ -941,10 +950,14 @@ impl Workspace {
                     (2, [j, k + 1], 0),
                 ];
                 general.strains(samples, n[0], |x, bits| push(&mut list, (row + x, bits)))?;
-                if list.len() >= BATCH {
-                    self.add_normal(state, near, &list, cancelled)?;
-                    list.clear();
-                }
+            }
+            Ok::<_, Error>(list)
+        });
+        for plane in planes {
+            append(&mut list, plane?)?;
+            if list.len() >= BATCH {
+                self.add_normal(state, near, &list, cancelled)?;
+                list.clear();
             }
         }
         self.add_normal(state, near, &list, cancelled)?;
@@ -953,7 +966,8 @@ impl Workspace {
             let mut dims = n;
             dims[a] += 1;
             dims[b] += 1;
-            for k in 0..dims[2] {
+            let planes = map_costly(dims[2], |k| {
+                let mut list = Vec::new();
                 for j in 0..dims[1] {
                     let row = dims[0] * (j + dims[1] * k);
                     // Samples in the order of the strain. Rows below the
@@ -966,10 +980,14 @@ impl Workspace {
                     let samples = [(a, ra, xa), (a, [j, k], 0), (b, rb, xb), (b, [j, k], 0)];
                     general
                         .strains(samples, dims[0], |x, bits| push(&mut list, (row + x, bits)))?;
-                    if list.len() >= BATCH {
-                        self.add_shear(state, near, (a, b), dims, &list, cancelled)?;
-                        list.clear();
-                    }
+                }
+                Ok::<_, Error>(list)
+            });
+            for plane in planes {
+                append(&mut list, plane?)?;
+                if list.len() >= BATCH {
+                    self.add_shear(state, near, (a, b), dims, &list, cancelled)?;
+                    list.clear();
                 }
             }
             self.add_shear(state, near, (a, b), dims, &list, cancelled)?;

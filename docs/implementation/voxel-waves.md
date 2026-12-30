@@ -35,17 +35,17 @@ At 100 voxels per metre:
 
 | Period | Stroke | Height, theory | Height | Length, theory | Length | Reflected | Piston power, theory | Piston power |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 s | 30 mm | 38.97 mm | 38.46 mm | 1.373 m | 1.375 m | 0.7% | 1.728 W/m | 1.721 W/m |
-| 0.8 s | 20 mm | 33.29 mm | 32.99 mm | 0.960 m | 0.964 m | 0.1% | 0.941 W/m | 0.966 W/m |
+| 1 s | 30 mm | 38.97 mm | 38.21 mm | 1.373 m | 1.374 m | 1.9% | 1.728 W/m | 1.673 W/m |
+| 0.8 s | 20 mm | 33.29 mm | 32.88 mm | 0.960 m | 0.965 m | 0.1% | 0.941 W/m | 0.965 W/m |
 | 1 s | 10 mm | 12.99 mm | 13.02 mm | 1.373 m | 1.372 m | 0.1% | 0.192 W/m | 0.196 W/m |
 
 - Linear theory holds for waves of small height. The smallest waves meet it within
   0.3% in height and 0.1% in length. The two higher ones, with heights of about 3%
-  of their length, are 1% lower and up to 0.4% longer.
+  of their length, are 1% to 2% lower and up to 0.5% longer.
 - The height stays the same within 1% along the measured section. The waves lose
   no visible energy there, though the smallest are only 1.3 voxels high.
-- The piston delivers the power that the waves carry, within 3%.
-- The growing voxels reflect less than 1% of the wave height.
+- The piston delivers the power that the waves carry, within 4%.
+- The growing voxels reflect less than 2% of the wave height.
 
 The runs took 20 to 24 minutes on a busy machine with 4 cores and the GPU, for
 about 2300 steps of 135,000 to 185,000 voxels.

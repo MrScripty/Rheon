@@ -68,7 +68,7 @@ impl Workspace {
         // Partly covered faces lie in marked voxels, so the smaller mass
         // does not enter the bound.
         let mass = |s: &State, axis, p, _| carried_mass(s, axis, p);
-        self.advance_with_mass(state, dt, bound, true, mass, cancelled)
+        self.advance_with_mass(state, dt, bound, (true, true), mass, cancelled)
             .map(|(report, _, _)| report)
     }
 

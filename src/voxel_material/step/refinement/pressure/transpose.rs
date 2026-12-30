@@ -173,7 +173,7 @@ pub(in crate::voxel_material::step::refinement) fn offsets(
     zero_mean: bool,
     scratch: &mut [Vec<f64>; 3],
     stage: super::super::Stage,
-    cancel: &mut impl FnMut(super::super::Stage) -> bool,
+    cancel: &mut dyn FnMut(super::super::Stage) -> bool,
 ) -> Result<(), Error> {
     for component in scratch.iter_mut() {
         if cancel(stage) {

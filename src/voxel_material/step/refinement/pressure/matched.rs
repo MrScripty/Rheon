@@ -77,7 +77,7 @@ pub(in super::super) fn visit(
     state: &State,
     block: WallBlock,
     stage: Stage,
-    cancel: &mut impl FnMut(Stage) -> bool,
+    cancel: &mut dyn FnMut(Stage) -> bool,
     mut face: impl FnMut(Face) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let d = block
@@ -150,7 +150,7 @@ pub(in super::super) fn update(
     block: WallBlock,
     work: MatchedScratch<'_>,
     projected: [&[f64]; 3],
-    cancel: &mut impl FnMut(Stage) -> bool,
+    cancel: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<(), Error> {
     visit(state, block, Stage::Projection, cancel, |f| {
         let d = f.axis;
@@ -163,7 +163,7 @@ pub(in super::super) fn update(
 pub(in super::super) fn apply(
     parent: &mut Simulation,
     block: WallBlock,
-    cancel: &mut impl FnMut(Stage) -> bool,
+    cancel: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<f64, Error> {
     let work = parent.transport.matched_scratch()?;
     let velocity = &mut parent.candidate.velocity;
@@ -190,7 +190,7 @@ pub(super) fn audit(
     parent: &mut Simulation,
     fine: &State,
     block: WallBlock,
-    cancel: &mut impl FnMut(Stage) -> bool,
+    cancel: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<MatchedPressure, Error> {
     let outer = &parent.candidate;
     let work = parent.transport.matched_scratch()?;

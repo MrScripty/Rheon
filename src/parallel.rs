@@ -64,6 +64,29 @@ fn minimum_parallel_values(stage: CalculationStage) -> usize {
     }
 }
 
+/// Call `change` with the number and the values of each row. A row holds
+/// `stride` values, but the last one may be shorter.
+pub(crate) fn for_each_row_of<T: Send>(
+    values: &mut [T],
+    stride: usize,
+    change: impl Fn(usize, &mut [T]) + Sync,
+) {
+    #[cfg(feature = "parallel")]
+    if values.len() >= MIN_PARALLEL_VALUES / 2 && rayon::current_num_threads() > 1 {
+        let rows = CHUNK_VALUES.div_ceil(stride);
+        let parts = values.par_chunks_mut(rows * stride).enumerate();
+        parts.for_each(|(part, values)| {
+            for (row, values) in values.chunks_mut(stride).enumerate() {
+                change(part * rows + row, values);
+            }
+        });
+        return;
+    }
+    for (row, values) in values.chunks_mut(stride).enumerate() {
+        change(row, values);
+    }
+}
+
 /// Results of `count` items that each cost far more than a scheduler
 /// handoff, such as the shape of a cut cell, in their original order.
 pub(crate) fn map_costly<T: Send>(count: usize, find: impl Fn(usize) -> T + Sync) -> Vec<T> {

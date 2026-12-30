@@ -7,6 +7,37 @@ use crate::{Axis, CutCellGeometry};
 /// Half-open range of positions along x.
 pub(super) type Run = (usize, usize);
 
+/// Whether all of these values equal `value`. Without early exits the loop can
+/// use wide registers.
+pub(super) fn same(values: &[f64], value: f64) -> bool {
+    values.iter().fold(true, |same, &v| same & (v == value))
+}
+
+/// Density in kg/m³ at a piece of a row of faces from `p` on, if they all lie
+/// open between entirely wet voxels of one liquid fraction.
+pub(super) fn even_density(state: &State, axis: Axis, p: [usize; 3], count: usize) -> Option<f64> {
+    let grid = state.geometry();
+    let d = axis.index();
+    let n = grid.counts();
+    if !(1..n[d]).contains(&p[d]) || p[0] + count > n[0] {
+        return None;
+    }
+    let cut = state.cut_cell_geometry()?;
+    let high = grid.cell_unchecked(p);
+    let low = high - [1, n[0], n[0] * n[1]][d];
+    let face = grid.face_unchecked(axis, p);
+    let h = grid.spacing();
+    let (full, area) = (grid.cell_volume(), h[(d + 1) % 3] * h[(d + 2) % 3]);
+    let fraction = state.liquid_fraction()[high];
+    let range = |first: usize| first..first + count;
+    let even = same(&cut.open_areas(axis)[range(face)], area)
+        && [low, high].into_iter().all(|first| {
+            same(&cut.fluid_volumes()[range(first)], full)
+                && same(&state.liquid_fraction()[range(first)], fraction)
+        });
+    even.then(|| state.materials.density(fraction))
+}
+
 /// Irregular voxels of each row along x as sorted, separate runs.
 pub(super) struct Irregular {
     counts: [usize; 3],

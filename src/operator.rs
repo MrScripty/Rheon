@@ -516,40 +516,17 @@ impl<'a> PressureOperator<'a> {
             .ok_or(OperatorError::InvalidPressureDomain)
     }
 
-    /// Weights entering each cell from the negative direction on each axis.
-    /// Blocked and exterior faces carry zero. Each periodic seam occurs once.
-    pub(crate) fn visit_box_edges(
-        &self,
-        mut visit: impl FnMut([usize; 3], [f64; 3]),
-    ) -> Result<(), OperatorError> {
-        let weights = self
-            .prepared_box
+    /// Conductance of every face of a prepared operator, and the periodic axes.
+    /// Those on the ends of other axes have no meaning.
+    pub(crate) fn box_weights(&self) -> Result<([&[f64]; 3], [bool; 3]), OperatorError> {
+        self.prepared_box
             .as_ref()
-            .ok_or(OperatorError::InvalidPressureDomain)?
-            .face_weights;
-        let [nx, ny, nz] = self.grid.counts();
-        for k in 0..nz {
-            for j in 0..ny {
-                let base = Axis::ALL.map(|a| self.grid.face_unchecked(a, [0, j, k]));
-                for i in 0..nx {
-                    let p = [i, j, k];
-                    visit(
-                        p,
-                        std::array::from_fn(|d| {
-                            if p[d] > 0 || self.periodic.0[d] {
-                                weights[d][base[d] + i]
-                            } else {
-                                0.0
-                            }
-                        }),
-                    );
-                }
-            }
-        }
-        Ok(())
+            .map(|b| (b.face_weights, self.periodic.0))
+            .ok_or(OperatorError::InvalidPressureDomain)
     }
 
-    /// The weights of [Self::visit_box_edges] along one axis.
+    /// Weights entering each cell from the negative direction along an axis.
+    /// Blocked and exterior faces carry zero. Each periodic seam occurs once.
     #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
     fn lower_weights(&self, axis: Axis, out: &mut [f64]) -> Result<(), OperatorError> {
         let d = axis.index();
