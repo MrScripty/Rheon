@@ -370,8 +370,11 @@ struct Rows<'a> {
 
 impl Rows<'_> {
     /// End of the faces from `x` on, up to `stop`, whose strains all have the
-    /// same sizes along x or all lie near wider layers, and whether they have.
+    /// same sizes and viscosity along x, or all do not, and whether they have.
     fn alike(&self, x: usize, stop: usize) -> (usize, bool) {
+        if self.stress.eddy.is_some() {
+            return (stop, false);
+        }
         let Some(stretch) = &self.state.stretch else {
             return (stop, true);
         };
@@ -386,11 +389,25 @@ impl Rows<'_> {
         (end.unwrap_or(stop), same)
     }
 
-    /// The coefficients of up to `L` faces with layers of any width. They
-    /// agree in every bit with [Shared]. None if a value needs its checks.
+    /// Viscosity of the voxels along a row from `q` on, with the eddies that
+    /// the voxels do not resolve.
+    fn viscosity<const L: usize>(&self, q: [usize; 3], count: usize, fluid: f64) -> [f64; L] {
+        let Some(model) = &self.stress.eddy else {
+            return [fluid; L];
+        };
+        let first = self.state.geometry().cell_unchecked(q);
+        let row = &model.effective[first..first + count];
+        let mut out = [row[count - 1]; L];
+        out[..count].copy_from_slice(row);
+        out
+    }
+
+    /// The coefficients of up to `L` faces with layers and eddies of any size.
+    /// Without eddies they agree in every bit with [Shared]. None if a value
+    /// needs its checks.
     fn wide<const L: usize>(&self, p: [usize; 3], count: usize) -> Option<Wide<L>> {
         let state = self.state;
-        let stretch = state.stretch.as_deref()?;
+        let stretch = state.stretch.as_deref();
         let grid = state.geometry();
         let counts = grid.counts();
         let d = self.axis.index();
@@ -401,18 +418,20 @@ impl Rows<'_> {
         };
         let fraction = state.liquid_fraction()[grid.cell_unchecked(p)];
         let mu = state.materials.viscosity(fraction);
-        let shear_weight = mu * grid.cell_volume();
-        let normal_weight = 2. * shear_weight;
+        let lattice = grid.cell_volume();
+        let eddies = self.stress.eddy.is_some();
         let unit = state.materials.density(fraction) * grid.cell_volume();
-        let mut good = sound(&[mu, shear_weight, normal_weight, unit])
+        let mut good = sound(&[mu, mu * lattice, 2. * (mu * lattice), unit])
             && sound(&inverse)
             && sound(&grid.spacing());
 
         // Widths and gaps by lane, from the layer of `q` on.
-        let width =
-            |a: usize, q: [usize; 3]| -> [f64; L] { along(a, q, count, |i| stretch.width(a, i)) };
-        let gap =
-            |a: usize, q: [usize; 3]| -> [f64; L] { along(a, q, count, |i| stretch.gap(a, i)) };
+        let width = |a: usize, q: [usize; 3]| -> [f64; L] {
+            along(a, q, count, |i| stretch.map_or(1., |s| s.width(a, i)))
+        };
+        let gap = |a: usize, q: [usize; 3]| -> [f64; L] {
+            along(a, q, count, |i| stretch.map_or(1., |s| s.gap(a, i)))
+        };
         let size = |q: [usize; 3]| {
             let [x, y, z] = [width(0, q), width(1, q), width(2, q)];
             lanes::<L>(|i| x[i] * y[i] * z[i])
@@ -432,7 +451,8 @@ impl Rows<'_> {
             let volume = size(cell);
             let w = width(d, cell);
             let a = lanes::<L>(|i| inverse[d] / w[i]);
-            let weight = lanes::<L>(|i| normal_weight * volume[i]);
+            let viscosity = self.viscosity::<L>(cell, count, mu);
+            let weight = lanes::<L>(|i| 2. * (viscosity[i] * lattice) * volume[i]);
             let pull = lanes::<L>(|i| weight[i] * a[i]);
             let fixed = [own == 1 && p[d] == 1, own == 0 && p[d] + 1 == counts[d]];
             // The mass of a fixed sample does not matter.
@@ -446,7 +466,11 @@ impl Rows<'_> {
                 offsets: [(d, first), (d, first + stride(d, d))],
                 coefficients: [a.map(|a| -a), a],
                 pull: if own == 0 { pull.map(|x| -x) } else { pull },
-                share: volume.map(|v| shares * v),
+                share: if eddies {
+                    lanes(|i| shares * volume[i] * (viscosity[i] / mu))
+                } else {
+                    volume.map(|v| shares * v)
+                },
             }
         };
         let normal = [normal(1), normal(0)];
@@ -470,10 +494,20 @@ impl Rows<'_> {
                 let volume = lanes::<L>(|i| ga[i] * gb[i] * wc[i]);
                 let ca = lanes::<L>(|i| inverse[b] / gb[i]);
                 let cb = lanes::<L>(|i| inverse[a] / ga[i]);
-                let weight = lanes::<L>(|i| shear_weight * volume[i]);
                 let [mut below_a, mut below_b] = [at; 2];
                 below_a[b] -= 1;
                 below_b[a] -= 1;
+                // The harmonic mean of the four voxels around the edge.
+                let viscosity = if eddies {
+                    let mut both = below_a;
+                    both[a] -= 1;
+                    let around = [at, below_b, below_a, both]
+                        .map(|q| self.viscosity::<L>(q, count, mu).map(|x| 1. / x));
+                    lanes(|i| 4. / (around[0][i] + around[1][i] + around[2][i] + around[3][i]))
+                } else {
+                    [mu; L]
+                };
+                let weight = lanes::<L>(|i| viscosity[i] * lattice * volume[i]);
                 let masses = [mass(a, below_a), mass(a, at), mass(b, below_b), mass(b, at)];
                 let own = 2 * usize::from(d == b) + usize::from(!upper_edge);
                 let sizes = [&ca, &ca, &cb, &cb];
@@ -498,7 +532,11 @@ impl Rows<'_> {
                     } else {
                         pull
                     },
-                    share: volume,
+                    share: if eddies {
+                        lanes(|i| volume[i] * (viscosity[i] / mu))
+                    } else {
+                        volume
+                    },
                 });
             }
         }
@@ -509,7 +547,7 @@ impl Rows<'_> {
         })
     }
 
-    /// Collect a regular run near wider layers.
+    /// Collect a regular run near wider layers or with eddies.
     fn run_wide(
         &self,
         p: [usize; 3],
@@ -527,7 +565,11 @@ impl Rows<'_> {
             {
                 bound.copy_from_slice(&wide.bound[..force.len()]);
                 #[cfg(test)]
-                for i in 0..force.len() {
+                for i in 0..if self.stress.eddy.is_some() {
+                    0
+                } else {
+                    force.len()
+                } {
                     let ([mut one], [mut limit]) = ([0.], [0.]);
                     let [f, b] = [&mut one, &mut limit].map(std::slice::from_mut);
                     self.run([q[0] + i, q[1], q[2]], f, b, &mut Part::default())?;
@@ -540,7 +582,14 @@ impl Rows<'_> {
                 let mut q = q;
                 q[0] += i;
                 let [force, bound] = [force, bound].map(std::slice::from_mut);
-                self.run(q, force, bound, part)?;
+                if self.stress.eddy.is_some() {
+                    let shared = Shared::new(self.state, self.axis, q)?;
+                    if shared.shear_weight != 0. {
+                        bound[0] = self.careful(&shared, q, force, part)?;
+                    }
+                } else {
+                    self.run(q, force, bound, part)?;
+                }
             }
         }
         Ok(())
@@ -649,7 +698,7 @@ impl Rows<'_> {
             plain &= collect(link, u.each_ref(), count, &mut sum, s, t);
         }
         if !plain {
-            return self.careful(shared, p, force, part);
+            return self.careful(shared, p, force, part).map(|_| ());
         }
         force.copy_from_slice(&sum[..count]);
         self.finish(
@@ -691,7 +740,8 @@ impl Rows<'_> {
     }
 
     /// The same sums through the general response, which also accepts numbers
-    /// close to the smallest and largest ones.
+    /// close to the smallest and largest ones. Returns the bound of the last
+    /// face.
     #[cold]
     fn careful(
         &self,
@@ -699,9 +749,11 @@ impl Rows<'_> {
         p: [usize; 3],
         force: &mut [f64],
         part: &mut Part,
-    ) -> Result<(), Error> {
+    ) -> Result<f64, Error> {
         let d = self.axis.index();
+        let mut bound = 0.;
         for (i, force) in force.iter_mut().enumerate() {
+            bound = 0.;
             let mut q = p;
             q[0] += i;
             let mut below = q;
@@ -710,7 +762,8 @@ impl Rows<'_> {
             for (cell, link) in [below, q].into_iter().zip(&shared.normal) {
                 let region = Region::Whole;
                 let (dofs, weight) = self.stress.normal_strain(self.state, region, cell, d)?;
-                self.add(&dofs, weight, link, force, part)?;
+                let limit = self.add(&dofs, weight, link, force, part)?;
+                bound = upper(bound + limit)?;
             }
             let mut slot = 0;
             for (a, b) in PAIRS {
@@ -733,11 +786,12 @@ impl Rows<'_> {
                     {
                         part.add(&response, 0.25)?;
                         *force = viscous_value(*force + response.force[link.own])?;
+                        bound = upper(bound + response.bound[link.own])?;
                     }
                 }
             }
         }
-        Ok(())
+        Ok(bound)
     }
 
     fn add(
@@ -747,11 +801,11 @@ impl Rows<'_> {
         link: &Link<2>,
         force: &mut f64,
         part: &mut Part,
-    ) -> Result<(), Error> {
+    ) -> Result<f64, Error> {
         let response = Response::<2>::new::<false>(self.state, dofs, weight, 0.)?;
         part.add(&response, 0.5 * link.shares)?;
         *force = viscous_value(*force + response.force[link.own])?;
-        Ok(())
+        Ok(response.bound[link.own])
     }
 }
 

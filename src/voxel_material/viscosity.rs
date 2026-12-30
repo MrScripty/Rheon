@@ -799,7 +799,6 @@ impl MaterialViscosityWorkspace {
             && state.periodic.0 == [false; 3]
             && state.strips.is_none()
             && state.developed_axis.is_none()
-            && self.eddy.is_none()
             && self.sst.is_none()
         {
             return self.assemble_around_walls(state, near, cancelled);
