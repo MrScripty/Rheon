@@ -251,13 +251,14 @@ impl MaterialProjectionWorkspace {
             // A nearly solenoidal sealed predictor can need shared
             // rounding for the total (fluid and solid) face rates. Repeat
             // with shared rates and retain the physical wall check below.
-            wall.blocked_flux(old, weights, &mut cancel)?;
+            let ends = wall.blocked_flux(old, weights, &mut cancel)?;
             for (fluid, solid) in rates.iter_mut().zip(weights.iter()) {
                 for (q, b) in fluid.iter_mut().zip(solid) {
                     *q = checked(*q + b)?;
                 }
             }
             sweep.assemble_rhs(rates, &mut self.rhs, &mut cancel)?;
+            super::rigid::balance_ends(old, ends, dt, &mut self.rhs)?;
             sweep.fill_faces(rates, weights, None, &mut cancel)?;
             graph.predict(rates, weights)?;
         }
