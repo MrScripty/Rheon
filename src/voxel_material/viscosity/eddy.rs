@@ -4,7 +4,9 @@ use super::{
     Axis, MaterialViscosityWorkspace as Workspace, VoxelMaterialError as Error,
     VoxelMaterialState as State, capacity, check_limit, checked, divide, multiply, payload, wale,
 };
-use crate::voxel_material::{allocate, coordinate, ordered::in_blocks};
+use crate::voxel_material::{allocate, coordinate, ordered::in_rows};
+
+mod row;
 
 /// Volume statistics of the modeled kinematic viscosity at the accepted
 /// interval's diffusion input. Neither value includes molecular viscosity.
@@ -129,30 +131,46 @@ impl Wale {
     ) -> Result<(), Error> {
         let (grid, cw) = (state.geometry(), self.cw);
         let mut parts = [0., 0., 0_f64];
-        in_blocks(
+        let rows = row::Rows::new(state, cw)?;
+        in_rows(
+            grid.counts(),
             &mut self.effective,
             &mut self.inverse,
             cancelled,
             || [0., 0., 0_f64],
-            |[sum, wet, max], i, effective, inverse| {
-                let volume = state.wet_volume(i);
-                let phase = state.liquid_fraction[i];
-                let mu = state.materials.viscosity(phase);
-                *effective = mu;
-                if volume > 0. {
-                    let p = coordinate(grid, i);
-                    let size = state.size(p);
-                    let volume = size * volume;
-                    let g = gradient(state, p)?;
-                    let nu = checked(wale::kinematic(g, size.cbrt() * width, cw))?;
-                    let rho = state.materials.density(phase);
-                    *effective = checked(mu + multiply(rho, nu)?)?;
-                    *sum += nu * volume;
-                    *wet += volume;
-                    *max = max.max(nu);
+            |[sum, wet, max], [first, j, k], effective, inverse| {
+                let pieces = effective
+                    .chunks_mut(row::LANES)
+                    .zip(inverse.chunks_mut(row::LANES));
+                for (piece, (effective, inverse)) in pieces.enumerate() {
+                    let first = [first + piece * row::LANES, j, k];
+                    let start = grid.cell_unchecked(first);
+                    if let Some(rows) = &rows {
+                        rows.viscosity(first, effective)?;
+                    } else {
+                        for (i, nu) in effective.iter_mut().enumerate() {
+                            let p = [first[0] + i, j, k];
+                            let g = gradient(state, p)?;
+                            *nu = checked(wale::kinematic(g, state.size(p).cbrt() * width, cw))?;
+                        }
+                    }
+                    for (i, (effective, inverse)) in effective.iter_mut().zip(inverse).enumerate() {
+                        let nu = *effective;
+                        let volume = state.wet_volume(start + i);
+                        let phase = state.liquid_fraction[start + i];
+                        *effective = state.materials.viscosity(phase);
+                        if volume > 0. {
+                            let volume = state.size([first[0] + i, j, k]) * volume;
+                            let rho = state.materials.density(phase);
+                            *effective = checked(*effective + multiply(rho, nu)?)?;
+                            *sum += nu * volume;
+                            *wet += volume;
+                            *max = max.max(nu);
+                        }
+                        // Zero without friction. Such rows take the general way.
+                        *inverse = if *effective > 0. { 1. / *effective } else { 0. };
+                    }
                 }
-                // Zero without friction. Such rows take the general way.
-                *inverse = if *effective > 0. { 1. / *effective } else { 0. };
                 Ok(())
             },
             |[sum, wet, max]| {
@@ -243,6 +261,52 @@ mod tests {
     use super::*;
     use crate::GridGeometry;
     use crate::voxel_material::{MaterialPair, stretch};
+
+    /// Whole rows give what the voxels give one by one, at every kind of end,
+    /// in rows longer than one piece and in fluid at rest.
+    #[test]
+    fn rows_match_single_voxels() {
+        let lattice = GridGeometry::new([70, 5, 6], [0.5, 0.25, 0.125], [0.; 3]).unwrap();
+        let cells = vec![1.; lattice.cell_len()];
+        for case in 0..4 {
+            let mut state =
+                State::new(lattice.clone(), MaterialPair::water_air(), &cells, 1 << 20).unwrap();
+            let grid = state.geometry().clone();
+            if case % 2 == 1 {
+                state.stretch = Some(stretch::sample(&grid, [[2, 3], [1, 1], [1, 2]]));
+            }
+            state.periodic.0 = [case == 2, case == 3, case == 2];
+            state.no_slip_walls.0 = [[case == 0, false], [case == 1, true], [false, case != 1]];
+            for d in 0..3 {
+                for (i, v) in state.velocity[d].iter_mut().enumerate() {
+                    let x = i % 71;
+                    *v = if (20..30).contains(&x) {
+                        0.
+                    } else {
+                        ((i * (d + 3)) as f64 * 0.37).sin()
+                    };
+                }
+            }
+            let width = grid.cell_volume().cbrt();
+            let rows = row::Rows::new(&state, 0.5).unwrap().unwrap();
+            let [nx, ny, nz] = grid.counts();
+            for (j, k) in (0..nz).flat_map(|k| (0..ny).map(move |j| (j, k))) {
+                for first in (0..nx).step_by(row::LANES) {
+                    let mut out = vec![0.; row::LANES.min(nx - first)];
+                    rows.viscosity([first, j, k], &mut out).unwrap();
+                    for (i, &actual) in out.iter().enumerate() {
+                        let p = [first + i, j, k];
+                        let g = gradient(&state, p).unwrap();
+                        let expected = wale::kinematic(g, state.size(p).cbrt() * width, 0.5);
+                        assert!(
+                            (actual - expected).abs() <= 1e-12 * expected,
+                            "{case} {p:?}: {actual} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn gradients_of_a_parabola_are_exact_between_uneven_layers() {
