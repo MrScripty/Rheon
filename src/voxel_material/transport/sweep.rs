@@ -7,9 +7,11 @@ pub(in crate::voxel_material) use cuda::Device;
 #[cfg(not(all(feature = "cuda", target_os = "linux", target_arch = "x86_64")))]
 #[path = "sweep/no_cuda.rs"]
 mod cuda;
+mod history;
 mod momentum;
 mod phase;
 mod rows;
+pub(in crate::voxel_material) use history::History;
 pub(in crate::voxel_material) use phase::fragment_plane;
 
 use super::{

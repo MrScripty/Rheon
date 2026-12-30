@@ -24,7 +24,7 @@ use crate::{
         moving::{Walls, next_pose},
         pressure::{FragmentProjection, coupling},
         sum,
-        transport::{GasTag, Sweep},
+        transport::{GasTag, History, Sweep},
     },
 };
 use carried::Carried;
@@ -161,12 +161,33 @@ impl MovingCutTank {
     /// sharper than the default [MomentumTransport::DonorCell]. It falls back
     /// to the latter at extrema, next to walls and at a water surface. Other
     /// methods are not available for moving solids.
+    ///
+    /// The sharp method uses the change of the speeds over the last step, so
+    /// that a steady vortex keeps its angular momentum. It needs memory for
+    /// seven more numbers per voxel.
     pub fn set_momentum_transport(&mut self, method: MomentumTransport) -> Result<(), Error> {
-        self.sim.transport.limited_sweep = match method {
+        let sim = &mut self.sim;
+        let limited = match method {
             MomentumTransport::DonorCell => false,
             MomentumTransport::LimitedLinear => true,
             _ => return Err(Error::InvalidSettings),
         };
+        if limited == sim.transport.history.is_some() {
+            return Ok(());
+        }
+        if let Some(old) = sim.transport.history.take() {
+            sim.allocated_bytes -= old.allocated_bytes();
+            return Ok(());
+        }
+        let room = |bytes: usize| {
+            let used = sim.allocated_bytes.checked_add(bytes);
+            let used = used.ok_or(Error::CapacityOverflow)?;
+            check_limit(used, sim.config.memory_limit).map(|()| used)
+        };
+        room(History::bytes(&sim.state))?;
+        let history = Box::new(History::new(&sim.state)?);
+        sim.allocated_bytes = room(history.allocated_bytes())?;
+        sim.transport.history = Some(history);
         Ok(())
     }
 
@@ -859,6 +880,9 @@ impl MovingCutTank {
         };
         std::mem::swap(&mut sim.candidate, &mut sim.state);
         sim.candidate.set_cut_pose(&next);
+        if let Some(history) = &mut sim.transport.history {
+            history.accept();
+        }
         sim.allocated_bytes = persistent;
         // Strict meshes own no per-part data between steps. Any
         // interval-only controls have already published their averages.

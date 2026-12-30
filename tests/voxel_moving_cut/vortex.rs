@@ -65,7 +65,9 @@ fn limited_momentum_keeps_a_vortex_alive() {
     ]
     .map(|method| kept_energy(24, method, 1.));
     eprintln!("kept: donor {donor:.4}, limited {limited:.4}");
-    assert!(limited < 1.001 && 1. - limited < 0.3 * (1. - donor));
+    // The speeds at the middle of a step must include the pressure. Without
+    // it the limited method loses 0.25 of what the other one loses.
+    assert!(limited < 1.001 && 1. - limited < 0.03 * (1. - donor));
 }
 
 /// Tube of 48 flat sides around the axis z, from below to above the tank. One

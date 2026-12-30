@@ -80,7 +80,13 @@ impl Device {
         let share = moving_share(&[dual.state, next], dual.axis, plain);
         let device = self.native.as_mut().ok_or(Error::GeometryMismatch)?;
         let error = device
-            .momentum(dual.axis.index(), share, weights, initial, values)
+            .momentum(
+                dual.axis.index(),
+                share,
+                weights,
+                [initial, dual.shift],
+                values,
+            )
             .map_err(failure)?;
         #[cfg(test)]
         {

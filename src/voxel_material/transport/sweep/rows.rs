@@ -284,6 +284,7 @@ impl<'a> Row<'a> {
             };
             let (beyond, beyond_mass) = far(side.beyond, 2 * side.step);
             let (behind, behind_mass) = far(side.behind, -side.step);
+            let shift = [0, side.step].map(|offset| sample(self.dual.shift, offset));
             for i in 0..count {
                 let enters = flow[i] > 0.;
                 // Fluid leaves the donor for the receiver. The one before the
@@ -295,11 +296,12 @@ impl<'a> Row<'a> {
                 let ahead_mass = pick(own[i], next_mass[i]);
                 let back = donor - pick(beyond[i], behind[i]);
                 let back_mass = pick(beyond_mass[i], behind_mass[i]);
-                let slope = (0.25 * (back + ahead).abs())
-                    .min(back.abs())
-                    .min(ahead.abs());
-                let kept = (1. - flow[i].abs() / donor_mass).max(0.);
-                let half = (slope * kept).copysign(ahead);
+                let limit = back.abs().min(ahead.abs());
+                let slope = (0.25 * (back + ahead).abs()).min(limit);
+                let shift = pick(shift[1][i], shift[0][i]);
+                let half = slope + if ahead > 0. { shift } else { -shift };
+                let most = limit * (1. - flow[i].abs() / donor_mass).max(0.);
+                let half = half.max(0.).min(most).copysign(ahead);
                 let sloped = (donor_mass > 0.) & (back * ahead > 0.) & (back_mass != NONE);
                 // The general way compares the densities of unequal masses.
                 let same = |m: f64| (m == 0.) | similar(m, donor_mass);
