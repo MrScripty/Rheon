@@ -88,3 +88,36 @@ fixture set. Baseline and candidate exported identical conservative fields
 and reports apart from wall-clock fields. The original 8³, 12³ and 20³
 acoustic suite reproduced its existing refinement-order rejection in both
 builds. [Compressible validation contract](../api/compressible.md#disposable-native-reference-output-v1-and-prospective-refinement)
+
+## Multigrid cycle in single precision
+
+The [multigrid cycle](../../src/pressure/multigrid.rs) of the voxel solver only
+proposes the next search direction. The conjugate gradients around it apply the
+whole operator, update the pressure and test the residual in double precision. An
+error of the cycle can cost iterations, but it cannot change what a solve accepts.
+On the CPU the cycle therefore takes a simpler form:
+
+- It works in single precision, which halves the data it has to move. Conductances
+  and residuals are scaled to one first, so any units fit.
+- The finest level is a level like the others. It leaves out the links that split
+  voxels add. The operator around the cycle still has them.
+- Every level relaxes the cells of a checkerboard, one color after the other. Both
+  colors have their own arrays. A sweep updates one of them in place from the other,
+  in plain loops along X without a test per cell.
+- The first color starts from zero, so its first sweep needs no neighbors. Right after
+  its sweep the second color has no residual, so nobody computes it.
+- Edges across the seam of a periodic axis are a short list of their own.
+
+A solve needs about 37 bytes per voxel for the levels, compared to 9 before.
+
+Least of three runs each on four CPU threads of the same laptop, in turns:
+
+| Scene | Iterations before | After | CPU time before (s) | After (s) |
+| --- | ---: | ---: | ---: | ---: |
+| [Wing](voxel-wing.md), 48 voxels per chord, 1 s | 11.2 | 10.2 | 104 | 97 |
+| [Floating box](voxel-float.md), 100 voxels/m, 0.4 s | 20.2 | 19.0 | 54.6 | 45.9 |
+| [Pump](voxel-pump.md), 48 voxels, 0.1 turns | 24.4 | 22.5 | 107 | 92 |
+| [Stirred tank](voxel-stirred-tank.md), 32 voxels, 0.15 turns | 13.3 | 12.2 | 19.0 | 17.3 |
+| [Washer](voxel-washer.md), 64 voxels/m, 0.15 s | 23.4 | 21.6 | 18.8 | 17.4 |
+
+The iterations are the mean of the last solve of each step.
