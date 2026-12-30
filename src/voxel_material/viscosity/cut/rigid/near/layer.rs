@@ -274,11 +274,11 @@ mod tests {
                     });
                     let away = away.sum::<f64>();
                     assert!((0.7..1.4).contains(&(away / H)), "{}", away / H);
-                    for d in 0..3 {
-                        let share = layer.stiffness * layer.slip[d] / patch.area;
+                    for (slip, flow) in layer.slip.iter().zip(flow) {
+                        let share = layer.stiffness * slip / patch.area;
                         let nu = MU / RHO;
                         let factor = wall_law::factor(speed * away / nu);
-                        let expected = MU * flow[d] / away * factor;
+                        let expected = MU * flow / away * factor;
                         assert!(
                             (share - expected).abs() < 1e-9 * speed,
                             "{share} {expected}"
