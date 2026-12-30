@@ -244,3 +244,42 @@ fn gpu_carries_momentum_like_the_host() {
         compare(&|| stretched(tank(surface, false)), method, false);
     }
 }
+
+/// The flow around a body at rest already fits it. The step keeps the flow
+/// without the first solve, which would not change it either.
+#[test]
+fn a_body_at_rest_needs_no_first_solve() {
+    let surface = |[x, y, _]: [usize; 3]| match y {
+        0..9 => 1.,
+        9..13 if x < 12 => 1.,
+        _ => 0.,
+    };
+    let cases: [&dyn Fn() -> MovingCutTank; 3] =
+        [&|| tank(|_| 1., true), &|| tank(surface, false), &|| {
+            stretched(tank(|_| 1., true))
+        }];
+    for make in cases {
+        let mut pair = [make(), make()];
+        pair[1].sim.projection.left_out = None;
+        for step in 0..6 {
+            let motion = RigidWallVelocity {
+                pivot_m: CENTER,
+                translation_m_s: if step < 2 { [0.7, 0.1, -0.2] } else { [0.; 3] },
+                angular_velocity_rad_s: [0.; 3],
+            };
+            for tank in &mut pair {
+                tank.step(0.2 * H, motion, |_| false).unwrap();
+            }
+            for axis in Axis::ALL {
+                let [a, b] = pair.each_ref().map(|tank| tank.state().velocity(axis));
+                let error = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+                assert!(error.fold(0., f64::max) < 1e-9, "step {step}, {axis:?}");
+            }
+            let [a, b] = pair.each_ref().map(|tank| tank.state().liquid_fraction());
+            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9));
+        }
+        // The flow still fits the moving body when the first of four steps at
+        // rest begins.
+        assert_eq!(pair[0].sim.projection.left_out, Some(3));
+    }
+}

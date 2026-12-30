@@ -228,6 +228,46 @@ impl MaterialProjectionWorkspace {
         let mut graph = Graph::new(data, &sweep, endpoint, &mut budget, &mut cancel)?;
         let rates = &mut self.velocity;
         let weights = &mut self.face_density;
+        let projected = std::mem::take(&mut self.projected) && !endpoint;
+        let resting = projected && !data.moving_frame && sweep.resting();
+        #[cfg(test)]
+        let resting = resting && self.left_out.is_some();
+        if resting {
+            self.rhs.fill(0.);
+            sweep.fill_faces(rates, weights, Some(&self.rhs), &mut cancel)?;
+            let views = Views {
+                rates: &mut *rates,
+                velocity: &mut *weights,
+                solution: &self.rhs,
+                parts: &pressure,
+                patches: &mut patches,
+            };
+            let local = graph.correct(&sweep, views, &mut cancel)?;
+            if let Some(report) =
+                sweep.unchanged(rates, local, &mut self.divergence, settings, &mut cancel)?
+            {
+                #[cfg(test)]
+                {
+                    self.left_out = self.left_out.map(|n| n + 1);
+                }
+                state.unscale(weights);
+                return Ok(FragmentProjection {
+                    base: SweepProjection {
+                        rates,
+                        velocity: weights,
+                        report,
+                        pressure: &self.rhs,
+                        geometry_residual_m3: 0.,
+                    },
+                    patches,
+                    pressure,
+                    allocated_bytes,
+                });
+            }
+        }
+        if projected {
+            self.pressure.start_projected();
+        }
         sweep.fill_faces(rates, weights, None, &mut cancel)?;
         graph.predict(rates, weights)?;
         let geometry_residual_m3 = sweep.assemble_rhs(rates, &mut self.rhs, &mut cancel)?;
