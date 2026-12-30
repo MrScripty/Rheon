@@ -93,7 +93,7 @@ The walls of fast flow follow a [law for turbulent
 layers](../../docs/implementation/voxel-turbulent-walls.md).
 Openings can have [still water with a surface](../../docs/implementation/voxel-outside-level.md)
 outside, so that a stream carries a [plate that planes](../../docs/implementation/voxel-planing.md)
-or flows around a hull.
+or flows around a [ship that makes waves](../../docs/implementation/voxel-ship.md).
 [Whole rows](../../docs/implementation/voxel-whole-rows.md) of plain voxels skip the
 general treatment next to walls.
 [Waves in a tank](../../docs/implementation/voxel-waves.md) check the height,
