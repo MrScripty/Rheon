@@ -53,8 +53,8 @@ The [tests](../../tests/voxel_outside_level.rs) use a tank with growing voxels:
 
 ## Limits
 
-- The water outside is at rest or moves with the speed of the inlet. Waves that
-  reach an opening are partly reflected.
+- The water outside is at rest or moves with the speed of the inlet. Incoming waves
+  need a [stream](voxel-stream.md). Waves that reach an opening are partly reflected.
 - A pressure opening lets water in without the loss at an entrance.
 - The GPU transport of cut cells does not support it and returns an error. The
   [pressure iterations](solve-speed.md) can still run on the GPU.
