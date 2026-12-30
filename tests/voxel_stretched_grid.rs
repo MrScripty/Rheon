@@ -87,7 +87,8 @@ fn stream(speed_m_s: f64) -> VoxelMaterialPhysics<'static> {
 
 fn drift(backend: PressureBackend) {
     let grid = grid();
-    let speed = 0.5;
+    // Products with the sizes of the voxels round this speed.
+    let speed = 0.53;
     let mut center = [0.86, 0.91, 0.77];
     let initial = vec![1.; grid.cell_len()];
     let mut tank = setup(&grid, center, [0.; 3], stream(speed), &initial, backend).unwrap();

@@ -20,6 +20,7 @@ mod span;
 mod sphere;
 pub mod sst_column;
 pub use sst_column::ChannelForcing;
+mod outside;
 mod state;
 mod step;
 mod stokes;

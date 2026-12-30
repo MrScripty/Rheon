@@ -111,3 +111,49 @@ fn a_corner_can_enter_a_voxel_slowly() {
     // than a measurable volume of a voxel over a long time.
     tip(0.0029, &[1.4912161, 1.4913161, 1.4915161]);
 }
+
+/// The tip of an octahedron leaves one of the boxes of a divided voxel dry at
+/// one pose. Such a box needs no proof that its fluid is connected.
+#[test]
+fn a_box_without_fluid_does_not_stop_a_body() {
+    let mut center = [0.99, 0.91, 0.77];
+    let vertices = (0..6)
+        .map(|i| {
+            let mut p = center;
+            p[i / 2] += if i % 2 == 0 { 0.31 } else { -0.31 };
+            p
+        })
+        .collect();
+    let faces = (0..8_usize)
+        .map(|octant| {
+            let [a, b, c] = [octant & 1, 2 + (octant >> 1 & 1), 4 + (octant >> 2)];
+            if octant.count_ones() % 2 == 0 {
+                [a, b, c]
+            } else {
+                [a, c, b]
+            }
+        })
+        .collect();
+    let mesh = CollisionMesh::new(vertices, faces, MeshPolicy::TwoSidedSurface).unwrap();
+    let grid = GridGeometry::new([16, 14, 12], [0.125; 3], [0.; 3]).unwrap();
+    let mut tank = MovingCutTank::new_with_fragmented_bodies(
+        grid.clone(),
+        MaterialPair::water_air(),
+        &vec![1.; grid.cell_len()],
+        config(),
+        Physics::default(),
+        PressureBackend::Multigrid,
+        &[&mesh],
+    )
+    .unwrap();
+    for step in 0..4 {
+        let wall = RigidWallVelocity {
+            pivot_m: center,
+            translation_m_s: [1.5, 0., 0.],
+            angular_velocity_rad_s: [0.; 3],
+        };
+        tank.step_bodies(0.01, &[wall], |_| false)
+            .unwrap_or_else(|e| panic!("step {step}: {e:?}"));
+        center[0] += 0.015;
+    }
+}

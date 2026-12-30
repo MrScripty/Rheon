@@ -550,7 +550,13 @@ impl Sweep<'_> {
             )?
         };
         let share = self.state.low_share(d, lo[d], hi[d]);
-        let mut rho_h = multiply(self.density([left, right], share, cancelled)?, h[d])?;
+        let mut rho = self.density([left, right], share, cancelled)?;
+        if left == right
+            && self.state.open.0[d][usize::from(n != 0)].is_some_and(|b| b.pressure().is_some())
+        {
+            rho += self.state.inertia_outside(d, n != 0, p);
+        }
+        let mut rho_h = multiply(rho, h[d])?;
         if let Some(stretch) = &self.state.stretch {
             // Solve for the flux per lattice area. See [State::unscale].
             let scale = stretch.area(d, p);

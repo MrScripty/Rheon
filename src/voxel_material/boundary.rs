@@ -218,7 +218,13 @@ pub(crate) fn donor(
             ))));
         }
         return state.open.0[d][usize::from(high)]
-            .map(|f| Donor::Reservoir(f.inflow()))
+            .map(|f| {
+                let mut inflow = f.inflow();
+                if let Some(outside) = &state.outside {
+                    inflow.liquid_fraction = outside.at(d, high, p).0;
+                }
+                Donor::Reservoir(inflow)
+            })
             .ok_or(VoxelMaterialError::InvalidOpenFace { axis, high });
     }
     if volume_rate > 0.0 {

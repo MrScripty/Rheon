@@ -530,7 +530,11 @@ pub(super) fn reconstruct(
                     if let Some(b) = pressure
                         && !subcycle_momentum
                     {
-                        let rho = state.materials.density(b.inflow().liquid_fraction);
+                        let fraction = match &state.outside {
+                            Some(outside) => outside.at(d, high, face).0,
+                            None => b.inflow().liquid_fraction,
+                        };
+                        let rho = state.materials.density(fraction);
                         let cost =
                             super::divide(super::multiply(c, rho)?, state.materials.density(f))?;
                         pressure_entry = pressure_entry.max(cost);
