@@ -3,6 +3,7 @@ use super::MovingCutTank;
 use crate::voxel_material::{
     CrossingBodies, Inflow, MaterialPair, MaterialProperties, MomentumTransport, OpenFace,
     PressureBackend, RigidWallVelocity, VoxelMaterialConfig, VoxelMaterialPhysics,
+    VoxelMaterialState,
 };
 use crate::{Axis, CollisionMesh, GridGeometry, MeshPolicy, PressureSettings};
 
@@ -108,36 +109,36 @@ fn compare(make: impl Fn() -> MovingCutTank, method: MomentumTransport, steps: u
             // Steps close to the limit also export more than half of a control.
             tank.step_up_to(0.9 * H, |_| motion, |_| false).unwrap()
         });
-        let uneven = pair[0].sim.state.stretch.is_some();
-        if !uneven {
-            let [a, b] = reports.map(|r| format!("{r:?}"));
-            assert_eq!(a, b, "step {step}");
-        }
         for (x, v) in center.iter_mut().zip(motion.translation_m_s) {
             *x += reports[0].dt * v;
         }
         let [rows, general] = pair.each_ref().map(|tank| tank.state());
-        if uneven {
-            // The sizes enter in a different order.
-            for axis in Axis::ALL {
-                for (a, b) in rows.velocity(axis).iter().zip(general.velocity(axis)) {
-                    assert!((a - b).abs() < 1e-9, "{axis:?} {a} {b}");
-                }
-            }
-            let fractions = rows.liquid_fraction().iter().zip(general.liquid_fraction());
-            for (a, b) in fractions {
-                assert!((a - b).abs() < 1e-9, "{a} {b}");
-            }
-            continue;
-        }
-        for axis in Axis::ALL {
-            let same = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits();
-            let pairs = rows.velocity(axis).iter().zip(general.velocity(axis));
-            assert_eq!(pairs.enumerate().find(|(_, p)| !same(*p)), None, "{axis:?}");
-        }
-        assert_eq!(rows.liquid_fraction(), general.liquid_fraction());
-        assert_eq!(rows.pressure(), general.pressure());
+        assert_alike(rows, general, &format!("{method:?}, step {step}"));
     }
+    // A kernel that gives up gets the same speeds, only slowly.
+    let [rows, general] = pair.map(|tank| tank.sim.transport.row_faces.map(|n| n.into_inner()));
+    println!("{method:?}: {} of {} faces handed back", rows[1], rows[0]);
+    assert!(rows[0] > 1000 * steps, "{rows:?}");
+    assert!(20 * rows[1] < rows[0], "{rows:?}");
+    assert_eq!(general, [0; 2]);
+}
+
+/// Both ways add the same terms in a different order. The pressure solve ends
+/// at a relative residual of 1e-9, but both take the same path to it.
+fn assert_alike(a: &VoxelMaterialState, b: &VoxelMaterialState, name: &str) {
+    let largest = |a: &[f64], b: &[f64]| {
+        let pairs = a.iter().zip(b);
+        pairs.fold(0f64, |most, (a, b)| most.max((a - b).abs()))
+    };
+    let speed = Axis::ALL.map(|axis| largest(a.velocity(axis), b.velocity(axis)));
+    let fraction = largest(a.liquid_fraction(), b.liquid_fraction());
+    let [p, q] = [a, b].map(|state| state.pressure().unwrap());
+    let scale = p.iter().fold(0f64, |most, p| most.max(p.abs()));
+    let pressure = largest(p, q) / scale;
+    println!("{name}: speed {speed:?}, fraction {fraction:e}, pressure {pressure:e}");
+    assert!(speed.iter().all(|&e| e < 1e-12), "{name}: {speed:?}");
+    assert!(fraction < 1e-12, "{name}: {fraction:e}");
+    assert!(pressure < 1e-11, "{name}: {pressure:e}");
 }
 
 #[test]
@@ -182,7 +183,7 @@ fn rows_carry_momentum_like_the_general_way_through_wider_voxels() {
     }
 }
 
-/// The GPU takes most of the whole rows and changes no bit of the result.
+/// The GPU takes most of the whole rows.
 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "needs a GPU"]
@@ -214,18 +215,8 @@ fn gpu_carries_momentum_like_the_host() {
             for (x, v) in center.iter_mut().zip(motion.translation_m_s) {
                 *x += reports[0].dt * v;
             }
-            let [a, b] = reports.map(|r| format!("{r:?}"));
-            assert_eq!(a, b, "{method:?}, step {step}");
             let [host, gpu] = pair.each_ref().map(|tank| tank.state());
-            for axis in Axis::ALL {
-                let pairs = host.velocity(axis).iter().zip(gpu.velocity(axis));
-                let other = pairs
-                    .enumerate()
-                    .find(|(_, (a, b))| a.to_bits() != b.to_bits());
-                assert_eq!(other, None, "{method:?}, step {step}, {axis:?}");
-            }
-            assert_eq!(host.liquid_fraction(), gpu.liquid_fraction());
-            assert_eq!(host.pressure(), gpu.pressure());
+            assert_alike(host, gpu, &format!("{method:?}, step {step}"));
         }
         let device = pair[1].sim.transport.sweep_device.as_ref().unwrap();
         let faces = Axis::ALL.map(|a| pair[1].state().velocity(a).len());

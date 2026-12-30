@@ -794,16 +794,34 @@ impl TransportWorkspace {
             }
             let values = &mut next.velocity[d];
             if implicit {
+                let mut found: Vec<usize> = Vec::new();
+                fold(
+                    weights_len,
+                    &mut cancel,
+                    Vec::new,
+                    |found, i| {
+                        if weights[i] > 0. {
+                            found.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                            found.push(i);
+                        }
+                        Ok(())
+                    },
+                    |part| {
+                        let more = part.len();
+                        found
+                            .try_reserve(more)
+                            .map_err(|_| Error::AllocationFailed)?;
+                        found.extend(part);
+                        Ok(())
+                    },
+                )?;
                 const LIMIT: usize = 256;
                 for it in 1..=LIMIT {
                     let mut change = 0f64;
                     let mut scale = 1f64;
-                    for (i, &weight) in weights.iter().enumerate() {
-                        if i % 8192 == 0 && cancel() {
+                    for (k, &i) in found.iter().enumerate() {
+                        if k % 8192 == 0 && cancel() {
                             return Err(Error::Cancelled);
-                        }
-                        if weight <= 0. {
-                            continue;
                         }
                         let value = dual.update(i, position(dims, i), initial, weights, values)?;
                         change = change.max((value - values[i]).abs());
@@ -853,7 +871,13 @@ impl TransportWorkspace {
                             for start in (first..end).step_by(LANES) {
                                 let stop = end.min(start + LANES);
                                 let fresh = &mut fresh[..stop - start];
-                                if kernel.update(start - first, initial, weights, fresh) {
+                                let done = kernel.update(start - first, initial, weights, fresh);
+                                #[cfg(test)]
+                                for faces in &self.row_faces[..2 - usize::from(done)] {
+                                    use std::sync::atomic::Ordering::Relaxed;
+                                    faces.fetch_add(stop - start, Relaxed);
+                                }
+                                if done {
                                     values[start..stop].copy_from_slice(fresh);
                                 } else {
                                     leave(start, stop)?;

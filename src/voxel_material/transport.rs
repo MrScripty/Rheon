@@ -340,6 +340,10 @@ pub(crate) struct TransportWorkspace {
     /// Send every face of a moving sweep through the general transport.
     #[cfg(test)]
     pub(super) general_rows: bool,
+    /// Faces of whole rows in a moving sweep, and those that their kernel
+    /// handed to the general transport.
+    #[cfg(test)]
+    pub(super) row_faces: [std::sync::atomic::AtomicUsize; 2],
     /// Moves the momentum of whole rows in a moving sweep.
     #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
     pub(super) sweep_device: Option<SweepDevice>,
@@ -479,6 +483,8 @@ impl TransportWorkspace {
             history: None,
             #[cfg(test)]
             general_rows: false,
+            #[cfg(test)]
+            row_faces: Default::default(),
             #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
             sweep_device: None,
             local: None,

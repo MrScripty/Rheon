@@ -46,6 +46,7 @@ use super::{
     rigid::WallTerm,
     swept::{Openings, Sweep},
 };
+use crate::voxel_material::ordered::fold;
 use crate::voxel_material::{check_limit, checked, coordinate, divide, multiply, sum};
 use crate::{OperatorError, PressureError, PressureOperator};
 use coupling::{Coupling, FreeWall, PartColumns, difference};
@@ -410,14 +411,26 @@ impl MaterialProjectionWorkspace {
                 &mut cancel,
             )?;
             let mut peak = 0f64;
-            for (i, (&q, &volume)) in self.divergence.iter().zip(old.fluid_volumes()).enumerate() {
-                if volume > 0. {
-                    let volume = volume * state.size(coordinate(&self.grid, i));
-                    peak = peak.max(divide(q.abs(), volume)?);
-                } else if q != 0. {
-                    return Err(Error::GeometryMismatch);
-                }
-            }
+            let (balance, grid) = (&self.divergence, &self.grid);
+            fold(
+                balance.len(),
+                &mut cancel,
+                || 0f64,
+                |peak, i| {
+                    let (q, volume) = (balance[i], old.fluid_volumes()[i]);
+                    if volume > 0. {
+                        let volume = volume * state.size(coordinate(grid, i));
+                        *peak = peak.max(divide(q.abs(), volume)?);
+                    } else if q != 0. {
+                        return Err(Error::GeometryMismatch);
+                    }
+                    Ok(())
+                },
+                |part| {
+                    peak = peak.max(part);
+                    Ok(())
+                },
+            )?;
             peak
         } else {
             sweep.verify(rates, &mut cancel)?
