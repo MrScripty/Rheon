@@ -107,6 +107,16 @@ impl Polygon {
         self.above(d, low, 1.)?.above(d, high, -1.)
     }
 
+    /// [Self::slab] for a part of a triangle. Most triangles do not reach the
+    /// planes, and passing a polygon on costs more than to find that out.
+    pub fn slab_of(self, triangle: &[Point; 3], d: usize, low: f64, high: f64) -> Result<Self> {
+        if triangle.iter().all(|p| (low..=high).contains(&p[d])) {
+            Ok(self)
+        } else {
+            self.slab(d, low, high)
+        }
+    }
+
     pub fn keep(self, side: impl Fn(Point) -> f64) -> Result<Self> {
         self.clip(side, None)
     }

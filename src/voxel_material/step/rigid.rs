@@ -72,11 +72,15 @@ pub struct MovingCutStep {
 }
 
 impl MovingCutStep {
-    /// Duration to ask for next, at most `max_dt`. Keeps the flow of this
+    /// Duration to ask for next, at most `max_dt` and little more than that of
+    /// this step. Otherwise a thin blade that must not move farther would cost
+    /// several rejected trials in every step. Keeps the flow of this
     /// step 10% below both Courant limits, so that few trials are rejected.
     /// The limit of the friction only depends on the geometry, so 2% are
     /// enough. The motion of the bodies has a limit of its own.
     pub fn next_dt(&self, max_dt: f64) -> f64 {
+        const GROWTH: f64 = 1.2;
+        let max_dt = max_dt.min(GROWTH * self.dt);
         let friction = self.viscosity.spectral_bound;
         let max_dt = if friction * max_dt > 0.98 {
             0.98 / friction
