@@ -1,5 +1,6 @@
 //! Flow between a turning cylinder and a round bore.
-//! Run with `cargo run --release --features parallel --example voxel_couette -- 16 20 limited 20`.
+//! Run with `cargo run --release --features parallel --example voxel_couette -- 16 20 limited 20`,
+//! or with turbulent flow as `-- 16 8000 limited 40 2 eddies`.
 use rheon::{
     Axis, CollisionMesh, GridGeometry, MeshPolicy, PressureSettings,
     voxel_material::{
@@ -19,7 +20,6 @@ const SPIN: f64 = 1. / RADII[0];
 /// Size of the tank across the axis. The center is off every grid plane.
 const WIDTH: f64 = 2.25;
 const CENTER: [f64; 2] = [1.13, 1.118];
-const LAYERS: u32 = 4;
 const SIDES: usize = 128;
 
 /// Prism between rings of points around the axis, as wide as a circle of the
@@ -63,10 +63,43 @@ fn prism(rings: &[(f64, [f64; 2])]) -> Result<CollisionMesh, Box<dyn Error>> {
     )?)
 }
 
+/// Torque of turbulent flow over that of laminar flow, from the measurements of
+/// Wendt (1933). Holds for Reynolds numbers of 400 to 100,000.
+fn measured(reynolds: f64) -> f64 {
+    let eta = RADII[0] / RADII[1];
+    let (factor, power) = if reynolds < 1e4 {
+        (1.45, 1.5)
+    } else {
+        (0.23, 1.7)
+    };
+    // Both are torques per length over density and squared viscosity.
+    let torque = factor * eta.powf(1.5) / (1. - eta).powf(1.75) * reynolds.powf(power);
+    let laminar = 4. * PI * reynolds * eta / ((1. - eta) * (1. - eta * eta));
+    torque / laminar
+}
+
+/// Reproducible number between -1 and 1 for each face.
+fn noise(axis: Axis, p: [usize; 3]) -> f64 {
+    let mut x = p.iter().fold(axis as u64 + 1, |x, &i| x << 16 | i as u64);
+    for factor in [0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb_u64] {
+        x = (x ^ x >> 30).wrapping_mul(factor);
+        x ^= x >> 31;
+    }
+    x as f64 / u64::MAX as f64 * 2. - 1.
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let [cells, reynolds, transport, seconds] = args.as_slice() else {
-        return Err("expected cells per gap, Reynolds number, donor or limited, seconds".into());
+    let ([cells, reynolds, transport, seconds], turbulent) = match args.as_slice() {
+        [a, b, c, d] => ([a, b, c, d], None),
+        [a, b, c, d, height, model] => ([a, b, c, d], Some((height, model))),
+        _ => {
+            return Err(
+                "expected cells per gap, Reynolds number, donor or limited, seconds, \
+                        [gaps of height, eddies or plain]"
+                    .into(),
+            );
+        }
     };
     let n = cells.parse::<u32>()?;
     let reynolds = reynolds.parse::<f64>()?;
@@ -77,16 +110,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let end = seconds.parse::<f64>()?;
     if !((4..=64).contains(&n) && n.is_multiple_of(4))
-        || !(0.1..=1000.).contains(&reynolds)
+        || !(0.1..=1e5).contains(&reynolds)
         || !(0.1..=1000.).contains(&end)
     {
-        return Err("choose 4 to 64 cells (a multiple of 4), Re 0.1 to 1000, 0.1 to 1000 s".into());
+        return Err("choose 4 to 64 cells (a multiple of 4), Re 0.1 to 1e5, 0.1 to 1000 s".into());
     }
+    let layers = match turbulent {
+        Some((height, _)) => n * height.parse::<u32>()?.clamp(1, 8),
+        None => 4,
+    };
     let gap = RADII[1] - RADII[0];
     let h = gap / f64::from(n);
-    let depth = f64::from(LAYERS) * h;
+    let depth = f64::from(layers) * h;
     let across = (WIDTH / h).round() as u64;
-    let grid = GridGeometry::new([across, across, LAYERS.into()], [h; 3], [0.; 3])?;
+    let grid = GridGeometry::new([across, across, layers.into()], [h; 3], [0.; 3])?;
     let [low, high] = [-depth, 2. * depth];
     let rotor = prism(&[(low, [RADII[0], 0.]), (high, [RADII[0], 0.])])?;
     let outside = 0.5 * WIDTH + 0.25;
@@ -120,6 +157,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
     )?;
     tank.set_momentum_transport(transport)?;
+    match turbulent.map(|(_, model)| model.as_str()) {
+        Some("eddies") => tank.enable_large_eddies(0.5)?,
+        None | Some("plain") => {}
+        _ => return Err("choose eddies or plain".into()),
+    }
     let still = RigidWallVelocity {
         translation_m_s: [0.; 3],
         angular_velocity_rad_s: [0.; 3],
@@ -131,10 +173,31 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let [a, b] = RADII.map(|r| r * r);
     let torque = 4. * PI * viscosity * SPIN * depth / (1. / a - 1. / b);
-    println!("s,steps,rotor_torque,bore_torque,speed_error");
+    if turbulent.is_some() {
+        // The middle of a turbulent flow has about the same angular momentum
+        // everywhere. Pairs of vortices and noise start the turbulence.
+        let state = tank.state().geometry().clone();
+        tank.initialize_body_velocities(&[turning, still], |axis, p| {
+            let Some([x, y, z]) = state.face_position(axis, p) else {
+                return 0.;
+            };
+            let [x, y] = [x - CENTER[0], y - CENTER[1]];
+            let r = x.hypot(y);
+            let across = (PI * (r - RADII[0]) / gap).sin();
+            let [out, around] = [0.1 * across * (PI * z / gap).cos(), 0.5 * RADII[0] / r];
+            let mean = match axis {
+                Axis::X => (out * x - around * y) / r,
+                Axis::Y => (out * y + around * x) / r,
+                Axis::Z => 0.,
+            };
+            mean + 0.1 * noise(axis, p)
+        })?;
+        eprintln!("measured torque: {:.3} of laminar flow", measured(reynolds));
+    }
+    println!("s,steps,rotor_torque,bore_torque,rotor_friction,bore_friction,speed_error");
     let mut request = 0.1 * h;
     let mut steps = 0;
-    let mut mean = [0.; 3];
+    let mut mean = [0.; 5];
     let mut printed = 0.;
     while end - tank.state().time() > 1e-9 * end {
         let limit = request.min(end - tank.state().time());
@@ -147,10 +210,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps += 1;
         let done = end - r.time <= 1e-9 * end;
         let loads = tank.body_loads();
-        for (sum, load) in mean.iter_mut().zip(loads) {
-            *sum += r.dt * load.total().torque_n_m[2] / torque;
+        for (body, load) in loads.iter().enumerate() {
+            mean[body] += r.dt * load.total().torque_n_m[2] / torque;
+            mean[body + 2] += r.dt * load.viscosity.torque_n_m[2] / torque;
         }
-        mean[2] += r.dt;
+        mean[4] += r.dt;
         if r.time < printed + 0.05 * end && !done {
             continue;
         }
@@ -175,14 +239,24 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
+        if let Some(eddies) = tank.eddy_viscosity() {
+            eprintln!(
+                "{:.3}: eddy viscosity {:.2}, at most {:.1} of the fluid's",
+                r.time,
+                eddies.mean_m2_s / viscosity,
+                eddies.max_m2_s / viscosity
+            );
+        }
         println!(
-            "{:.3},{steps},{:.4},{:.4},{:.4}",
+            "{:.3},{steps},{:.4},{:.4},{:.4},{:.4},{:.4}",
             r.time,
-            -mean[0] / mean[2],
-            mean[1] / mean[2],
+            -mean[0] / mean[4],
+            mean[1] / mean[4],
+            -mean[2] / mean[4],
+            mean[3] / mean[4],
             (errors[0] / errors[1]).sqrt()
         );
-        mean = [0.; 3];
+        mean = [0.; 5];
     }
     Ok(())
 }

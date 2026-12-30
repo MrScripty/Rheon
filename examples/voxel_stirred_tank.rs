@@ -4,8 +4,9 @@
 use rheon::{
     Axis, CollisionMesh, GridGeometry, MeshPolicy, PressureSettings,
     voxel_material::{
-        MaterialPair, MaterialProperties, MovingCutTank, NoSlipWalls, PressureBackend,
-        RigidWallVelocity, VoxelMaterialConfig, VoxelMaterialPhysics, VoxelMaterialState,
+        MaterialPair, MaterialProperties, MomentumTransport, MovingCutTank, NoSlipWalls,
+        PressureBackend, RigidWallVelocity, VoxelMaterialConfig, VoxelMaterialPhysics,
+        VoxelMaterialState,
     },
 };
 use std::{
@@ -110,13 +111,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         [args @ .., last] if last == "cuda" => (args, true),
         args => (args, false),
     };
+    // Turbulent flow needs a sharp transport of momentum too.
+    let (args, transport, eddies) = match args {
+        [args @ .., last] if last == "eddies" => (args, MomentumTransport::LimitedLinear, true),
+        [args @ .., last] if last == "limited" => (args, MomentumTransport::LimitedLinear, false),
+        args => (args, MomentumTransport::DonorCell, false),
+    };
     let (args, thickness) = match args {
         [args @ .., last] if args.len() == 5 => (args, last.parse::<f64>()?),
         args => (args, 0.125),
     };
     let [cells, name, fluid, rpm, turns] = args else {
         return Err(
-            "expected cells, paddle, fluid, turns per minute, turns, [blade thickness in inches] and [cuda]".into(),
+            "expected cells, paddle, fluid, turns per minute, turns, [blade thickness in inches], [limited or eddies] and [cuda]".into(),
         );
     };
     let n = cells.parse::<u32>()?;
@@ -167,6 +174,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
         &[&rotor],
     )?;
+    tank.set_momentum_transport(transport)?;
+    if eddies {
+        tank.enable_large_eddies(0.5)?;
+    }
     if device {
         tank.enable_cuda_viscosity(16 << 30)?;
     }

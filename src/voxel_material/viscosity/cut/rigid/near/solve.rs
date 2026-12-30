@@ -101,12 +101,17 @@ struct Part {
 }
 
 impl Near<'_> {
-    fn speed(&self, site: usize) -> f64 {
+    pub(super) fn speed(&self, site: usize) -> f64 {
         let s = &self.sites[site];
         self.state.velocity[s.axis][s.index]
     }
 
-    fn wall_speed(&self, body: Option<usize>, d: usize, at: Point) -> Result<f64, Error> {
+    pub(super) fn wall_speed(
+        &self,
+        body: Option<usize>,
+        d: usize,
+        at: Point,
+    ) -> Result<f64, Error> {
         self.walls.get(body)?.speed(d, at)
     }
 
@@ -209,6 +214,7 @@ impl Near<'_> {
         dt: f64,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), Error> {
+        self.add_layers(ws)?;
         let system = self.system()?;
         let count = self.sites.len();
         let mass = |i: usize| self.sites[i].mass;

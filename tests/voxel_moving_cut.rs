@@ -39,6 +39,8 @@ mod still;
 mod tag;
 #[path = "voxel_moving_cut/through.rs"]
 mod through;
+#[path = "voxel_moving_cut/turbulent.rs"]
+mod turbulent;
 #[path = "voxel_moving_cut/visibility.rs"]
 mod visibility;
 #[path = "voxel_moving_cut/vortex.rs"]
