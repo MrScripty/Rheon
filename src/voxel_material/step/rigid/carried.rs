@@ -32,7 +32,7 @@ impl Carried {
         (wall, shift): (Walls<'_>, [f64; 3]),
         dt: f64,
         used: usize,
-        cancelled: &mut impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<Self, Error> {
         let mut memory = Budget {
             used,

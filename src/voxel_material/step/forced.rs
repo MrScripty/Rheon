@@ -512,9 +512,9 @@ impl ForcedCutSimulation {
         &mut self,
         dt: f64,
         acceleration: [&[f64]; 3],
-        cancelled: impl FnMut(Stage) -> bool,
+        mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<ForcedCutReport, Error> {
-        self.advance(dt, acceleration, cancelled, None)
+        self.advance(dt, acceleration, &mut cancelled, None)
     }
 
     /// Advance as in [Self::step] and return the wall stress used for
@@ -526,7 +526,7 @@ impl ForcedCutSimulation {
         &mut self,
         dt: f64,
         acceleration: [&[f64]; 3],
-        cancelled: impl FnMut(Stage) -> bool,
+        mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<(ForcedCutReport, Vec<[f64; 3]>), Error> {
         let cut = self
             .state()
@@ -547,7 +547,7 @@ impl ForcedCutSimulation {
             .map_err(|_| Error::AllocationFailed)?;
         check(shear.capacity())?;
         shear.resize(count, [0.; 3]);
-        let report = self.advance(dt, acceleration, cancelled, Some(&mut shear))?;
+        let report = self.advance(dt, acceleration, &mut cancelled, Some(&mut shear))?;
         Ok((report, shear))
     }
 
@@ -555,7 +555,7 @@ impl ForcedCutSimulation {
         &mut self,
         dt: f64,
         acceleration: [&[f64]; 3],
-        mut cancelled: impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
         shear: Option<&mut [[f64; 3]]>,
     ) -> Result<ForcedCutReport, Error> {
         if !dt.is_normal() || dt <= 0. {
@@ -573,8 +573,8 @@ impl ForcedCutSimulation {
             });
         }
         let mut observer = shear.map(super::TrialObserver::ForcedShear);
-        sim.sample_inlet(dt, None, |_, _| Ok(()), &mut cancelled)?;
-        let prediction = sim.predict(dt, None, &mut cancelled, observer.as_mut())?;
+        sim.sample_inlet(dt, None, |_, _| Ok(()), cancelled)?;
+        let prediction = sim.predict(dt, None, cancelled, observer.as_mut())?;
         let body = acceleration::apply(
             &mut sim.candidate,
             dt,
@@ -590,8 +590,8 @@ impl ForcedCutSimulation {
         let [x, y, z] = body.impulse;
         let impulse_ns = [x.result()?, y.result()?, z.result()?];
         let work_j = body.work.result()?;
-        let trial = sim.project_trial(prediction, 1, None, &mut cancelled)?;
-        let step = sim.commit_trial(trial, &mut cancelled)?;
+        let trial = sim.project_trial(prediction, 1, None, cancelled)?;
+        let step = sim.commit_trial(trial, cancelled)?;
         self.eddy = sim.viscosity.channel_eddy_viscosity();
         Ok(ForcedCutReport {
             step,

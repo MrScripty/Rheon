@@ -20,9 +20,9 @@ impl RefinedCutCells {
     /// Failed or cancelled attempts leave both accepted fields intact.
     pub fn initialize_coupled_inlet(
         &mut self,
-        cancelled: impl FnMut(Stage) -> bool,
+        mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<u8, Error> {
-        self.initialize_inlet(false, cancelled)
+        self.initialize_inlet(false, &mut cancelled)
     }
 
     /// As [`Self::initialize_coupled_inlet`], also constrain the first
@@ -32,15 +32,15 @@ impl RefinedCutCells {
     /// clears this option. Check the influence on forces before use.
     pub fn initialize_balanced_inlet(
         &mut self,
-        cancelled: impl FnMut(Stage) -> bool,
+        mut cancelled: impl FnMut(Stage) -> bool,
     ) -> Result<u8, Error> {
-        self.initialize_inlet(true, cancelled)
+        self.initialize_inlet(true, &mut cancelled)
     }
 
     fn initialize_inlet(
         &mut self,
         balanced: bool,
-        mut cancelled: impl FnMut(Stage) -> bool,
+        cancelled: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<u8, Error> {
         let passes = self
             .two_way
@@ -75,7 +75,7 @@ impl RefinedCutCells {
             self.block,
             passes,
             balanced,
-            &mut cancelled,
+            cancelled,
         )?;
         if cancelled(Stage::BeforeCommit) {
             return Err(Error::Cancelled);
@@ -272,7 +272,7 @@ pub(super) fn sample_pair(
     block: WallBlock,
     two_way: Option<super::FeedbackPasses>,
     dt: f64,
-    cancelled: &mut impl FnMut(Stage) -> bool,
+    cancelled: &mut dyn FnMut(Stage) -> bool,
 ) -> Result<(), Error> {
     if !parent.sampling(&parent.state) {
         return Ok(());
