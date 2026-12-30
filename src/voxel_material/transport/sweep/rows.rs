@@ -375,9 +375,9 @@ impl<'a> Row<'a> {
             let speed = u[i] - gain[i] / own[i];
             // Smaller speeds have rules of their own.
             let size = speed.abs();
-            odd |= (speed != 0.) & !((size >= 1e-140) & (size < f64::INFINITY));
+            odd |= (speed != 0.) & !(1e-140..f64::INFINITY).contains(&size);
             odd |= (speed == 0.) & (gain[i] != 0.) & (u[i] == 0.);
-            odd |= !(own[i] < 0.);
+            plain &= own[i] < 0.;
             values[i] = speed;
         }
         plain & !odd

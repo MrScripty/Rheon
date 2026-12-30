@@ -157,22 +157,22 @@ impl Advance {
         old[..count].copy_from_slice(speeds);
         push[..count].copy_from_slice(force);
         // Energies before, after and of the change, work and its size.
-        let mut sums = [[0.; 4]; 5];
+        let mut sums = [[0.; 5]; 4];
         let mut plain = true;
         // Products of these stay in the range of normal numbers.
         let sound = |x: f64| (x == 0.) | ((x.abs() > 1e-70) & (x.abs() < 1e70));
-        for lane in 0..LANES / 4 {
-            for k in 0..4 {
-                let i = 4 * lane + k;
+        for first in (0..LANES).step_by(4) {
+            for (k, sums) in sums.iter_mut().enumerate() {
+                let i = first + k;
                 let mass = masses[i];
                 let delta = -(dt * push[i] / mass);
                 let new = old[i] + delta;
                 let work = old[i] * push[i];
-                sums[0][k] += mass * (old[i] * old[i]);
-                sums[1][k] += mass * (new * new);
-                sums[2][k] += mass * (delta * delta);
-                sums[3][k] += work;
-                sums[4][k] += work.abs();
+                sums[0] += mass * (old[i] * old[i]);
+                sums[1] += mass * (new * new);
+                sums[2] += mass * (delta * delta);
+                sums[3] += work;
+                sums[4] += work.abs();
                 plain &= sound(old[i]) & sound(new) & sound(delta) & sound(push[i]);
                 plain &= (mass > 1e-70) & (mass < 1e70);
                 fresh[i] = new;
@@ -181,7 +181,8 @@ impl Advance {
         if !plain {
             return false;
         }
-        let [before, after, update, work, absolute] = sums.map(|[a, b, c, d]| (a + b) + (c + d));
+        let [before, after, update, work, absolute] =
+            std::array::from_fn(|n| (sums[0][n] + sums[1][n]) + (sums[2][n] + sums[3][n]));
         speeds.copy_from_slice(&fresh[..count]);
         self.before += 0.5 * before;
         self.after += 0.5 * after;
