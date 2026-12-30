@@ -2,7 +2,7 @@
 use super::{MaterialProjectionWorkspace, PressureData, ProjectedVelocity};
 use crate::voxel_material::{
     VoxelMaterialError as Error, VoxelMaterialState as State, checked, coordinate, divide,
-    moving::Walls, multiply, sum,
+    moving::Walls, multiply, roundoff, sum,
 };
 use crate::{Axis, CutCellGeometry, CutCellWall, OperatorError, PressureSettings};
 
@@ -210,14 +210,18 @@ impl Walls<'_> {
     // the predictor nearly satisfies the moving constraint. Write it as
     // the divergence of a shared solid flux. The d component of rigid
     // velocity is constant along d. Its integral B on the blocked area
-    // obeys B_hi − B_lo = −Σ_patch u_wall,d A_patch,d. Each line starts
-    // fully open. In a spanning prism the axial term has zero divergence.
+    // obeys B_hi − B_lo = −Σ_patch u_wall,d A_patch,d and vanishes at a fully
+    // open face. A line that starts inside of a solid, which then crosses
+    // that wall of the tank, takes its first value from the first open face.
+    // Without one its constant part has no effect. In a spanning prism the
+    // axial term has zero divergence. Returns the total size of the rates at
+    // the outer walls, whose sum vanishes only up to their rounding.
     pub(super) fn blocked_flux(
         self,
         cut: &CutCellGeometry,
         flux: &mut [Vec<f64>; 3],
         mut cancelled: impl FnMut() -> bool,
-    ) -> Result<(), Error> {
+    ) -> Result<f64, Error> {
         let grid = cut.geometry();
         let h = grid.spacing();
         for field in &mut *flux {
@@ -235,6 +239,30 @@ impl Walls<'_> {
                 hi[d] += 1;
                 let value = &mut flux[d][grid.face_unchecked(axis, hi)];
                 *value = checked(*value - rate[d])?;
+            }
+        }
+        for axis in Axis::ALL {
+            let d = axis.index();
+            if !cut.crossed()[d][0] {
+                continue;
+            }
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let full = h[(d + 1) % 3] * h[(d + 2) % 3];
+            let count = grid.counts()[d];
+            for start in crate::periodic::lower_plane(grid, d) {
+                let face = |n: usize| {
+                    let mut p = start;
+                    p[d] = n;
+                    grid.face_unchecked(axis, p)
+                };
+                let open = |n: usize| cut.open_areas(axis)[face(n)] == full;
+                let Some(first) = (0..=count).find(|&n| open(n)) else {
+                    continue;
+                };
+                let gained = sum((1..=first).map(|n| flux[d][face(n)]))?;
+                flux[d][face(0)] = -gained;
             }
         }
         for cell in 0..grid.cell_len() {
@@ -256,6 +284,44 @@ impl Walls<'_> {
                 };
             }
         }
-        Ok(())
+        let mut ends = 0.;
+        for axis in Axis::ALL {
+            let d = axis.index();
+            if cut.crossed()[d] == [false; 2] {
+                continue;
+            }
+            for mut p in crate::periodic::lower_plane(grid, d) {
+                for n in [0, grid.counts()[d]] {
+                    p[d] = n;
+                    ends += flux[d][grid.face_unchecked(axis, p)].abs();
+                }
+            }
+        }
+        checked(ends)
     }
+}
+
+/// Balance the sources of a sealed tank whose solids cross its walls. The
+/// rates of the solids at these walls add up to `ends` in size and to zero in
+/// sum, up to rounding. Spread that defect over the fluid.
+pub(super) fn balance_ends(
+    cut: &CutCellGeometry,
+    ends: f64,
+    dt: f64,
+    rhs: &mut [f64],
+) -> Result<(), Error> {
+    if ends == 0. {
+        return Ok(());
+    }
+    let volumes = cut.fluid_volumes();
+    let defect = sum(rhs.iter().copied())?;
+    let budget = divide(roundoff(64, ends)?, dt)?;
+    if defect == 0. || defect.abs() > budget {
+        return Ok(()); // the solver reports a real imbalance
+    }
+    let share = divide(defect, sum(volumes.iter().copied())?)?;
+    for (value, volume) in rhs.iter_mut().zip(volumes) {
+        *value = checked(*value - share * volume)?;
+    }
+    Ok(())
 }
