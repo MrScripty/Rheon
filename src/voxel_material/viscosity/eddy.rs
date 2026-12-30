@@ -272,7 +272,7 @@ mod tests {
                 continue;
             }
             let g = gradient(&state, p).unwrap();
-            for d in 0..3 {
+            for (d, slopes) in g.iter().enumerate() {
                 let [a, b] = [(d + 1) % 3, (d + 2) % 3];
                 let expected = [
                     (d, 0.3),
@@ -280,8 +280,8 @@ mod tests {
                     (b, 0.5 - 4. * center(b, p[b])),
                 ];
                 for (k, slope) in expected {
-                    let error = (g[d][k] - slope).abs();
-                    assert!(error < 1e-11, "{p:?} {d} {k}: {} {slope}", g[d][k]);
+                    let error = (slopes[k] - slope).abs();
+                    assert!(error < 1e-11, "{p:?} {d} {k}: {} {slope}", slopes[k]);
                 }
             }
         }
