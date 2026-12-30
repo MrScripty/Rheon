@@ -99,6 +99,11 @@ impl<'a> PatchSweep<'a> {
         Ok(sweep)
     }
 
+    /// Visits left in the budget of this interval.
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
     /// A fixed plane at `p[axis]+at` in lattice coordinates. Tangential
     /// bounds lo and hi are local to p and lie in [0,1]. Use MAC indices
     /// and at=0 for a grid face, or a cell index and its divider offset.

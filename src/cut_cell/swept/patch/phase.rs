@@ -58,18 +58,35 @@ impl Gate {
 impl PatchSweep<'_> {
     /// Mean areas [selected phase, all fluid] in m². Integrate the
     /// moving phase and the open portion at the same normalized time.
+    #[cfg(test)]
     pub(crate) fn phase(
         &mut self,
         patch: Patch,
         plane: AperturePlane,
+        cancelled: impl FnMut() -> bool,
+    ) -> Output<[f64; 2]> {
+        let mut left = self.remaining;
+        let result = self.phase_within(patch, plane, &mut left, cancelled);
+        self.remaining = left;
+        result
+    }
+
+    /// Mean areas [selected phase, all fluid] in m². Integrate the
+    /// moving phase and the open portion at the same normalized time.
+    /// Take the visits from `left`, which starts at [Self::remaining].
+    pub(crate) fn phase_within(
+        &self,
+        patch: Patch,
+        plane: AperturePlane,
+        left: &mut usize,
         mut cancelled: impl FnMut() -> bool,
     ) -> Output<[f64; 2]> {
         let mut work = Work {
-            remaining: self.remaining,
+            remaining: *left,
             cancelled: &mut cancelled,
         };
         let result = self.integrate_phase(patch, plane, &mut work);
-        self.remaining = work.remaining;
+        *left = work.remaining;
         Ok(result?)
     }
 

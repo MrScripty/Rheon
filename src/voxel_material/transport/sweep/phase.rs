@@ -13,7 +13,7 @@ use super::{
 use crate::Axis;
 use crate::voxel_material::{
     coordinate,
-    ordered::{fold, in_order},
+    ordered::{fold, in_order, in_order_by},
     roundoff,
     transport::{
         COURANT_LIMIT, Donor, PhaseDonors, donor, geometric, net_open_volume, phase, scalar,
@@ -168,7 +168,7 @@ enum Found {
     Row(Row, Outlets),
     /// A row with patches can have more outlets.
     Patched(Row, Vec<f64>),
-    /// Needs the openings, which share one work allowance.
+    /// Needs the openings, which are only prepared for such rows.
     Shared,
 }
 
@@ -209,16 +209,25 @@ impl Rows<'_, '_> {
         walls: super::Walls<'_>,
         cancel: impl FnMut() -> bool,
     ) -> Result<(), Error> {
-        let mut openings = aperture::Openings::new(self.graph, walls, self.dt);
         let mut shared = Vec::new();
-        // Both the loop and an opening may ask for a cancellation.
-        let cancel = std::cell::RefCell::new(cancel);
-        let mut poll = || (*cancel.borrow_mut())();
-        let rest = self.one_fluid_traces(next, flags, report, &mut poll)?;
+        let mut cancel = cancel;
+        let rest = self.one_fluid_traces(next, flags, report, &mut cancel)?;
+        let mut accept = |next: &mut State, flags: &mut [f64], work: &mut Work, i, row: Row| {
+            report.volume_courant = report.volume_courant.max(row.courant);
+            report.implicit_cells += usize::from(row.implicit.is_some());
+            work.mark(flags, i, row.implicit.is_some());
+            work.set(next, i, row.implicit.unwrap_or(0.));
+        };
+        let store = |next: &mut State, work: &mut Work, i, row: &Row, traces: &[f64]| {
+            let faces = self.edges(i).filter(|a| a.leaves());
+            for (a, &trace) in faces.zip(&traces[..row.len]) {
+                work.store(next, a, trace);
+            }
+        };
         in_order(
-            &mut (next, flags, work),
+            &mut (&mut *next, &mut *flags, &mut *work),
             rest.len(),
-            &mut poll,
+            &mut cancel,
             |(next, _, _), k| {
                 let i = rest[k];
                 if i >= self.graph.n || self.graph.contacts(i).next().is_some() {
@@ -258,31 +267,46 @@ impl Rows<'_, '_> {
                         row
                     }
                     Found::Patched(row, traces) => {
-                        let faces = self.edges(i).filter(|a| a.leaves());
-                        for (a, &trace) in faces.zip(&traces[..row.len]) {
-                            work.store(next, a, trace);
-                        }
+                        store(next, work, i, &row, &traces);
                         row
                     }
                     Found::Shared => {
-                        shared.clear();
-                        shared.resize(self.edges(i).count(), 0.);
-                        let opening = |face, plane| {
-                            let mut poll = || (*cancel.borrow_mut())();
-                            openings.trace(face, plane, self.graph, &mut poll)
-                        };
-                        let row = self.row(next, i, walls, &mut shared, opening)?;
-                        let faces = self.edges(i).filter(|a| a.leaves());
-                        for (a, &trace) in faces.zip(&shared[..row.len]) {
-                            work.store(next, a, trace);
-                        }
-                        row
+                        shared.push(i);
+                        return Ok(());
                     }
                 };
-                report.volume_courant = report.volume_courant.max(row.courant);
-                report.implicit_cells += usize::from(row.implicit.is_some());
-                work.mark(flags, i, row.implicit.is_some());
-                work.set(next, i, row.implicit.unwrap_or(0.));
+                accept(next, flags, work, i, row);
+                Ok(())
+            },
+        )?;
+        if shared.is_empty() {
+            return Ok(());
+        }
+        let openings = aperture::Openings::new(self.graph, walls, self.dt, &mut cancel)?;
+        // Each row may use the whole allowance. Charge the rows in order, so
+        // that the limit is reached at the same row on any number of threads.
+        let allowance = openings.allowance();
+        let mut rest = allowance;
+        in_order_by(
+            1,
+            &mut (next, flags, work),
+            shared.len(),
+            &mut cancel,
+            |(next, _, _), k| {
+                let i = shared[k];
+                let mut left = allowance;
+                let mut traces = vec![0.; self.edges(i).count()];
+                let row = self.row(next, i, walls, &mut traces, |face, plane| {
+                    openings.trace(face, plane, self.graph, &mut left)
+                })?;
+                Ok((row, traces, allowance - left))
+            },
+            |(next, flags, work), k, (row, traces, used)| {
+                rest = rest.checked_sub(used).ok_or(Error::MovingGeometry(
+                    crate::CutCellError::RasterizationLimit,
+                ))?;
+                store(next, work, shared[k], &row, &traces);
+                accept(next, flags, work, shared[k], row);
                 Ok(())
             },
         )
