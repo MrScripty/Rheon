@@ -554,7 +554,7 @@ impl Level {
             let [j, k] = [layers[1].children(row % ny), layers[2].children(row / ny)];
             let mut rows: [Option<(&[f32], usize)>; 8] = [None; 8];
             let fine = k.flat_map(|k| j.clone().map(move |j| (j, k)));
-            for (slot, (j, k)) in rows.chunks_exact_mut(2).zip(fine) {
+            for (slot, (j, k)) in rows.as_chunks_mut::<2>().0.iter_mut().zip(fine) {
                 let row = j + finer.counts[1] * k;
                 for color in 0..1 + usize::from(whole) {
                     let shift = finer.shift(color, row);
