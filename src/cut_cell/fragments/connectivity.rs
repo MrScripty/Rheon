@@ -90,6 +90,12 @@ impl Walls {
         Ok(walls)
     }
 
+    /// Whether a corner with fluid around it sees a wall. Without a wall the
+    /// box can also be all solid.
+    fn wet_corner(&self) -> bool {
+        self.visible != 0 && (0..3).any(|d| self.extent.lo[d] < self.extent.hi[d])
+    }
+
     fn connected(&self, bounds: Bounds) -> bool {
         // Every fluid point can see a common strictly exterior point.
         // This also covers uniform subcontrols with no interior wall.

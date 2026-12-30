@@ -283,8 +283,8 @@ const VOXELS: usize = 256;
 
 /// Two boxes have the fewest patches to integrate. Otherwise join small
 /// boxes into pockets. That costs far less than the harder proofs for two
-/// boxes or a search for three or four. Both often fail, as beside a slanted
-/// blade, so they come last.
+/// boxes or a search for three or four. Both hardly ever succeed where the
+/// others fail, so they come last.
 fn divide(
     sections: &[Section<'_>],
     cell: usize,
@@ -304,20 +304,19 @@ fn divide(
         result = connectivity::groups::choose(sections, cell, path);
     }
     if unresolved(&result) {
+        // Pressure and fluid pass around the edge through the next voxel.
+        // Treat both sides as one pocket instead of rejecting the step.
+        let mut outside = true;
+        for section in sections {
+            outside = outside && connectivity::meets_outside(section, inner)?;
+        }
+        if outside {
+            return Ok(Partition::whole());
+        }
         result = boxes(2, true);
     }
     if unresolved(&result) {
         result = boxes(MAX_PARTS, true);
-    }
-    if unresolved(&result) {
-        // Pressure and fluid pass around the edge through the next voxel.
-        // Treat both sides as one pocket instead of rejecting the step.
-        for section in sections {
-            if !connectivity::meets_outside(section, inner)? {
-                return result;
-            }
-        }
-        return Ok(Partition::whole());
     }
     result
 }
