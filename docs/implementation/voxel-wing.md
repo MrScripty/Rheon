@@ -25,11 +25,11 @@ are means over the last 2.4 seconds:
 
 | Angle | Voxels per chord | Drag | Friction part | Lift |
 | ---: | ---: | ---: | ---: | ---: |
-| 0° | 32 | 0.179 | 0.131 | 0 |
+| 0° | 32 | 0.176 | 0.129 | 0 |
 | 0° | Direct solution | 0.172 | 0.130 | 0 |
 | 0° | Published | 0.168 to 0.176 | | 0 |
-| 8° | 32 | 0.205 | 0.118 | 0.356 |
-| 8° | 64 | 0.197 | 0.115 | 0.360 |
+| 8° | 32 | 0.201 | 0.116 | 0.364 |
+| 8° | 64 | 0.194 | 0.113 | 0.367 |
 | 8° | Direct solution | 0.193 | 0.115 | 0.380 |
 | 8° | Published | 0.195 to 0.199 | | 0.381 to 0.396 |
 
@@ -37,9 +37,9 @@ The published values are those of three solvers for 0° and two for 8° in
 [this paper](https://arxiv.org/pdf/2007.07347), Tables III and IV. The direct
 solution comes from a [separate program](../../tools/steady_wing.py), see below.
 
-- At 64 voxels per chord the drag at 8° is 2% above the direct solution and the
-  friction agrees within 0.5%. The lift is 5% too low.
-- At 32 voxels the drag is 5% to 7% too high and the lift 6% too low.
+- At 64 voxels per chord the drag at 8° is within 1% of the direct solution and the
+  friction 2% below it. The lift is 3% too low.
+- At 32 voxels the drag is 3% to 4% too high and the lift 4% too low.
 - The lift still fell by 1% from the window before the last.
 
 Do not use the lift of a thin wing on such grids for design without a correction.
@@ -79,7 +79,10 @@ layer then covered the whole upper side, and the suction near the nose was too w
 Momentum transport next to walls was the main cause. It used the first-order donor
 speed there, because the masses of neighboring voxels differ. The
 [limited method](voxel-cylinder.md#momentum-transport) now also works beside walls
-and uses the speed of the wall. In the same stream this changed:
+and uses the speed of the wall. In the same stream this changed the values as below.
+Both columns still used the [former rule for the middle of the
+step](voxel-cylinder.md#momentum-transport), which cost another 2% of the drag and the
+lift:
 
 | Angle | Voxels per chord | Drag before | after | Lift before | after |
 | ---: | ---: | ---: | ---: | ---: | ---: |
