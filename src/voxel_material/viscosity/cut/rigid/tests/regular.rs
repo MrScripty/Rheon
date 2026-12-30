@@ -69,8 +69,9 @@ fn compare_with(state: &State, eddies: Option<&dyn Fn(usize) -> f64>) -> f64 {
         let mut out = Workspace::new(state.geometry(), 64 << 20).unwrap();
         if let Some(eddies) = eddies {
             out.enable_body_wale(0.5, 0, 64 << 20).unwrap();
-            let effective = &mut out.eddy.as_mut().unwrap().effective;
-            *effective = (0..state.geometry().cell_len()).map(eddies).collect();
+            let model = out.eddy.as_mut().unwrap();
+            model.effective = (0..state.geometry().cell_len()).map(eddies).collect();
+            model.inverse = model.effective.iter().map(|x| 1. / x).collect();
         }
         if rows {
             out.assemble_around_walls(state, &marks, &mut || false)

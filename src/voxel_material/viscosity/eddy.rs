@@ -22,6 +22,8 @@ pub(super) struct Wale {
     /// the law of the wall. Otherwise a plane channel at rest.
     pub(super) bodies: bool,
     pub(super) effective: Vec<f64>,
+    /// One over the same, around rigid bodies only.
+    pub(super) inverse: Vec<f64>,
     report: Option<ChannelEddyViscosity>,
 }
 
@@ -60,9 +62,10 @@ impl Workspace {
             check_limit(total, limit)?;
             Ok::<_, Error>(total)
         };
-        check(payload(1, 0, &self.grid)?)?;
+        check(payload(if bodies { 2 } else { 1 }, 0, &self.grid)?)?;
         let effective = allocate(self.grid.cell_len())?;
-        let bytes = capacity(std::iter::once(&effective))?;
+        let inverse = allocate(if bodies { self.grid.cell_len() } else { 0 })?;
+        let bytes = capacity([&effective, &inverse].into_iter())?;
         let total = check(bytes)?;
         self.allocated_bytes = self
             .allocated_bytes
@@ -72,6 +75,7 @@ impl Workspace {
             cw,
             bodies,
             effective,
+            inverse,
             report: None,
         });
         Ok(total)
@@ -127,10 +131,10 @@ impl Wale {
         let mut parts = [0., 0., 0_f64];
         in_blocks(
             &mut self.effective,
-            &mut vec![(); grid.cell_len()], // takes no memory
+            &mut self.inverse,
             cancelled,
             || [0., 0., 0_f64],
-            |[sum, wet, max], i, effective, ()| {
+            |[sum, wet, max], i, effective, inverse| {
                 let volume = state.wet_volume(i);
                 let phase = state.liquid_fraction[i];
                 let mu = state.materials.viscosity(phase);
@@ -147,6 +151,8 @@ impl Wale {
                     *wet += volume;
                     *max = max.max(nu);
                 }
+                // Zero without friction. Such rows take the general way.
+                *inverse = if *effective > 0. { 1. / *effective } else { 0. };
                 Ok(())
             },
             |[sum, wet, max]| {
