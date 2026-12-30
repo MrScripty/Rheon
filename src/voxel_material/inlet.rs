@@ -13,10 +13,29 @@ pub(super) struct Profile {
     axis: Axis,
     side: usize,
     values: [Vec<f64>; 3],
+    /// Liquid fraction of the fluid outside, if it differs from the opening.
+    fraction: Option<Vec<f64>>,
     pub(super) bytes: usize,
 }
 
 impl Profile {
+    /// Speeds and liquid fractions that hold for one time. Fluid may leave
+    /// through a part of the inlet, as below the trough of a wave.
+    pub(super) fn changing(
+        (axis, side): (Axis, usize),
+        values: [Vec<f64>; 3],
+        fraction: Vec<f64>,
+    ) -> Result<Self, Error> {
+        let bytes = capacity(values.iter().chain([&fraction]))?;
+        Ok(Self {
+            axis,
+            side,
+            values,
+            fraction: Some(fraction),
+            bytes,
+        })
+    }
+
     pub(super) fn new(
         field: &State,
         axis: Axis,
@@ -102,6 +121,7 @@ impl Profile {
             axis,
             side,
             values,
+            fraction: None,
             bytes,
         })
     }
@@ -121,6 +141,20 @@ impl Profile {
 }
 
 impl State {
+    /// Liquid fraction outside of a face on an open end of axis `d`, if it
+    /// differs from that of the opening.
+    pub(crate) fn fraction_outside(&self, d: usize, high: bool, p: [usize; 3]) -> Option<f64> {
+        if let Some(profile) = &self.inlet
+            && profile.axis.index() == d
+            && (profile.side == 1) == high
+            && let Some(fraction) = &profile.fraction
+        {
+            return Some(fraction[plane_index(d, p, self.grid.counts())]);
+        }
+        let outside = self.outside.as_ref()?;
+        Some(outside.at(d, high, p).0)
+    }
+
     /// Inlet with a fixed spatial velocity profile, as (axis, high side).
     pub fn profiled_inlet(&self) -> Option<(Axis, bool)> {
         self.inlet

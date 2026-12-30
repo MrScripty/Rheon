@@ -24,6 +24,7 @@ mod outside;
 mod state;
 mod step;
 mod stokes;
+mod stream;
 mod stretch;
 mod thermal;
 mod transport;
@@ -55,6 +56,7 @@ pub use step::{
     WallBlock,
 };
 pub use stokes::{CutStokesReport, CutStokesSimulation};
+pub use stream::{RegularWave, Stream, WaveSettings};
 pub use stretch::StretchedGrid;
 pub use thermal::{OpenHeat, ThermalConfig, ThermalInput, ThermalReport};
 pub(crate) use transport::BinaryDiffusion;

@@ -112,7 +112,7 @@ impl TransportWorkspace {
             gamma(64)?,
             gamma(128)?,
         ];
-        if state.outside.is_some() {
+        if state.outside.is_some() || state.stream.is_some() {
             return Err(VoxelMaterialError::UnsupportedLocalTransport);
         }
         let mut reservoir = state

@@ -220,8 +220,8 @@ pub(crate) fn donor(
         return state.open.0[d][usize::from(high)]
             .map(|f| {
                 let mut inflow = f.inflow();
-                if let Some(outside) = &state.outside {
-                    inflow.liquid_fraction = outside.at(d, high, p).0;
+                if let Some(fraction) = state.fraction_outside(d, high, p) {
+                    inflow.liquid_fraction = fraction;
                 }
                 Donor::Reservoir(inflow)
             })
