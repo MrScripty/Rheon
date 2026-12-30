@@ -1,7 +1,8 @@
 //! Momentum transport for whole rows of faces away from walls.
 //!
-//! Every value agrees in every bit with [Dual]. A piece of a row that holds
-//! anything unusual, such as an implicit neighbor, is left to it.
+//! The weights agree in every bit with [Dual], the speeds to rounding. A piece
+//! of a row that holds anything unusual, such as an implicit neighbor, is left
+//! to it.
 use super::momentum::{Dual, dual_mass_of, similar};
 use crate::voxel_material::moving_share;
 use crate::voxel_material::{
@@ -13,8 +14,6 @@ use crate::{Axis, CutCellGeometry};
 
 pub(super) const LANES: usize = 64;
 pub(super) type Lanes = [f64; LANES];
-/// Mass that marks a missing neighbor.
-const NONE: f64 = f64::NEG_INFINITY;
 
 /// Faces that are regular in both states of a step.
 pub(super) struct Regular {
@@ -92,11 +91,10 @@ struct Side {
     flows: [isize; 2],
     /// Time step with the sign that makes an inflow positive.
     dt: f64,
-    /// Offset of the neighbor and whether the ones at 2, 1 and -1 exist.
+    /// Offset of the neighbor and whether the ones at 2 and 1 exist.
     step: isize,
     beyond: bool,
     exists: bool,
-    behind: bool,
 }
 
 pub(super) struct Row<'a> {
@@ -139,7 +137,6 @@ impl<'a> Row<'a> {
                 step: if high { stride(d, b) } else { -stride(d, b) },
                 beyond: room[usize::from(high)] >= 2,
                 exists: room[usize::from(high)] >= 1,
-                behind: room[usize::from(!high)] >= 1,
             }
         });
         Self {
@@ -244,6 +241,87 @@ impl<'a> Row<'a> {
         Ok(largest)
     }
 
+    /// Links of `count` faces from `first` on to their neighbors along `b`,
+    /// or of the neighbors below them to the faces themselves. Returns false
+    /// if one needs the general way.
+    #[inline(always)]
+    fn links<const LIMITED: bool>(
+        &self,
+        (b, below): (usize, bool),
+        [first, count]: [usize; 2],
+        initial: &[f64],
+        weights: &[f64],
+        out: &mut Links,
+    ) -> bool {
+        let [low, high] = [&self.sides[2 * b], &self.sides[2 * b + 1]];
+        let step = high.step;
+        let base = (self.base[self.dual.axis.index()] + first) as isize;
+        let base = if below { base - step } else { base };
+        let flows = (if below { low } else { high }).flows;
+        let [ja, jb] = flows.map(|offset| {
+            let at = (self.base[b] + first) as isize + offset;
+            slice(&self.dual.flux.j[b], at, count)
+        });
+        let dt = self.dual.dt;
+        let sample = |values, k: isize| slice(values, base + k * step, count);
+        let ([u0, u1], [w0, w1]) = (
+            [0, 1].map(|k| sample(initial, k)),
+            [0, 1].map(|k| sample(weights, k)),
+        );
+        let (speed, mass) = (&mut out.speed[..count], &mut out.mass[..count]);
+        let mut bad = false;
+        if !LIMITED {
+            for i in 0..count {
+                let flow = (0.5 * ja[i] + 0.5 * jb[i]) * dt;
+                bad |= (w0[i] > 0.) | (w1[i] > 0.);
+                speed[i] = if flow > 0. { u0[i] } else { u1[i] };
+                mass[i] = flow;
+            }
+            return !bad;
+        }
+        let before = if below { low.beyond } else { low.exists };
+        let after = if below { high.exists } else { high.beyond };
+        // Without a value there is no slope.
+        let far = |exists: bool, k: isize| {
+            if exists {
+                (sample(initial, k), sample(weights, k))
+            } else {
+                (&MISSING[..count], &NOTHING[..count])
+            }
+        };
+        let ((um, wm), (u2, w2)) = (far(before, -1), far(after, 2));
+        let [s0, s1] = [0, 1].map(|k| sample(self.dual.shift, k));
+        for i in 0..count {
+            let flow = (0.5 * ja[i] + 0.5 * jb[i]) * dt;
+            let up = flow > 0.;
+            let pick = |a: f64, b: f64| if up { a } else { b };
+            // Differences along the flow, seen from the donor.
+            let jump = u1[i] - u0[i];
+            let ahead = if up { jump } else { -jump };
+            let behind = pick(u0[i] - um[i], u1[i] - u2[i]);
+            let sign = 1f64.copysign(ahead);
+            let (ahead, behind) = (ahead * sign, behind * sign);
+            // Comparisons with a missing value fail.
+            let limit = if ahead < behind { ahead } else { behind };
+            let limit = if limit > 0. { limit } else { 0. };
+            let slope = 0.25 * (ahead + behind);
+            let slope = if slope < limit { slope } else { limit };
+            let half = slope + sign * pick(s0[i], s1[i]);
+            let half = if half > 0. { half } else { 0. };
+            let donor = -pick(w0[i], w1[i]);
+            let left = 1. - flow.abs() / donor;
+            let most = limit * if left > 0. { left } else { 0. };
+            let half = if half < most { half } else { most };
+            speed[i] = pick(u0[i], u1[i]) + sign * half;
+            mass[i] = flow;
+            // The general way compares the densities of unequal masses.
+            let same = |w: f64| (w == 0.) | similar(-w, donor);
+            let even = same(pick(wm[i], w2[i])) & same(pick(w1[i], w0[i]));
+            bad |= (w0[i] > 0.) | (w1[i] > 0.) | ((donor != 0.) & !even);
+        }
+        !bad
+    }
+
     /// New speeds of a piece of at most [LANES] explicit controls. Returns
     /// false, possibly with wrong speeds, if it needs the general way.
     pub fn update(
@@ -253,71 +331,81 @@ impl<'a> Row<'a> {
         weights: &[f64],
         values: &mut [f64],
     ) -> bool {
+        if self.dual.limited {
+            self.update_with::<true>(first, initial, weights, values)
+        } else {
+            self.update_with::<false>(first, initial, weights, values)
+        }
+    }
+
+    fn update_with<const LIMITED: bool>(
+        &self,
+        first: usize,
+        initial: &[f64],
+        weights: &[f64],
+        values: &mut [f64],
+    ) -> bool {
         let count = values.len();
         let base = self.base[self.dual.axis.index()] + first;
-        let sample = |values, offset| load(values, base, offset, count);
-        let u = sample(initial, 0);
-        let own = sample(weights, 0).map(|w| -w);
-        let mut plain = own[..count].iter().all(|&m| m > 0.);
-        let mut delta = [0.; LANES];
-        for side in self.sides.iter().filter(|side| side.exists) {
-            let (flow, ok) = self.flow(side, first, count);
-            plain &= ok;
-            let next = sample(initial, side.step);
-            let next_mass = sample(weights, side.step).map(|w| -w);
-            // Speeds that implicit neighbors export are not known here.
-            plain &= next_mass[..count].iter().all(|&m| m >= 0.);
-            if !self.dual.limited {
+        let u = &initial[base..][..count];
+        let own = &weights[base..][..count];
+        let mut gain = [0.; LANES];
+        let mut links = Links::default();
+        // Each link along the row serves both of its faces.
+        let piece = [first, count + 1];
+        let mut plain = self.links::<LIMITED>((0, true), piece, initial, weights, &mut links);
+        for i in 0..count {
+            gain[i] = links.mass[i] * (links.speed[i] - u[i])
+                - links.mass[i + 1] * (links.speed[i + 1] - u[i]);
+        }
+        for b in [1, 2] {
+            for below in [true, false] {
+                if !self.sides[2 * b + usize::from(!below)].exists {
+                    continue;
+                }
+                let piece = [first, count];
+                plain &= self.links::<LIMITED>((b, below), piece, initial, weights, &mut links);
+                let sign = if below { 1. } else { -1. };
                 for i in 0..count {
-                    let gain = flow[i] * (next[i] - u[i]);
-                    delta[i] += if flow[i] > 0. { gain } else { 0. };
+                    gain[i] += sign * links.mass[i] * (links.speed[i] - u[i]);
                 }
-                continue;
-            }
-            let far = |exists: bool, offset: isize| {
-                if exists {
-                    let mass = sample(weights, offset).map(|w| -w);
-                    (sample(initial, offset), mass)
-                } else {
-                    ([0.; LANES], [NONE; LANES])
-                }
-            };
-            let (beyond, beyond_mass) = far(side.beyond, 2 * side.step);
-            let (behind, behind_mass) = far(side.behind, -side.step);
-            let shift = [0, side.step].map(|offset| sample(self.dual.shift, offset));
-            for i in 0..count {
-                let enters = flow[i] > 0.;
-                // Fluid leaves the donor for the receiver. The one before the
-                // donor gives the slope.
-                let pick = |a: f64, b: f64| if enters { a } else { b };
-                let donor = pick(next[i], u[i]);
-                let donor_mass = pick(next_mass[i], own[i]);
-                let ahead = pick(u[i], next[i]) - donor;
-                let ahead_mass = pick(own[i], next_mass[i]);
-                let back = donor - pick(beyond[i], behind[i]);
-                let back_mass = pick(beyond_mass[i], behind_mass[i]);
-                let limit = back.abs().min(ahead.abs());
-                let slope = (0.25 * (back + ahead).abs()).min(limit);
-                let shift = pick(shift[1][i], shift[0][i]);
-                let half = slope + if ahead > 0. { shift } else { -shift };
-                let most = limit * (1. - flow[i].abs() / donor_mass).max(0.);
-                let half = half.max(0.).min(most).copysign(ahead);
-                let sloped = (donor_mass > 0.) & (back * ahead > 0.) & (back_mass != NONE);
-                // The general way compares the densities of unequal masses.
-                let same = |m: f64| (m == 0.) | similar(m, donor_mass);
-                plain &= !sloped | (flow[i] == 0.) | (same(back_mass) & same(ahead_mass));
-                let half = if sloped { half } else { 0. };
-                let gain = flow[i] * if enters { donor + half - u[i] } else { half };
-                delta[i] += if flow[i] != 0. { gain } else { 0. };
             }
         }
+        let mut odd = false;
         for i in 0..count {
-            let speed = u[i] + delta[i] / own[i];
+            let speed = u[i] - gain[i] / own[i];
             // Smaller speeds have rules of their own.
-            plain &= (speed == 0.) | ((speed.abs() >= 1e-140) & speed.is_finite());
-            plain &= (speed != 0.) | (delta[i] == 0.) | (u[i] != 0.);
+            let size = speed.abs();
+            odd |= (speed != 0.) & !((size >= 1e-140) & (size < f64::INFINITY));
+            odd |= (speed == 0.) & (gain[i] != 0.) & (u[i] == 0.);
+            odd |= !(own[i] < 0.);
             values[i] = speed;
         }
-        plain
+        plain & !odd
     }
+}
+
+/// Speeds of a neighbor that does not exist and its mass.
+static MISSING: [f64; LANES + 1] = [f64::NAN; LANES + 1];
+static NOTHING: [f64; LANES + 1] = [0.; LANES + 1];
+
+/// Fluid in kg that passes from each face to the next one along an axis, and
+/// the speed that it carries. Both faces use the same values, so no momentum
+/// gets lost between them.
+struct Links {
+    mass: [f64; LANES + 1],
+    speed: [f64; LANES + 1],
+}
+
+impl Default for Links {
+    fn default() -> Self {
+        Self {
+            mass: NOTHING,
+            speed: NOTHING,
+        }
+    }
+}
+
+fn slice(values: &[f64], first: isize, count: usize) -> &[f64] {
+    &values[first as usize..][..count]
 }
