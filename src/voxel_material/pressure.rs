@@ -215,6 +215,15 @@ impl PressureSolver {
         }
     }
 
+    fn accepts_projected(&self) -> bool {
+        match self {
+            Self::Cpu(workspace) => workspace.accepts_projected(),
+            Self::Channel(_) => false,
+            #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+            Self::Cuda(_, backend) => backend.is_multigrid(),
+        }
+    }
+
     fn start_projected(&mut self) {
         match self {
             Self::Cpu(workspace) => workspace.start_projected(),
@@ -324,6 +333,11 @@ pub struct MaterialProjectionWorkspace {
     rhs: Vec<f64>,
     divergence: Vec<f64>,
     pressure: PressureSolver,
+    /// The flow of the next projection is already projected.
+    projected: bool,
+    /// Solves left out at rest. None solves them all the same.
+    #[cfg(test)]
+    pub(super) left_out: Option<usize>,
     pub(super) geometric_tank: bool,
     allocated_bytes: usize,
 }
@@ -338,7 +352,7 @@ impl MaterialProjectionWorkspace {
 
     /// The next projection starts from a flow that is already projected.
     pub(super) fn start_projected(&mut self) {
-        self.pressure.start_projected();
+        self.projected = self.pressure.accepts_projected();
     }
 
     /// Mean face velocity of the last sweep, until the next projection.
@@ -448,6 +462,9 @@ impl MaterialProjectionWorkspace {
             rhs,
             divergence,
             pressure,
+            projected: false,
+            #[cfg(test)]
+            left_out: Some(0),
             geometric_tank: false,
             allocated_bytes,
         })
