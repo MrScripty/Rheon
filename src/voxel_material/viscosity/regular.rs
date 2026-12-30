@@ -481,7 +481,7 @@ impl Rows<'_> {
                 let roots = below * low.gap_root[i] + above * high.gap_root[i];
                 pull[i] * a[i] * mine[i] * roots * per_mass / (b.width[i] * c.width[i])
             });
-            good &= sound(&volume) & sound(&a) & sound(&weight) & sound(&pull) & sound(&limits);
+            good &= sound(&volume) & sound(a) & sound(&weight) & sound(&pull) & sound(&limits);
             bound = lanes(|i| bound[i] + limits[i]);
             let shares = if fixed == [false; 2] { 1. } else { 2. };
             WideLink {
@@ -549,7 +549,7 @@ impl Rows<'_> {
                     let own = gap[i] * width.width_root[i];
                     pull[i] * own * (along_a + along_b) * per_mass / wc[i]
                 });
-                good &= sound(&volume) & sound(&ca) & sound(&cb) & sound(&weight);
+                good &= sound(&volume) & sound(ca) & sound(cb) & sound(&weight);
                 good &= sound(&pull) & sound(&limits);
                 bound = lanes(|i| bound[i] + limits[i]);
                 let step = |axis: usize| {
