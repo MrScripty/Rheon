@@ -73,9 +73,16 @@ of the moment about the floor that swings with the period of the waves:
 | Voxels per diameter | Radius × wave number | Height / length | Force (N) | Theory | Moment (N m) | Theory |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 8 | 0.5 | 0.03 | 20.81 | 21.90 | 6.44 | 6.78 |
+| 16 | 0.5 | 0.03 | 20.54 | 21.90 | 6.32 | 6.78 |
+| 8 | 1 | 0.03 | 7.35 | 7.76 | 2.77 | 2.95 |
 
-Both are 5% below the theory. These waves are 47 mm high, which is 1.5 voxels. The run
-with 153,680 voxels took 1601 steps and 7 minutes on four busy CPU cores.
+All of them are 5 to 7% below the theory. Finer voxels do not reduce that, so the voxels
+are not the cause. It may be the sides and the outlet of the tank, which the theory does
+not have. This is not settled yet.
+
+The waves are 47 mm high in the first case, which is 1.5 voxels. The run with 153,680
+voxels took 1601 steps and 7 minutes on four busy CPU cores. The one with 685,560 voxels
+took 14 minutes with the pressure on the GPU.
 
 ## Limits
 
