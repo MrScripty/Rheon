@@ -28,6 +28,7 @@ use crate::{
         outside::Outside,
         pressure::{FragmentProjection, coupling},
         stream::{Inlet, Stream},
+        stretch::Stretch,
         transport::{GasTag, History, Sweep},
     },
 };
@@ -456,13 +457,14 @@ impl MovingCutTank {
         )
     }
 
-    /// As [Self::new_with_crossing_bodies] on a grid whose voxels grow towards
-    /// the outer walls. The bodies must stay in its core, three voxels away
-    /// from the wider ones. Along an axis with a crossed wall the core must
-    /// reach that wall.
+    /// As [Self::new_with_crossing_bodies] on a grid whose layers differ in
+    /// width. Bodies at rest may lie anywhere. Moving and free bodies must stay
+    /// in the core of the grid, three voxels away from wider ones. Along an
+    /// axis with a crossed wall the core must then reach that wall.
     ///
     /// `initial` holds one fraction per voxel. [Self::state] describes the
-    /// lattice, so take positions and volumes from [StretchedGrid]. The
+    /// lattice, so take positions and volumes from [StretchedGrid]. This also
+    /// holds for the volume and the surface of a body outside of the core. The
     /// positions in the callback of [Self::initialize_body_velocities] are
     /// indices and hold as they are. Gas labels and friction on the GPU are not
     /// available. All other features and limits are the same.
@@ -475,6 +477,17 @@ impl MovingCutTank {
         backend: PressureBackend,
         bodies: CrossingBodies<'_>,
     ) -> Result<Self, Error> {
+        let stretch = grid.stretch();
+        let images = bodies
+            .meshes
+            .iter()
+            .map(|mesh| stretch.image(grid.lattice(), mesh))
+            .collect::<Result<Vec<_>, _>>()?;
+        let images = images
+            .iter()
+            .zip(bodies.meshes)
+            .map(|(image, mesh)| image.as_ref().unwrap_or(mesh))
+            .collect::<Vec<_>>();
         let mut tank = Self::new_with_crossing_bodies(
             grid.lattice().clone(),
             materials,
@@ -482,19 +495,12 @@ impl MovingCutTank {
             config,
             physics,
             backend,
-            bodies,
+            CrossingBodies {
+                meshes: &images,
+                crossed: bodies.crossed,
+            },
         )?;
-        let stretch = grid.stretch();
         let sim = &mut tank.sim;
-        let cut = sim
-            .state
-            .cut_cell_geometry()
-            .ok_or(Error::GeometryMismatch)?;
-        if !stretch.holds(cut) {
-            return Err(Error::MovingGeometry(
-                crate::CutCellError::ExteriorClearance,
-            ));
-        }
         let before = sim.projection.allocated_bytes();
         let limit = config.memory_limit - (sim.allocated_bytes - before);
         sim.projection
@@ -956,7 +962,9 @@ impl MovingCutTank {
         let limit = sim.config.memory_limit;
         let next =
             next_pose(&start, wall, dt, limit - used).map_err(|err| aggregate(err, used, limit))?;
-        if sim.state.stretch.as_ref().is_some_and(|s| !s.holds(&next)) {
+        let moves = |id: usize| !walls[id].is_still() || free.iter().any(|body| body.id == id);
+        let held = |s: &Arc<Stretch>| s.holds(&start, moves) && s.holds(&next, moves);
+        if !sim.state.stretch.as_ref().is_none_or(held) {
             return Err(Error::MovingGeometry(
                 crate::CutCellError::ExteriorClearance,
             ));
@@ -1194,8 +1202,7 @@ fn attempt(
         sweep_pressure_work_j =
             checked(sweep_pressure_work_j + data.work_correction(&pressure, sweep.pressure)?)?;
         let flows = carried.as_ref().map_or(&patches, |c| &c.patches);
-        data.next
-            .store_relative_velocity(sim.state.geometry(), flows, dt)?;
+        data.next.store_relative_velocity(&sim.state, flows, dt)?;
     }
     let mut sweep_loads = if let Some(carried) = &mut carried {
         std::mem::take(&mut carried.loads)

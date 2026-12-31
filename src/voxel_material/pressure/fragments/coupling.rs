@@ -23,7 +23,10 @@ use crate::cut_cell::fragments::FragmentGeometry;
 ))]
 use crate::operator::LowRank;
 use crate::operator::{OperatorError, PressureElimination};
-use crate::voxel_material::{RigidWallVelocity, VoxelMaterialState as State};
+use crate::voxel_material::{
+    RigidWallVelocity, VoxelMaterialState as State,
+    stretch::{Stretch, real_wall},
+};
 use crate::{CutCellGeometry, CutCellWall};
 
 /// Linear velocity followed by angular velocity about the pivot.
@@ -449,15 +452,12 @@ pub(in crate::voxel_material) fn hydrostatic_defect(
     let mut total = [0.; 6];
     // The first moment of a linear head about the patch centroid also
     // turns the body. Split patches carry no second moments, so omit it.
-    let mut add = |cell: usize,
-                   x: [f64; 3],
-                   area: [f64; 3],
-                   rho: f64,
-                   spread: Option<[[f64; 3]; 3]>|
-     -> Result<(), Error> {
-        let center = grid
-            .cell_position(crate::voxel_material::coordinate(grid, cell))
-            .ok_or(Error::GeometryMismatch)?;
+    let mut add = |wall: &CutCellWall, rho: f64, spread: bool| -> Result<(), Error> {
+        let wall = state.real_wall(wall);
+        let (x, area) = (wall.centroid_m, wall.area_vector_m2);
+        let spread = spread.then(|| wall.covariance_m2());
+        let p = crate::voxel_material::coordinate(grid, wall.cell);
+        let center = [0, 1, 2].map(|d| state.middle_m(d, p[d]));
         let head = sum((0..3).map(|d| gravity[d] * (x[d] - center[d])))?;
         let g = column(x, area, pivot)?;
         for (t, g) in total.iter_mut().zip(g) {
@@ -479,13 +479,7 @@ pub(in crate::voxel_material) fn hydrostatic_defect(
     for (i, wall) in cut.walls().iter().enumerate() {
         if cut.wall_body(i) == Some(id) && split(wall.cell).is_none() {
             let rho = state.density(wall.cell).ok_or(Error::GeometryMismatch)?;
-            add(
-                wall.cell,
-                wall.centroid_m,
-                wall.area_vector_m2,
-                rho,
-                Some(wall.covariance_m2()),
-            )?;
+            add(wall, rho, true)?;
         }
     }
     for (parts, wall) in fragments
@@ -497,7 +491,7 @@ pub(in crate::voxel_material) fn hydrostatic_defect(
             && cut.cell_body(owner.cell) == Some(id)
         {
             let rho = state.materials().density(parts.fractions[i][owner.part]);
-            add(owner.cell, wall.centroid_m, wall.area_vector_m2, rho, None)?;
+            add(&wall.shear_point(), rho, false)?;
         }
     }
     Ok(total)
@@ -507,12 +501,15 @@ pub(in crate::voxel_material) fn hydrostatic_defect(
 /// holds the pressures of separately resolved pockets.
 pub(in crate::voxel_material) fn pressure_loads(
     cut: &CutCellGeometry,
+    stretch: Option<&Stretch>,
     pressure: &[f64],
     parts: Option<(&FragmentGeometry, &[Parts])>,
     walls: &[RigidWallVelocity],
 ) -> Result<Vec<Motion>, Error> {
     let mut total = vec![[0.; 6]; walls.len()];
-    let mut add = |id: Option<usize>, x, area, p: f64| -> Result<(), Error> {
+    let mut add = |id: Option<usize>, wall: &CutCellWall, p: f64| -> Result<(), Error> {
+        let wall = real_wall(cut.geometry(), stretch, wall);
+        let (x, area) = (wall.centroid_m, wall.area_vector_m2);
         let id = id.filter(|&id| id < walls.len());
         let id = id.ok_or(Error::InvalidSolidMotion)?;
         let g = column(x, area, walls[id].pivot_m)?;
@@ -528,7 +525,7 @@ pub(in crate::voxel_material) fn pressure_loads(
     for (i, wall) in cut.walls().iter().enumerate() {
         if split(wall.cell).is_none() {
             let p = pressure[wall.cell];
-            add(cut.wall_body(i), wall.centroid_m, wall.area_vector_m2, p)?;
+            add(cut.wall_body(i), wall, p)?;
         }
     }
     if let Some((geometry, pressure)) = parts {
@@ -537,7 +534,7 @@ pub(in crate::voxel_material) fn pressure_loads(
             if let Some(i) = split(owner.cell) {
                 let body = cut.cell_body(owner.cell);
                 let p = pressure[i][owner.part];
-                add(body, wall.centroid_m, wall.area_vector_m2, p)?;
+                add(body, &wall.shear_point(), p)?;
             }
         }
     }

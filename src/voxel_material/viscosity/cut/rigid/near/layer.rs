@@ -10,7 +10,7 @@
 //! force along the wall opposes this mean speed, so it only takes energy.
 use super::super::super::super::upper;
 use super::super::Workspace;
-use super::{Axis, Error, Near, Point, TASK, dot, wall_law};
+use super::{Axis, Error, Near, Point, TASK, coordinate, dot, wall_law};
 use crate::voxel_material::{carried_mass, checked, finite, finite_product};
 
 /// Distance of the speeds from the wall in voxels.
@@ -65,8 +65,7 @@ impl Near<'_> {
     /// The layer on a patch, unless the profile is linear there.
     fn turbulent(&self, patch: usize) -> Result<Option<Layer>, Error> {
         let data = &self.patches[patch];
-        let grid = self.state.geometry();
-        let h = grid.spacing();
+        let h = self.edges_m(coordinate(self.state.geometry(), data.wall.cell));
         let materials = self.state.materials;
         let mu = materials.viscosity(data.fraction);
         if mu == 0. {
@@ -131,7 +130,10 @@ impl Near<'_> {
         let (n, h, origin) = (grid.counts(), grid.spacing(), grid.origin());
         let periodic = self.state.periodic;
         let middle: Point = std::array::from_fn(|j| if j == d { 0. } else { 0.5 });
-        let place: Point = std::array::from_fn(|j| (point[j] - origin[j]) / h[j] - middle[j]);
+        let place: Point = match &self.state.stretch {
+            None => std::array::from_fn(|j| (point[j] - origin[j]) / h[j] - middle[j]),
+            Some(stretch) => std::array::from_fn(|j| stretch.place(j, point[j], j != d)),
+        };
         let mut sum = 0.;
         'corners: for corner in 0..8 {
             let mut part = 1.;
@@ -164,7 +166,7 @@ impl Near<'_> {
             let (first, faces) = &self.faces[d];
             let position: Point = match faces.binary_search(&index) {
                 Ok(i) => self.sites[first + i].position,
-                Err(_) => std::array::from_fn(|j| origin[j] + h[j] * (p[j] as f64 + middle[j])),
+                Err(_) => self.state.face_middle_m(axis, p),
             };
             let position = std::array::from_fn(|j| position[j] + shift[j]);
             let offset = std::array::from_fn(|j| position[j] - center[j]);

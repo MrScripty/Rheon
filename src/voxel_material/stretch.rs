@@ -1,13 +1,14 @@
-//! Voxels that grow towards the outer walls of a tank.
+//! Layers of voxels with different widths.
 //!
-//! A core of equal voxels holds the bodies. Outside of it every layer is
-//! wider than the last one by a constant ratio. The cut geometry only knows a
-//! lattice of equal voxels that agrees with the world inside the core. All
-//! other voxels are free of solids, so their real sizes enter as factors on
-//! volumes, areas and distances. Every factor is one in the core.
+//! The cut geometry only knows a lattice of equal voxels. It agrees with the
+//! world in the core, where moving bodies stay. Everywhere else each voxel is
+//! a box that the lattice shows with another width along each axis. Such a map
+//! keeps every share of a volume or an area, also in voxels that a fixed body
+//! cuts. The real sizes enter as factors on volumes, areas and distances. The
+//! core has the narrowest layers, so no factor is below one.
 use super::{VoxelMaterialError as Error, VoxelMaterialState as State};
-use crate::{Axis, CutCellGeometry, GridGeometry};
-use std::sync::Arc;
+use crate::{Axis, CollisionMesh, CutCellGeometry, CutCellWall, GridGeometry, MeshPolicy};
+use std::{collections::HashMap, sync::Arc};
 
 type Point = [f64; 3];
 type Cell = [usize; 3];
@@ -18,6 +19,9 @@ const CLEARANCE: f64 = 3.;
 const MAX_GROWTH: f64 = 1.5;
 /// Longest edge of a voxel in the core over the shortest one.
 const MAX_RATIO: f64 = 8. * (1. + 1e-9);
+
+/// Vertices closer to a layer plane than this share of a layer move onto it.
+const SNAP: f64 = 1e-6;
 
 /// Factors on the sizes of the lattice.
 #[derive(Debug, PartialEq)]
@@ -135,6 +139,62 @@ impl StretchedGrid {
             GridGeometry::new(counts, spacing_m, origin).map_err(|_| Error::InvalidSettings)?;
         Ok(Self {
             stretch: Arc::new(Stretch::new(&lattice, width, range)),
+            lattice,
+        })
+    }
+
+    /// Layers between the given planes across X, Y and Z, in m and in rising
+    /// order. Fixed bodies may lie anywhere, so the layers can be narrow at the
+    /// nose and the tail of a wing or at the crest of a dam and wider between
+    /// them. Neighbors may differ by up to a factor of 1.5.
+    ///
+    /// The core holds the narrowest layers. If an axis has several groups of
+    /// them, it is the longest one. Moving bodies must stay in the core.
+    pub fn from_planes(planes_m: [&[f64]; 3]) -> Result<Self, Error> {
+        let mut width: [Vec<f64>; 3] = Default::default();
+        let mut core = [[0; 2]; 3];
+        let mut spacing = [0.; 3];
+        let mut origin = [0.; 3];
+        for d in 0..3 {
+            let size = |w: &[f64]| w[1] - w[0];
+            let sizes = planes_m[d].windows(2).map(size).collect::<Vec<_>>();
+            let h = sizes.iter().copied().fold(f64::INFINITY, f64::min);
+            let sound = planes_m[d].iter().all(|x| x.is_finite()) && h.is_normal() && h > 0.;
+            if !sound {
+                return Err(Error::InvalidSettings);
+            }
+            // Equal layers differ by the rounding of their planes.
+            let widths = sizes
+                .iter()
+                .map(|w| if *w <= h * (1. + 1e-6) { 1. } else { w / h })
+                .collect::<Vec<_>>();
+            if widths.windows(2).any(|w| {
+                let ratio = w[1] / w[0];
+                !(1. / MAX_GROWTH - 1e-9..=MAX_GROWTH + 1e-9).contains(&ratio)
+            }) {
+                return Err(Error::InvalidSettings);
+            }
+            let mut first = 0;
+            for same in widths.chunk_by(|a, b| a == b) {
+                if same[0] == 1. && same.len() > core[d][1] - core[d][0] {
+                    core[d] = [first, first + same.len()];
+                }
+                first += same.len();
+            }
+            let [first, end] = core[d];
+            spacing[d] = (planes_m[d][end] - planes_m[d][first]) / (end - first) as f64;
+            origin[d] = planes_m[d][first] - first as f64 * spacing[d];
+            width[d] = widths;
+        }
+        let largest = spacing.into_iter().fold(0., f64::max);
+        if spacing.iter().any(|h| largest > MAX_RATIO * h) {
+            return Err(Error::InvalidSettings);
+        }
+        let counts = [0, 1, 2].map(|d| width[d].len() as u64);
+        let lattice =
+            GridGeometry::new(counts, spacing, origin).map_err(|_| Error::InvalidSettings)?;
+        Ok(Self {
+            stretch: Arc::new(Stretch::new(&lattice, width, core)),
             lattice,
         })
     }
@@ -294,6 +354,108 @@ impl Stretch {
         sum(0) * sum(1) * sum(2)
     }
 
+    /// Where the lattice shows a coordinate.
+    fn shown(&self, grid: &GridGeometry, d: usize, x: f64) -> f64 {
+        let planes = &self.planes[d];
+        let n = self.width[d].len();
+        let i = planes.partition_point(|p| *p <= x).clamp(1, n) - 1;
+        let [first, end] = self.core[d];
+        if (first..end).contains(&i) {
+            return x;
+        }
+        let low = grid.origin()[d] + i as f64 * grid.spacing()[d];
+        let high = grid.origin()[d] + (i + 1) as f64 * grid.spacing()[d];
+        if x == planes[i + 1] {
+            return high;
+        }
+        low + (x - planes[i]) / self.width[d][i]
+    }
+
+    /// Real coordinate of a point that the lattice shows in or on layer `i`.
+    pub fn real(&self, grid: &GridGeometry, d: usize, i: usize, x: f64) -> f64 {
+        let [first, end] = self.core[d];
+        if (first..end).contains(&i) {
+            return x;
+        }
+        let low = grid.origin()[d] + i as f64 * grid.spacing()[d];
+        self.planes[d][i] + (x - low) * self.width[d][i]
+    }
+
+    /// Index of a coordinate among the planes of an axis or among the middles
+    /// of its layers, with the share of the way to the next one.
+    pub fn place(&self, d: usize, x: f64, middles: bool) -> f64 {
+        let at = |i: usize| {
+            if middles {
+                self.middle(d, i)
+            } else {
+                self.planes[d][i]
+            }
+        };
+        let last = self.width[d].len() - usize::from(middles);
+        if last == 0 {
+            return 0.;
+        }
+        // Beyond the ends the next distance goes on.
+        let mut low = 0;
+        let mut high = last;
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if at(mid) <= x {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        low as f64 + (x - at(low)) / (at(high) - at(low))
+    }
+
+    /// The image of a surface in the lattice. A layer plane where the width
+    /// changes bends it, so its triangles are divided there. Triangles with a
+    /// common edge divide it at the same points, and a closed surface stays
+    /// closed. None if the lattice shows the surface as it is.
+    pub fn image(
+        &self,
+        grid: &GridGeometry,
+        mesh: &CollisionMesh,
+    ) -> Result<Option<CollisionMesh>, Error> {
+        let (low, high): (Point, Point) = mesh.bounds();
+        let inside = |d: usize| {
+            let [first, end] = self.core[d];
+            let planes = &self.planes[d];
+            // Beyond an end the image goes on with the width of the last layer.
+            (first == 0 || low[d] >= planes[first])
+                && (end + 1 == planes.len() || high[d] <= planes[end])
+        };
+        if (0..3).all(inside) {
+            return Ok(None);
+        }
+        let mut vertices = mesh.vertices().to_vec();
+        let mut triangles = mesh.triangles().to_vec();
+        for d in 0..3 {
+            let (planes, width) = (&self.planes[d], &self.width[d]);
+            for v in &mut vertices {
+                let i = planes.partition_point(|p| *p <= v[d]).clamp(1, width.len()) - 1;
+                let near = SNAP * (planes[i + 1] - planes[i]);
+                if let Some(p) = planes[i..i + 2].iter().find(|p| (*p - v[d]).abs() < near) {
+                    v[d] = *p;
+                }
+            }
+            let bends = (1..width.len()).filter(|&i| (width[i] / width[i - 1] - 1.).abs() > 1e-9);
+            for plane in bends.map(|i| planes[i]) {
+                if plane > low[d] && plane < high[d] {
+                    divide(&mut vertices, &mut triangles, d, plane);
+                }
+            }
+        }
+        for v in &mut vertices {
+            *v = std::array::from_fn(|d| self.shown(grid, d, v[d]));
+        }
+        let image = CollisionMesh::new(vertices, triangles, MeshPolicy::TwoSidedSurface);
+        image
+            .map(Some)
+            .map_err(|_| Error::MovingGeometry(crate::CutCellError::InsufficientPrecision))
+    }
+
     pub fn in_core(&self, p: Cell) -> bool {
         (0..3).all(|d| (self.core[d][0]..self.core[d][1]).contains(&p[d]))
     }
@@ -317,10 +479,10 @@ impl Stretch {
         Some(([0, 1, 2].map(|d| normal[d] * self.width[d][p[d]]), shifted))
     }
 
-    /// Whether every solid keeps its distance to wider voxels.
-    pub fn holds(&self, cut: &CutCellGeometry) -> bool {
+    /// Whether every moving solid keeps its distance to wider voxels.
+    pub fn holds(&self, cut: &CutCellGeometry, moves: impl Fn(usize) -> bool) -> bool {
         let grid = cut.geometry();
-        (0..cut.body_count()).all(|id| {
+        (0..cut.body_count()).filter(|&id| moves(id)).all(|id| {
             cut.body_source(id).is_some_and(|mesh| {
                 let (low, high): (Point, Point) = mesh.bounds();
                 (0..3).all(|d| {
@@ -335,7 +497,56 @@ impl Stretch {
     }
 }
 
+/// Divide all triangles along a plane across `d`.
+fn divide(vertices: &mut Vec<Point>, triangles: &mut Vec<[usize; 3]>, d: usize, plane: f64) {
+    let mut cuts = HashMap::new();
+    for t in 0..triangles.len() {
+        let corners = triangles[t];
+        let side = corners.map(|v| vertices[v][d].total_cmp(&plane) as i8);
+        if !(side.contains(&1) && side.contains(&-1)) {
+            continue;
+        }
+        let mut cut = |a: usize, b: usize| {
+            let (a, b) = (a.min(b), a.max(b));
+            *cuts.entry((a, b)).or_insert_with(|| {
+                let [p, q] = [vertices[a], vertices[b]];
+                let share = (plane - p[d]) / (q[d] - p[d]);
+                let mut middle = std::array::from_fn(|j| p[j] + share * (q[j] - p[j]));
+                middle[d] = plane;
+                vertices.push(middle);
+                vertices.len() - 1
+            })
+        };
+        if let Some(on) = side.iter().position(|s| *s == 0) {
+            // Through one corner.
+            let [a, b, c] = [0, 1, 2].map(|i| corners[(on + i) % 3]);
+            let m = cut(b, c);
+            triangles[t] = [a, b, m];
+            triangles.push([a, m, c]);
+        } else {
+            // One corner lies alone on its side.
+            let sum = side.iter().sum::<i8>();
+            let alone = side.iter().position(|s| *s == -sum).unwrap_or(0);
+            let [a, b, c] = [0, 1, 2].map(|i| corners[(alone + i) % 3]);
+            let [m, n] = [cut(a, b), cut(a, c)];
+            triangles[t] = [a, m, n];
+            triangles.push([m, b, c]);
+            triangles.push([m, c, n]);
+        }
+    }
+}
+
 impl State {
+    /// Width of a layer in units of the lattice.
+    pub(crate) fn width(&self, d: usize, i: usize) -> f64 {
+        self.stretch.as_ref().map_or(1., |s| s.width(d, i))
+    }
+
+    /// A wall patch with its real place and size.
+    pub(crate) fn real_wall(&self, wall: &CutCellWall) -> CutCellWall {
+        real_wall(&self.grid, self.stretch.as_deref(), wall)
+    }
+
     /// Volume of a voxel in units of the lattice.
     pub(crate) fn size(&self, p: Cell) -> f64 {
         self.stretch.as_ref().map_or(1., |s| s.size(p))
@@ -433,6 +644,22 @@ impl State {
     }
 }
 
+/// See [State::real_wall].
+pub(crate) fn real_wall(
+    grid: &GridGeometry,
+    stretch: Option<&Stretch>,
+    wall: &CutCellWall,
+) -> CutCellWall {
+    let p = super::coordinate(grid, wall.cell);
+    match stretch {
+        Some(s) if !s.in_core(p) => {
+            let center = [0, 1, 2].map(|d| s.real(grid, d, p[d], wall.centroid_m[d]));
+            wall.widened(center, [0, 1, 2].map(|d| s.width(d, p[d])))
+        }
+        _ => *wall,
+    }
+}
+
 /// Widths that grow in the given number of layers at each end.
 #[cfg(test)]
 pub(crate) fn sample(lattice: &GridGeometry, wide: [[usize; 2]; 3]) -> Arc<Stretch> {
@@ -489,6 +716,119 @@ mod tests {
                 assert_eq!(grid.planes_m(Axis::X)[p[0]], face);
             }
         }
+    }
+
+    #[test]
+    fn a_body_in_uneven_layers_keeps_its_volume_and_its_surface() {
+        // Narrow layers around 0.4 and 1.3 on X, and in the middle of Y and Z.
+        let planes = |narrow: &[f64]| {
+            let mut planes = vec![0.];
+            while *planes.last().unwrap() < 2. {
+                let x = *planes.last().unwrap();
+                let from = narrow.iter().map(|n| (x - n).abs()).fold(2., f64::min);
+                planes.push(x + (0.05_f64).max(0.2 * from));
+            }
+            planes
+        };
+        let [x, y] = [planes(&[0.4, 1.3]), planes(&[0.9])];
+        let grid = StretchedGrid::from_planes([&x, &y, &y]).unwrap();
+        for (given, axis) in [(&x, Axis::X), (&y, Axis::Y)] {
+            for (a, b) in given.iter().zip(grid.planes_m(axis)) {
+                assert!((a - b).abs() < 1e-12, "{a} {b}");
+            }
+        }
+        // A tilted box with a wedge on one side.
+        let vertices = [
+            [-0.6, -0.3],
+            [0.5, -0.3],
+            [0.75, 0.],
+            [0.5, 0.3],
+            [-0.6, 0.3],
+        ];
+        let (sin, cos) = 0.3_f64.sin_cos();
+        let vertices = [-0.4, 0.45]
+            .iter()
+            .flat_map(|&z| {
+                vertices.map(|[x, y]| [0.95 + cos * x - sin * y, 0.93 + sin * x + cos * y, 0.9 + z])
+            })
+            .collect::<Vec<_>>();
+        let mut faces = Vec::new();
+        for i in 1..4 {
+            faces.extend([[0, i + 1, i], [5, 5 + i, 6 + i]]);
+        }
+        for i in 0..5 {
+            let j = (i + 1) % 5;
+            faces.extend([[i, j, 5 + j], [i, 5 + j, 5 + i]]);
+        }
+        let mesh = CollisionMesh::new(vertices, faces, MeshPolicy::ConvexSolid).unwrap();
+        let image = grid.stretch.image(grid.lattice(), &mesh).unwrap().unwrap();
+        assert!(image.triangles().len() > 5 * mesh.triangles().len());
+        let cut = CutCellGeometry::from_fragmented_bodies(
+            grid.lattice(),
+            &[&image],
+            Default::default(),
+            1 << 30,
+        )
+        .unwrap();
+        let section = 1.1 * 0.6 + 0.5 * 0.6 * 0.25;
+        let full = grid.lattice().cell_volume();
+        let solid = (0..grid.cell_len()).map(|i| {
+            let p = super::super::coordinate(grid.lattice(), i);
+            (full - cut.fluid_volumes()[i]) * grid.stretch.size(p)
+        });
+        let solid = solid.sum::<f64>();
+        assert!((solid - 0.85 * section).abs() < 1e-9, "{solid}");
+        // Every patch lies in the plane of a side of the real body.
+        let mut sum = [0.; 3];
+        let mut area = 0.;
+        let mut volume = 0.;
+        for wall in cut.walls() {
+            let wall = real_wall(grid.lattice(), Some(&grid.stretch), wall);
+            let [a, x] = [wall.area_vector_m2, wall.centroid_m];
+            let size = a[0].hypot(a[1]).hypot(a[2]);
+            let near = mesh.triangles().iter().any(|t| {
+                let [p, q, r] = t.map(|v| mesh.vertices()[v]);
+                let [u, v] = [q, r].map(|q| [0, 1, 2].map(|d| q[d] - p[d]));
+                let n = [0, 1, 2].map(|d| {
+                    let (e, f) = ((d + 1) % 3, (d + 2) % 3);
+                    u[e] * v[f] - u[f] * v[e]
+                });
+                let length = n[0].hypot(n[1]).hypot(n[2]);
+                let dot = |w: [f64; 3]| (0..3).map(|d| n[d] * w[d]).sum::<f64>() / length;
+                dot([0, 1, 2].map(|d| x[d] - p[d])).abs() < 1e-7
+                    && (dot(a).abs() / size - 1.).abs() < 1e-7
+            });
+            assert!(near, "{wall:?}");
+            for d in 0..3 {
+                sum[d] += a[d];
+                volume += a[d] * x[d] / 3.;
+            }
+            area += size;
+        }
+        assert!(sum.iter().all(|s| s.abs() < 1e-9), "{sum:?}");
+        assert!((volume - solid).abs() < 1e-9, "{volume}");
+        let around = 1.1 + 0.6 + 1.1 + 2. * 0.25_f64.hypot(0.3);
+        let expected = 2. * section + 0.85 * around;
+        assert!((area - expected).abs() < 1e-8, "{area} {expected}");
+    }
+
+    #[test]
+    fn unusable_planes_are_rejected() {
+        let good = [0., 1., 2., 3.2];
+        for bad in [
+            &[0.][..],
+            &[0., 1., 1.],
+            &[0., 1., 0.5],
+            &[0., 1., 2.6],
+            &[0., f64::NAN, 2.],
+            &[0., 0.1, 0.2],
+        ] {
+            assert!(
+                StretchedGrid::from_planes([&good, bad, &good]).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(StretchedGrid::from_planes([&good; 3]).is_ok());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The sparse part of the interval graph. IDs below N address real
 //! Cartesian cells. Each partitioned cell has MAX_PARTS consecutive
 //! slots. A Cartesian row with child controls is only a view.
-use super::{Axis, Error, MovingTransportReport, State, checked, roundoff};
+use super::{Axis, Error, MovingTransportReport, State, checked, coordinate, roundoff};
 use crate::{
     cut_cell::{
         MAX_PARTS,
@@ -207,13 +207,23 @@ impl<'a> Graph<'a> {
         Ok(())
     }
 
+    /// Voxel of a node.
+    pub fn cell(&self, node: usize) -> usize {
+        match &self.parts {
+            Some(parts) if node >= self.n => {
+                parts.old.geometry.cells()[(node - self.n) / MAX_PARTS].cell
+            }
+            _ => node,
+        }
+    }
+
     // First close the short fragment branches toward the unsplit bulk.
     // Prefer a large, direct opening. The remaining BFS cannot disturb a
     // subface. No roundoff correction ever crosses solid or a closed link.
     pub fn close(
         &mut self,
         dt: f64,
-        cell_volume: f64,
+        state: &State,
         budget: &mut Budget,
         report: &mut MovingTransportReport,
     ) -> Result<()> {
@@ -232,12 +242,14 @@ impl<'a> Graph<'a> {
                 old[j / MAX_PARTS].volume_m3[j % MAX_PARTS],
                 end[j / MAX_PARTS].volume_m3[j % MAX_PARTS],
             );
-            node.volume = a + b;
+            // The flows are real, and so must the volumes be.
+            let size = state.size(coordinate(state.geometry(), old[j / MAX_PARTS].cell));
+            node.volume = size * (a + b);
             if node.volume == 0. {
                 continue;
             }
             active += 1;
-            node.imbalance = checked((b - a) / dt)?;
+            node.imbalance = checked(size * (b - a) / dt)?;
             for (_, p, high) in self.contacts(self.n + j) {
                 node.imbalance = checked(node.imbalance + if high { p.rate } else { -p.rate })?;
             }
@@ -267,8 +279,8 @@ impl<'a> Graph<'a> {
                 return Err(Error::DisconnectedFluid);
             }
         }
-        let cap =
-            nodes.iter().map(|r| r.imbalance.abs()).sum::<f64>() + roundoff(64, cell_volume / dt)?;
+        let cap = nodes.iter().map(|r| r.imbalance.abs()).sum::<f64>()
+            + roundoff(64, state.geometry().cell_volume() / dt)?;
         for &j in order[..found].iter().rev() {
             let node = nodes[j];
             let edge = &mut self.panels[node.parent.ok_or(Error::DisconnectedFluid)?];
@@ -297,8 +309,10 @@ impl<'a> Graph<'a> {
             }
         }
         for j in 0..count {
-            let change = end[j / MAX_PARTS].volume_m3[j % MAX_PARTS]
-                - old[j / MAX_PARTS].volume_m3[j % MAX_PARTS];
+            let size = state.size(coordinate(state.geometry(), old[j / MAX_PARTS].cell));
+            let change = size
+                * (end[j / MAX_PARTS].volume_m3[j % MAX_PARTS]
+                    - old[j / MAX_PARTS].volume_m3[j % MAX_PARTS]);
             let mut out = 0.;
             let mut scale = nodes[j].volume;
             for (_, p, high) in self.contacts(self.n + j) {

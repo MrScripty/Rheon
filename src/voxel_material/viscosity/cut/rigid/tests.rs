@@ -1,7 +1,7 @@
 use super::*;
 use crate::solid_mask::OccupiedSolid;
-use crate::voxel_material::RigidWallVelocity;
 use crate::voxel_material::{ForceTorque, Inflow, MaterialPair, MaterialProperties, OpenFace};
+use crate::voxel_material::{RigidWallVelocity, stretch};
 use crate::{CollisionMesh, GridGeometry, MeshPolicy};
 
 mod bore;
@@ -373,7 +373,13 @@ const M: usize = 10;
 
 /// Block turned about two axes.
 fn slanted() -> State {
+    slanted_in(false)
+}
+
+/// The same box, also in layers whose widths differ.
+fn slanted_in(layers: bool) -> State {
     let grid = GridGeometry::new([M as u64; 3], [H, 0.75 * H, 1.25 * H], [0.; 3]).unwrap();
+    let stretch = layers.then(|| stretch::sample(&grid, [[4, 3], [2, 5], [5, 4]]));
     let mesh = cuboid([-0.22, -0.2, -0.3], [0.23, 0.21, 0.3]);
     let turn = |[x, y, z]: [f64; 3]| {
         let (s, c) = 0.4_f64.sin_cos();
@@ -386,11 +392,15 @@ fn slanted() -> State {
         MeshPolicy::ConvexSolid,
     )
     .unwrap();
+    let image = stretch
+        .as_ref()
+        .and_then(|s| s.image(&grid, &mesh).unwrap());
+    let mesh = image.as_ref().unwrap_or(&mesh);
     let cut =
-        CutCellGeometry::from_fragmented_shell(&grid, &mesh, Default::default(), LIMIT).unwrap();
-    assert!(cut.has_split_cells());
+        CutCellGeometry::from_fragmented_shell(&grid, mesh, Default::default(), LIMIT).unwrap();
+    assert!(layers || cut.has_split_cells());
     let material = MaterialProperties::new(RHO, MU).unwrap();
-    State::new_with_solid(
+    let mut state = State::new_with_solid(
         grid,
         MaterialPair::new(material, material),
         &[1.; M * M * M],
@@ -398,7 +408,9 @@ fn slanted() -> State {
         Some(OccupiedSolid::Cut(cut)),
         LIMIT,
     )
-    .unwrap()
+    .unwrap();
+    state.stretch = stretch;
+    state
 }
 
 #[test]
@@ -476,14 +488,19 @@ fn a_slanted_body_and_its_fluid_exchange_momentum_and_power_exactly() {
 
 #[test]
 fn a_linear_profile_gives_the_exact_shear_on_a_slanted_wall() {
-    let state = slanted();
-    let marks = Marks::new(state.cut_cell_geometry().unwrap()).unwrap();
-    let wall = RigidWallVelocity {
-        translation_m_s: [0.25, 0.1, -0.3],
-        ..REST
-    };
-    let count = super::near::tests::check_linear_profile(&state, &mut slanted(), &marks, wall);
-    assert!(count >= 5, "{count}");
+    for layers in [false, true] {
+        let state = slanted_in(layers);
+        let marks = Marks::new(state.cut_cell_geometry().unwrap()).unwrap();
+        let wall = RigidWallVelocity {
+            translation_m_s: [0.25, 0.1, -0.3],
+            ..REST
+        };
+        let mut moved = slanted_in(layers);
+        let count = super::near::tests::check_linear_profile(&state, &mut moved, &marks, wall);
+        // Wider layers have fewer voxels with one plane only.
+        let expected = if layers { 3 } else { 5 };
+        assert!(count >= expected, "{layers} {count}");
+    }
 }
 
 #[cfg(feature = "parallel")]

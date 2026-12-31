@@ -91,6 +91,21 @@ impl CutCellWall {
         [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]
     }
 
+    /// The same patch where the voxel has other widths along the axes.
+    pub(crate) fn widened(&self, centroid_m: [f64; 3], width: [f64; 3]) -> Self {
+        Self {
+            cell: self.cell,
+            centroid_m,
+            area_vector_m2: array::from_fn(|d| {
+                self.area_vector_m2[d] * (width[(d + 1) % 3] * width[(d + 2) % 3])
+            }),
+            covariance: array::from_fn(|k| {
+                let (x, y) = UPPER[k];
+                self.covariance[k] * width[x] * width[y]
+            }),
+        }
+    }
+
     fn convert_to_si(&mut self, scale: &Scale) -> Result<(), CutCellError> {
         self.centroid_m = scale.world(self.centroid_m);
         self.area_vector_m2 = array::from_fn(|d| self.area_vector_m2[d] * scale.face[d]);
