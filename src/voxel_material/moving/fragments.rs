@@ -5,7 +5,7 @@
 mod remap;
 use super::{FluidFragment, FragmentAperture, FragmentConnection};
 use crate::{
-    CutCellError, CutCellGeometry, GridGeometry,
+    CutCellError, CutCellGeometry,
     cut_cell::{
         MAX_PARTS,
         fragments::{FragmentCell, FragmentFace, FragmentGeometry, FragmentLayout, FragmentOwner},
@@ -384,10 +384,11 @@ impl Fragments {
     /// flow through a pinhole forever.
     pub fn store_relative_velocity(
         &mut self,
-        grid: &GridGeometry,
+        state: &State,
         patches: &[FragmentFlow],
         dt: f64,
     ) -> Result<()> {
+        let grid = state.geometry();
         let faces = self.geometry.faces();
         // Mean speed through some openings of a face.
         let mean = |range: Range<usize>, keep: &dyn Fn(&FragmentFace) -> bool| {
@@ -431,7 +432,8 @@ impl Fragments {
                         Some(mean(owned.clone(), &part)? - mean(owned, &same)?)
                     });
                     // Implicit in time, so that any step is stable.
-                    let passed = dt * speed.abs() / grid.spacing()[d];
+                    let width = grid.spacing()[d] * state.width(d, p);
+                    let passed = dt * speed.abs() / width;
                     own += passed / (1. + passed) * (upstream.unwrap_or(0.) - own);
                 }
                 self.velocity[i] = checked(own)?;

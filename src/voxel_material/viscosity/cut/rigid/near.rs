@@ -223,11 +223,16 @@ impl<'a> Near<'a> {
 
     fn find_patches(&mut self, fragments: Option<&Fragments>) -> Result<(), Error> {
         let wet = WetWalls::new(self.state, self.cut, fragments)?;
-        let h = self.state.geometry().spacing();
         // The fluid of one side of a divided voxel only touches its patches.
         let mut areas = Vec::new();
         for i in 0..wet.len() {
-            let Some(wet) = wet.get(i)? else { continue };
+            let Some(mut wet) = wet.get(i)? else {
+                continue;
+            };
+            let p = coordinate(self.state.geometry(), wet.patch.cell);
+            let h = self.edges_m(p);
+            wet.volume *= self.state.size(p);
+            wet.patch = self.state.real_wall(&wet.patch);
             let area = patch_area(&wet.patch)?;
             let normal = wet.patch.area_vector_m2.map(|a| a / area);
             areas.push(((wet.patch.cell, wet.part), wet.volume, area));
@@ -271,6 +276,12 @@ impl<'a> Near<'a> {
             return Err(Error::GeometryMismatch);
         }
         Ok(())
+    }
+
+    /// Edges of a voxel in m.
+    fn edges_m(&self, p: [usize; 3]) -> Point {
+        let h = self.state.geometry().spacing();
+        std::array::from_fn(|d| h[d] * self.state.width(d, p[d]))
     }
 
     /// Edges between the faces of a marked voxel that no earlier marked voxel
@@ -398,9 +409,9 @@ impl<'a> Near<'a> {
     fn site(&self, d: usize, p: [usize; 3]) -> Result<Site, Error> {
         let (state, cut) = (self.state, self.cut);
         let grid = state.geometry();
-        let (axis, h) = (Axis::ALL[d], grid.spacing());
+        let axis = Axis::ALL[d];
         let index = grid.face_unchecked(axis, p);
-        let full = grid.cell_volume() / h[d];
+        let full = grid.cell_volume() / grid.spacing()[d];
         let open = (cut.open_areas(axis)[index] / full).min(1.);
         let mut site = Site {
             axis: d,
@@ -411,8 +422,11 @@ impl<'a> Near<'a> {
             ..Site::default()
         };
         site.at[d] = 0.;
-        let corner: Point = std::array::from_fn(|j| grid.origin()[j] + h[j] * p[j] as f64);
+        let corner: Point = std::array::from_fn(|j| state.plane_m(j, p[j]));
         let n = grid.counts()[d];
+        let mut beside = p;
+        beside[d] = p[d].min(n - 1);
+        let h = self.edges_m(beside);
         if open == 0. {
             site.position = std::array::from_fn(|j| corner[j] + h[j] * site.at[j]);
             site.body = cut.face_body(axis, index);
@@ -434,10 +448,11 @@ impl<'a> Near<'a> {
             } else if p[d] == n {
                 continue;
             }
+            let edges = self.edges_m(q);
             for patch in self.patches_of(grid.cell_unchecked(q)) {
                 let low: Point = std::array::from_fn(|j| {
-                    let cell = grid.origin()[j] + h[j] * q[j] as f64;
-                    let step = if j == d && !upper { h[j] } else { 0. };
+                    let cell = state.plane_m(j, q[j]);
+                    let step = if j == d && !upper { edges[j] } else { 0. };
                     patch.wall.centroid_m[j] - cell - step
                 });
                 for j in 0..3 {
@@ -527,13 +542,13 @@ impl<'a> Near<'a> {
     }
 
     fn normal_strains(&self, cell: usize, out: &mut Vec<Strain>) {
-        let grid = self.state.geometry();
-        let h = grid.spacing();
-        let weight = 2. * self.viscosity(cell) * self.cut.fluid_volumes()[cell];
+        let p = coordinate(self.state.geometry(), cell);
+        let h = self.edges_m(p);
+        let volume = self.cut.fluid_volumes()[cell] * self.state.size(p);
+        let weight = 2. * self.viscosity(cell) * volume;
         if weight == 0. {
             return;
         }
-        let p = coordinate(grid, cell);
         for d in 0..3 {
             let pair = self.sides(d, p).map(|q| self.at(d, q));
             let [low, high] = pair.map(|i| &self.sites[i]);
@@ -558,8 +573,15 @@ impl<'a> Near<'a> {
 
     fn shear_strain(&self, along: usize, p: [usize; 3]) -> Option<Strain> {
         let grid = self.state.geometry();
-        let h = grid.spacing();
         let (a, b) = ((along + 1) % 3, (along + 2) % 3);
+        // Widths of the layers below and above the edge along each axis, and
+        // the distance between their middles.
+        let width = [0, 1, 2].map(|d| {
+            let below = if d == along { p } else { self.below(d, p) };
+            [below, p].map(|q| self.state.width(d, q[d]))
+        });
+        let gap = width.map(|[low, high]| 0.5 * low + 0.5 * high);
+        let h: Point = std::array::from_fn(|d| grid.spacing()[d] * gap[d]);
         // Harmonic mean of the viscosity around the edge.
         let mut inverse = 0.;
         let mut wet = 0.;
@@ -604,10 +626,12 @@ impl<'a> Near<'a> {
             }
             // The other two faces lie between these speeds.
             let [low, high] = pairs[1 - k].1.map(|i| &self.sites[i]);
-            let open = low.open + high.open;
+            let other = 3 - along - across;
+            let open = (low.open * width[other][0] + high.open * width[other][1]) * gap[along];
             let line = self.line(pair, std::array::from_fn(|j| mean([low, high], j)))[along];
             // Two slivers beside the edge can almost touch.
-            let distance = 1. + t.at[across] - s.at[across];
+            let [below, above] = width[across].map(|w| w / gap[across]);
+            let distance = 1. + (t.at[across] - 0.5) * above - (s.at[across] - 0.5) * below;
             let length = distance.max(0.25);
             for (i, sign) in pair.into_iter().zip([-1., 1.]) {
                 let mut shifts = [0.; 3];
@@ -616,7 +640,7 @@ impl<'a> Near<'a> {
                 strain.push(self.moved(i, shifts, sign / (length * h[across])));
             }
             count += 1.;
-            volume += 0.5 * open * length;
+            volume += 0.5 * open * length * gap[across];
         }
         if volume == 0. {
             return None;
@@ -637,9 +661,8 @@ impl<'a> Near<'a> {
         if !self.turbulent {
             return 1.;
         }
-        let grid = self.state.geometry();
-        let h = grid.spacing();
-        let p = coordinate(grid, cell);
+        let p = coordinate(self.state.geometry(), cell);
+        let h = self.edges_m(p);
         // Mean speed and mean distance of the open faces.
         let mut speed = [0.; 3];
         let mut distance = 0.;
@@ -684,9 +707,8 @@ impl<'a> Near<'a> {
         resistance: f64,
         mut add: impl FnMut(usize, f64, Strain),
     ) {
-        let grid = self.state.geometry();
-        let h = grid.spacing();
-        let p = coordinate(grid, cell);
+        let p = coordinate(self.state.geometry(), cell);
+        let h = self.edges_m(p);
         for d in 0..3 {
             let pair = self.sides(d, p).map(|q| self.at(d, q));
             let total = pair.iter().map(|&i| self.sites[i].open).sum::<f64>();
@@ -730,16 +752,13 @@ impl<'a> Near<'a> {
     /// there in an incompressible fluid, so resisting it as well costs no
     /// accuracy. It keeps thin slivers from moving freely across the wall.
     fn patch_strains(&self, patch: usize, out: &mut Vec<Strain>) {
-        let grid = self.state.geometry();
         let data = &self.patches[patch];
         let mu = self.state.materials.viscosity(data.fraction);
         if mu == 0. {
             return;
         }
-        let p = coordinate(grid, data.wall.cell);
-        let center = std::array::from_fn(|j| {
-            data.wall.centroid_m[j] - (grid.origin()[j] + grid.spacing()[j] * p[j] as f64)
-        });
+        let p = coordinate(self.state.geometry(), data.wall.cell);
+        let center = std::array::from_fn(|j| data.wall.centroid_m[j] - self.state.plane_m(j, p[j]));
         self.layer(
             data.wall.cell,
             (data.normal, center),
@@ -758,16 +777,17 @@ impl<'a> Near<'a> {
     /// Friction on the ends of the tank that hold the fluid.
     fn end_strains(&self, cell: usize, out: &mut Vec<Strain>) {
         let grid = self.state.geometry();
-        let (n, h) = (grid.counts(), grid.spacing());
+        let n = grid.counts();
         let p = coordinate(grid, cell);
+        let h = self.edges_m(p);
         let mu = self.viscosity(cell);
         for d in 0..3 {
             for (side, no_slip) in self.state.no_slip_walls.0[d].into_iter().enumerate() {
                 if !no_slip || p[d] != side * (n[d] - 1) || mu == 0. {
                     continue;
                 }
-                let area =
-                    self.sites[self.at(d, self.sides(d, p)[side])].open * grid.cell_volume() / h[d];
+                let open = self.sites[self.at(d, self.sides(d, p)[side])].open;
+                let area = open * (h[(d + 1) % 3] * h[(d + 2) % 3]);
                 let mut normal = [0.; 3];
                 let mut center = [0.; 3];
                 normal[d] = 1. - 2. * side as f64;

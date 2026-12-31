@@ -70,10 +70,11 @@ pub(super) fn sweep(
     let ends = ends.collect::<Result<Vec<_>, _>>()?;
     let first = parts.map(|(data, p)| (&data.old.geometry, p));
     let last = parts.map(|(data, p)| (&data.next.geometry, p));
-    let mut loads = pressure_loads(old, pressure, first, walls.0)?;
+    let stretch = state.stretch.as_deref();
+    let mut loads = pressure_loads(old, stretch, pressure, first, walls.0)?;
     for (a, b) in loads
         .iter_mut()
-        .zip(pressure_loads(next, pressure, last, &ends)?)
+        .zip(pressure_loads(next, stretch, pressure, last, &ends)?)
     {
         for (a, b) in a.iter_mut().zip(b) {
             *a = checked(0.5 * *a + 0.5 * b)?;
@@ -93,7 +94,7 @@ pub(super) fn measure(
     let cut = state.cut_cell_geometry().ok_or(Error::GeometryMismatch)?;
     let center = cut.solid_centroid_m();
     let parts = fragments.map(|f| (&f.geometry, f.pressure.as_slice()));
-    let pressures = pressure_loads(cut, &state.pressure, parts, walls)?;
+    let pressures = pressure_loads(cut, state.stretch.as_deref(), &state.pressure, parts, walls)?;
     let mut loads = Vec::with_capacity(walls.len());
     for (id, ((&motion, pressure), viscous)) in
         walls.iter().zip(pressures).zip(reactions).enumerate()

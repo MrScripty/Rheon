@@ -8,6 +8,7 @@ use super::{
 use crate::cut_cell::{Sum, coordinate};
 use std::array;
 
+#[derive(Clone, Copy)]
 struct Plane {
     n: Point,
     offset: f64,
@@ -123,7 +124,7 @@ impl Plane {
 impl CutCellGeometry {
     /// Populate trial storage only. The caller publishes the volume
     /// average of the controls for cells with a partition. `other` can give
-    /// a cell without solids a plane of its own.
+    /// a cell a plane of its own.
     pub(crate) fn half_space_fractions(
         &self,
         normal: Point,
@@ -140,13 +141,13 @@ impl CutCellGeometry {
         let plane = Plane::lattice(normal, offset_m, &scale)?;
         let shell = Shell::new(self.source_mesh(), &scale)?;
         let full = grid.cell_volume();
+        let own = |p| match other(p) {
+            Some((normal, offset_m)) => Plane::lattice(normal, offset_m, &scale),
+            None => Ok(plane),
+        };
         for (i, (f, &wet)) in cells.iter_mut().zip(self.fluid_volumes()).enumerate() {
             let p = coordinate(grid.counts(), i);
-            let own = match other(p) {
-                Some((normal, offset_m)) => &Plane::lattice(normal, offset_m, &scale)?,
-                None => &plane,
-            };
-            *f = own.fraction(&shell, p, Bounds::CELL, wet / full)?;
+            *f = own(p)?.fraction(&shell, p, Bounds::CELL, wet / full)?;
         }
         if let Some((geometry, rows)) = parts {
             if rows.len() != geometry.cells.len() || !geometry.matches_pose(self) {
@@ -154,6 +155,7 @@ impl CutCellGeometry {
             }
             for ((c, partition), row) in geometry.cells.iter().zip(&geometry.partitions).zip(rows) {
                 let p = coordinate(grid.counts(), c.cell);
+                let plane = own(p)?;
                 let mut water = Sum::default();
                 for (j, f) in row.iter_mut().enumerate() {
                     let wet = c.volume_m3[j] / full;
