@@ -6,7 +6,9 @@ use super::{
 use crate::Axis;
 use std::sync::Arc;
 
+mod sea;
 mod wave;
+pub use sea::{Sea, SeaSettings};
 pub use wave::{RegularWave, WaveSettings};
 
 /// Undisturbed flow of a liquid with a surface below a gas.

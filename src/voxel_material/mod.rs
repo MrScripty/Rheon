@@ -56,7 +56,7 @@ pub use step::{
     WallBlock,
 };
 pub use stokes::{CutStokesReport, CutStokesSimulation};
-pub use stream::{RegularWave, Stream, WaveSettings};
+pub use stream::{RegularWave, Sea, SeaSettings, Stream, WaveSettings};
 pub use stretch::StretchedGrid;
 pub use thermal::{OpenHeat, ThermalConfig, ThermalInput, ThermalReport};
 pub(crate) use transport::BinaryDiffusion;
