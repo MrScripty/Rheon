@@ -26,6 +26,7 @@ use crate::{
         ordered::total,
         outside::Outside,
         pressure::{FragmentProjection, coupling},
+        stream::{Inlet, Stream},
         transport::{GasTag, History, Sweep},
     },
 };
@@ -225,6 +226,45 @@ impl MovingCutTank {
     /// [Self::set_outside_level] placed one.
     pub fn outside_level_m(&self) -> Option<f64> {
         self.sim.state.outside.as_ref().map(|o| o.level_m())
+    }
+
+    /// Let a flow that changes with time and place enter through the velocity
+    /// inlet on one end of an axis, such as waves or a stream with a surface.
+    /// It replaces the speed and the liquid fraction of that inlet, and fluid
+    /// may also leave through it. Gravity must follow another axis. Every
+    /// step samples the stream for the next one. Call this before the first step.
+    /// It sets all other velocities to those of a flow from rest, so call
+    /// [Self::initialize_velocity] afterwards.
+    pub fn set_stream(
+        &mut self,
+        axis: Axis,
+        high: bool,
+        stream: std::sync::Arc<dyn Stream>,
+    ) -> Result<(), Error> {
+        let sim = &mut self.sim;
+        let state = &sim.state;
+        if state.generation() != 0 || state.inlet.is_some() {
+            return Err(Error::InvalidSettings);
+        }
+        let end = (axis, usize::from(high));
+        let inlet = Inlet::new(state, sim.config.gravity, end, stream)?;
+        let profile = std::sync::Arc::new(inlet.at(state, state.time())?);
+        // Every step holds the values at both of its ends.
+        let used = sim.allocated_bytes + 2 * profile.bytes;
+        check_limit(used, sim.config.memory_limit)?;
+        let stream = Some(std::sync::Arc::new(inlet));
+        for state in [&mut sim.state, &mut sim.candidate] {
+            state.stream.clone_from(&stream);
+            state.inlet = Some(profile.clone());
+        }
+        sim.allocated_bytes = used;
+        let count = sim
+            .state
+            .cut_cell_geometry()
+            .map_or(0, |cut| cut.body_count());
+        let fixed = [RigidWallVelocity::STATIONARY; crate::cut_cell::MAX_CUT_BODIES];
+        self.initialize_body_velocities(&fixed[..count], |_, _| 0.)?;
+        Ok(())
     }
 
     /// Model turbulent flow around the bodies as a large-eddy simulation. The
@@ -1026,6 +1066,8 @@ fn attempt(
         .generation()
         .checked_add(1)
         .ok_or(Error::ClockOverflow)?;
+    // A refused trial leaves the inlet of a later time behind.
+    sim.candidate.inlet.clone_from(&sim.state.inlet);
     let limit = sim.config.memory_limit;
     // A free body without others may shift to a resolvable pose. Only its
     // physical velocity carries momentum and drags the fluid along.
@@ -1183,6 +1225,13 @@ fn attempt(
     }
     sim.gravity(dt)?;
     sim.candidate.push_openings(dt)?;
+    if let Some(stream) = sim.candidate.stream.clone() {
+        // These speeds carry the fluid through the next step. Take them from
+        // its middle, or the waves would come half a step late.
+        let inlet = stream.at(&sim.candidate, time + 0.5 * dt)?;
+        sim.candidate.inlet = Some(std::sync::Arc::new(inlet));
+        impose_inlets(&mut sim.candidate);
+    }
     // A moving wall changes the pressure too much to save iterations.
     if still {
         sim.projection.start_from(&sim.state);
