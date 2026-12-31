@@ -285,6 +285,8 @@ impl Dual<'_> {
                     let own = self.correction([q, p], (a, !upper), mass, initial, weights);
                     initial[index] + own
                 }
+            } else if self.axis != a && self.state.still_outside(a.index(), upper) {
+                0.
             } else if self.axis == a
                 || self.state.open.0[a.index()][usize::from(upper)]
                     .is_some_and(|b| b.pressure().is_some())

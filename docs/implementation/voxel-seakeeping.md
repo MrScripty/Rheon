@@ -47,6 +47,10 @@ and the pitch by up to 16%. The motion is up to 16° ahead. Resonance lies near 
 1.25, as in the experiment. Delft repeated that case and found a heave of 1.28 and a pitch of
 1.77, so tests in a tank also scatter by a few percent.
 
+With 100 voxels per hull length and a wave length of 1.25, heave is 1.28 at 349° and pitch
+1.81 at 208°. That is within 1% and 2° of the result with 60, so the voxels are not what
+separates these results from the measured ones.
+
 A run has about 218,000 voxels and 1,800 to 2,200 steps. The second one took 12 minutes with the pressure on the
 GPU and four free CPU cores.
 

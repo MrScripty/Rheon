@@ -431,8 +431,8 @@ pub struct VoxelMaterialState {
     pub(super) pressure_layer: Option<super::transport::PressureLayer>,
     /// Real sizes of the voxels, if they are not all equal.
     pub(super) stretch: Option<std::sync::Arc<super::stretch::Stretch>>,
-    /// Water and gas beyond the openings, if they differ with the height.
-    pub(super) outside: Option<std::sync::Arc<super::outside::Outside>>,
+    /// Water and gas beyond each opening, if they differ with the height.
+    pub(super) outside: super::outside::Levels,
     /// Changing flow through one inlet. `inlet` holds it at the time of the
     /// state.
     pub(super) stream: Option<std::sync::Arc<super::stream::Inlet>>,
@@ -549,7 +549,7 @@ impl VoxelMaterialState {
             pressure_available: false,
             pressure_layer: None,
             stretch: None,
-            outside: None,
+            outside: Default::default(),
             stream: None,
             generation: 0,
             time: 0.0,
