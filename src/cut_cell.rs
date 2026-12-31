@@ -5,6 +5,7 @@ mod clipping;
 mod closed;
 pub(crate) mod fragments;
 mod prism;
+mod regions;
 mod sets;
 pub(crate) mod swept;
 
@@ -321,6 +322,10 @@ impl CutCellGeometry {
             solid_centroid_m: [0.0; 3],
         };
         let mut cells = budget.zeros::<Cell>(grid.cell_len())?;
+        // Rows along X that no wall patch enters.
+        let [nx, ny, nz] = grid.counts();
+        let mut plain = budget.zeros::<bool>(ny * nz)?;
+        plain.fill(spanning_axis.is_none());
         let find = |policy: MeshPolicy, p: [usize; 3], patch: clipping::Patch<'_>| {
             // Like areas and volumes, retain lattice data through the cell
             // checks. A round trip through SI can lose the separation from
@@ -350,6 +355,7 @@ impl CutCellGeometry {
             let i = wall.cell;
             budget.push(&mut fields.walls, wall)?;
             cells[i].merge(mark);
+            plain[i / nx] = false;
             for axis in Axis::ALL {
                 let d = axis.index();
                 let mut high = p;
@@ -386,7 +392,7 @@ impl CutCellGeometry {
         if !fields.solid_volume_m3.is_normal() {
             return Err(CutCellError::InsufficientPrecision);
         }
-        let witness_peak = fields.finish(&scale, &cells, volume, &mut budget)?;
+        let witness_peak = fields.finish(&scale, &cells, &mut plain, volume, &mut budget)?;
         for body in &fields.bodies {
             body.check_volume(grid, &fields.volumes)?;
         }
@@ -395,7 +401,7 @@ impl CutCellGeometry {
         } else {
             0
         };
-        fields.check_connectivity(&mut cells, &mut budget)?;
+        fields.check_regions(&plain, &mut budget)?;
         fields.construction_bytes = budget
             .used
             .max(validation_bytes)
@@ -593,6 +599,7 @@ impl Fields {
         &mut self,
         scale: &Scale,
         cells: &[Cell],
+        plain: &mut [bool],
         reference_volume: f64,
         budget: &mut Budget,
     ) -> Result<usize, CutCellError> {
@@ -607,129 +614,136 @@ impl Fields {
         let owner = |&id: &u32| self.walls[id as usize].cell;
         let mut groups = ids.chunk_by(|a, b| owner(a) == owner(b));
         let mut integral = Sum::default();
-        let mut row = [0; 3];
-        let mut faces = [0; 3];
         // A column starts fully open. Projected wall area is the jump in
         // open area across each cell. March in X-fast order, so the low face
         // is already integrated in all three directions.
         let [nx, ny, _] = grid.counts();
-        for (i, cell) in cells.iter().enumerate() {
-            let x = i % nx;
-            if x == 0 {
-                row = [0, i / nx % ny, i / (nx * ny)];
-                faces = Axis::ALL.map(|axis| grid.face_unchecked(axis, row));
-            }
-            let p = [x, row[1], row[2]];
-            if self.spanning_axis.is_none()
-                && cell.untouched()
-                && self.volumes[i] == 0.0
-                && open_untouched(
-                    &mut self.areas,
-                    p,
-                    faces.map(|first| first + x),
-                    [1, nx, nx * ny],
-                )
-            {
-                self.volumes[i] = grid.cell_volume();
+        for (y_z, plain) in plain.iter_mut().enumerate() {
+            let row = [0, y_z % ny, y_z / ny];
+            let faces = Axis::ALL.map(|axis| grid.face_unchecked(axis, row));
+            let begin = y_z * nx;
+            *plain = *plain && open_row(&mut self.areas, [nx, ny], row, faces);
+            if *plain {
+                self.volumes[begin..begin + nx].fill(grid.cell_volume());
                 continue;
             }
-            let convex = convex || cell.interior == Some(MeshPolicy::ConvexSolid);
-            let mut moment = -self.volumes[i];
-            for axis in Axis::ALL {
-                if self.spanning_axis == Some(axis) {
+            for (x, cell) in cells[begin..begin + nx].iter().enumerate() {
+                let i = begin + x;
+                let p = [x, row[1], row[2]];
+                if self.spanning_axis.is_none()
+                    && cell.untouched()
+                    && self.volumes[i] == 0.0
+                    && open_untouched(
+                        &mut self.areas,
+                        p,
+                        faces.map(|first| first + x),
+                        [1, nx, nx * ny],
+                    )
+                {
+                    self.volumes[i] = grid.cell_volume();
                     continue;
                 }
-                let d = axis.index();
-                let lo = grid.face_unchecked(axis, p);
-                let mut next = p;
-                next[d] += 1;
-                let hi = grid.face_unchecked(axis, next);
-                let areas = &mut self.areas[d];
-                if p[d] == 0 {
-                    areas[lo] = aperture(1.0 + areas[lo])?;
-                }
-                areas[hi] = aperture(areas[lo] + areas[hi])?;
-                if next[d] == grid.counts()[d] && areas[hi] != 1.0 && !self.exterior.crossed[d][1] {
-                    return Err(CutCellError::InsufficientPrecision);
-                }
-                if cell.interior.is_some() && convex {
-                    // Convexity closes a square exactly when all four corners
-                    // are covered. A lost open sliver is a precision failure.
-                    let high = [0xaa, 0xcc, 0xf0][d];
-                    if (cell.wet & high != 0) != (areas[hi] > 0.0)
-                        || (cell.wet & !high != 0) != (areas[lo] > 0.0)
+                let convex = convex || cell.interior == Some(MeshPolicy::ConvexSolid);
+                let mut moment = -self.volumes[i];
+                for axis in Axis::ALL {
+                    if self.spanning_axis == Some(axis) {
+                        continue;
+                    }
+                    let d = axis.index();
+                    let lo = grid.face_unchecked(axis, p);
+                    let mut next = p;
+                    next[d] += 1;
+                    let hi = grid.face_unchecked(axis, next);
+                    let areas = &mut self.areas[d];
+                    if p[d] == 0 {
+                        areas[lo] = aperture(1.0 + areas[lo])?;
+                    }
+                    areas[hi] = aperture(areas[lo] + areas[hi])?;
+                    if next[d] == grid.counts()[d]
+                        && areas[hi] != 1.0
+                        && !self.exterior.crossed[d][1]
                     {
-                        return Err(CutCellError::UnresolvedCell { cell: i });
+                        return Err(CutCellError::InsufficientPrecision);
                     }
+                    if cell.interior.is_some() && convex {
+                        // Convexity closes a square exactly when all four corners
+                        // are covered. A lost open sliver is a precision failure.
+                        let high = [0xaa, 0xcc, 0xf0][d];
+                        if (cell.wet & high != 0) != (areas[hi] > 0.0)
+                            || (cell.wet & !high != 0) != (areas[lo] > 0.0)
+                        {
+                            return Err(CutCellError::UnresolvedCell { cell: i });
+                        }
+                    }
+                    moment += 0.5 * (areas[lo] + areas[hi]);
                 }
-                moment += 0.5 * (areas[lo] + areas[hi]);
-            }
-            // Apply the divergence theorem in the cross-section for an
-            // extrusion. Its wet fraction also gives both span apertures,
-            // including the two copies at the periodic seam.
-            let mut fraction = if let Some(axis) = self.spanning_axis {
-                let fraction = aperture(moment / 2.0)?;
-                let d = axis.index();
-                let lo = grid.face_unchecked(axis, p);
-                let mut next = p;
-                next[d] += 1;
-                let hi = grid.face_unchecked(axis, next);
-                if p[d] != 0 && self.areas[d][lo] != fraction {
+                // Apply the divergence theorem in the cross-section for an
+                // extrusion. Its wet fraction also gives both span apertures,
+                // including the two copies at the periodic seam.
+                let mut fraction = if let Some(axis) = self.spanning_axis {
+                    let fraction = aperture(moment / 2.0)?;
+                    let d = axis.index();
+                    let lo = grid.face_unchecked(axis, p);
+                    let mut next = p;
+                    next[d] += 1;
+                    let hi = grid.face_unchecked(axis, next);
+                    if p[d] != 0 && self.areas[d][lo] != fraction {
+                        return Err(CutCellError::InsufficientPrecision);
+                    }
+                    self.areas[d][lo] = fraction;
+                    self.areas[d][hi] = fraction;
+                    fraction
+                } else {
+                    aperture(moment / 3.0)?
+                };
+                if cell.interior.is_some() {
+                    // A point strictly on the fluid side of every local facet
+                    // can see every fluid point. A ray from it cannot leave
+                    // solid again, so it certifies one connected fluid region.
+                    let connected = if convex {
+                        cell.connected()
+                    } else {
+                        cell.excluded != u8::MAX
+                            || groups.next().is_some_and(|group| {
+                                owner(&group[0]) == i && wet_witness(&self.walls, group, p)
+                            })
+                    };
+                    if fraction == 0.0 || fraction == 1.0 {
+                        // A wall enters this voxel, but the fluid or the solid
+                        // on one side of it is too small to measure. While a
+                        // body turns slowly this can last for many steps. Keep
+                        // the smallest volume, provided the fluid has a way out.
+                        let open = Axis::ALL.into_iter().any(|axis| {
+                            let d = axis.index();
+                            let mut next = p;
+                            next[d] += 1;
+                            [p, next]
+                                .into_iter()
+                                .any(|q| self.areas[d][grid.face_unchecked(axis, q)] > 0.0)
+                        });
+                        if !open || self.spanning_axis.is_some() {
+                            return Err(CutCellError::UnresolvedCell { cell: i });
+                        }
+                        fraction = fraction.clamp(SLIVER, 1.0 - SLIVER);
+                    } else if !connected {
+                        self.fragment_source
+                            .partition(i, p, &self.source, scale, budget)?;
+                    }
+                } else if fraction != 0.0 && fraction != 1.0 {
                     return Err(CutCellError::InsufficientPrecision);
                 }
-                self.areas[d][lo] = fraction;
-                self.areas[d][hi] = fraction;
-                fraction
-            } else {
-                aperture(moment / 3.0)?
-            };
-            if cell.interior.is_some() {
-                // A point strictly on the fluid side of every local facet
-                // can see every fluid point. A ray from it cannot leave
-                // solid again, so it certifies one connected fluid region.
-                let connected = if convex {
-                    cell.connected()
-                } else {
-                    cell.excluded != u8::MAX
-                        || groups.next().is_some_and(|group| {
-                            owner(&group[0]) == i && wet_witness(&self.walls, group, p)
-                        })
-                };
-                if fraction == 0.0 || fraction == 1.0 {
-                    // A wall enters this voxel, but the fluid or the solid
-                    // on one side of it is too small to measure. While a
-                    // body turns slowly this can last for many steps. Keep
-                    // the smallest volume, provided the fluid has a way out.
-                    let open = Axis::ALL.into_iter().any(|axis| {
-                        let d = axis.index();
-                        let mut next = p;
-                        next[d] += 1;
-                        [p, next]
-                            .into_iter()
-                            .any(|q| self.areas[d][grid.face_unchecked(axis, q)] > 0.0)
-                    });
-                    if !open || self.spanning_axis.is_some() {
+                if fraction == 0.0 {
+                    if cell.wet != 0 {
                         return Err(CutCellError::UnresolvedCell { cell: i });
                     }
-                    fraction = fraction.clamp(SLIVER, 1.0 - SLIVER);
-                } else if !connected {
-                    self.fragment_source
-                        .partition(i, p, &self.source, scale, budget)?;
+                    budget.push(&mut self.dry, i as u32)?;
                 }
-            } else if fraction != 0.0 && fraction != 1.0 {
-                return Err(CutCellError::InsufficientPrecision);
-            }
-            if fraction == 0.0 {
-                if cell.wet != 0 {
-                    return Err(CutCellError::UnresolvedCell { cell: i });
+                self.volumes[i] = fraction * grid.cell_volume();
+                if fraction > 0.0 && !self.volumes[i].is_normal() {
+                    return Err(CutCellError::InsufficientPrecision);
                 }
-                budget.push(&mut self.dry, i as u32)?;
+                integral.add(1.0 - fraction);
             }
-            self.volumes[i] = fraction * grid.cell_volume();
-            if fraction > 0.0 && !self.volumes[i].is_normal() {
-                return Err(CutCellError::InsufficientPrecision);
-            }
-            integral.add(1.0 - fraction);
         }
         // The mesh does not know how much of it lies inside the tank.
         let whole = self.exterior.crossed == Crossed::default();
@@ -765,80 +779,32 @@ impl Fields {
         budget.used -= ids.capacity() * size_of::<u32>();
         Ok(peak)
     }
+}
 
-    fn check_connectivity(
-        &self,
-        cells: &mut [Cell],
-        budget: &mut Budget,
-    ) -> Result<(), CutCellError> {
-        let grid = &self.grid;
-        let counts = grid.counts();
-        let wet = cells.len() - self.dry.len();
-        let mut queue = Vec::<u32>::new();
-        budget.reserve(&mut queue, wet)?;
-        crate::parallel::try_for_each_chunk_mut(
-            cells,
-            crate::observation::CalculationStage::FieldUpdate,
-            2048,
-            |start, cells| {
-                crate::parallel::for_each_row_mut(cells, start, counts, |_, [x, y, z], cells| {
-                    for (i, cell) in cells.iter_mut().enumerate() {
-                        let p = [x + i, y, z];
-                        cell.ways = 0;
-                        for (d, axis) in Axis::ALL.into_iter().enumerate() {
-                            let mut above = p;
-                            above[d] += 1;
-                            let open = |q| self.areas[d][grid.face_unchecked(axis, q)] != 0.0;
-                            let low = p[d] > 0 && open(p);
-                            let high = above[d] < counts[d] && open(above);
-                            cell.ways |= (u8::from(low) | u8::from(high) << 1) << (2 * d);
-                        }
-                    }
-                    Ok::<_, CutCellError>(())
-                })
-            },
-        )?;
-        // The fluid is one region, or every region reaches an outlet.
-        let outlets = self.exterior.outlets;
-        let divided = outlets != Crossed::default();
-        for (i, &volume) in self.volumes.iter().enumerate() {
-            let source = if divided {
-                let p = coordinate(counts, i);
-                (0..3).any(|d| {
-                    (outlets[d][0] && p[d] == 0) || (outlets[d][1] && p[d] + 1 == counts[d])
-                })
-            } else {
-                queue.is_empty()
-            };
-            if volume > 0.0 && source {
-                queue.push(i as u32);
-                cells[i].visited = true;
-            }
-        }
-        let strides = [1, counts[0], counts[0] * counts[1]];
-        let mut head = 0;
-        while head < queue.len() {
-            let i = queue[head] as usize;
-            head += 1;
-            let ways = cells[i].ways;
-            for (d, stride) in strides.into_iter().enumerate() {
-                for (positive, j) in [(0, i.wrapping_sub(stride)), (1, i + stride)] {
-                    if ways >> (2 * d + positive) & 1 == 0 || cells[j].visited {
-                        continue;
-                    }
-                    if self.volumes[j] == 0.0 {
-                        return Err(CutCellError::InsufficientPrecision);
-                    }
-                    cells[j].visited = true;
-                    queue.push(j as u32);
-                }
-            }
-        }
-        if queue.len() != wet {
-            return Err(CutCellError::DisconnectedFluid);
-        }
-        Ok(())
+/// Open the faces of a row along X that no wall enters, if the ones below it
+/// are open too, or return false. `faces` are the low ones of its first voxel.
+fn open_row(
+    areas: &mut [Vec<f64>; 3],
+    [nx, ny]: [usize; 2],
+    row: [usize; 3],
+    faces: [usize; 3],
+) -> bool {
+    // The first face of a column still holds its change from open.
+    let open = (1..3).all(|d| {
+        let below = if row[d] == 0 { 0.0 } else { 1.0 };
+        areas[d][faces[d]..][..nx].iter().all(|&area| area == below)
+    });
+    if !open || areas[0][faces[0]] != 0.0 {
+        return false;
     }
+    areas[0][faces[0]..][..=nx].fill(1.0);
+    for (d, step) in [(1, nx), (2, nx * ny)] {
+        if row[d] == 0 {
+            areas[d][faces[d]..][..nx].fill(1.0);
+        }
+        areas[d][faces[d] + step..][..nx].fill(1.0);
+    }
+    true
 }
 
 /// Open the faces of voxel `p` if no wall changes them and its `low` ones are
@@ -982,9 +948,6 @@ struct Cell {
     excluded: u8,
     crossed: u16,
     interior: Option<MeshPolicy>,
-    visited: bool,
-    /// Open faces inside the grid, a low and a high bit for each axis.
-    ways: u8,
 }
 
 impl Cell {
