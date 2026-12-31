@@ -96,6 +96,8 @@ outside, so that a stream carries a [plate that planes](../../docs/implementatio
 or flows around a [ship that makes waves](../../docs/implementation/voxel-ship.md).
 [Waves and other streams](../../docs/implementation/voxel-stream.md) that change with
 time can enter, such as those that push against a pile on the sea floor.
+A [hull in head seas](../../docs/implementation/voxel-seakeeping.md) heaves and pitches
+much as measured in a towing tank.
 [Whole rows](../../docs/implementation/voxel-whole-rows.md) of plain voxels skip the
 general treatment next to walls.
 [Waves in a tank](../../docs/implementation/voxel-waves.md) check the height,
