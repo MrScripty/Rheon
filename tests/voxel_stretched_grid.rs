@@ -31,10 +31,16 @@ fn octahedron(center: [f64; 3], radius: f64) -> CollisionMesh {
     CollisionMesh::new(vertices, faces, MeshPolicy::TwoSidedSurface).unwrap()
 }
 
+const CORE: [[f64; 2]; 3] = [[0., 2.], [0., 1.75], [0., 1.5]];
+const DOMAIN: [[f64; 2]; 3] = [[-1.5, 5.], [-2., 3.], [-1., 2.75]];
+
 fn grid() -> StretchedGrid {
-    let core = [[0., 2.], [0., 1.75], [0., 1.5]];
-    let domain = [[-1.5, 5.], [-2., 3.], [-1., 2.75]];
-    StretchedGrid::new(H, core, domain, 1.25).unwrap()
+    StretchedGrid::new(H, CORE, DOMAIN, 1.25).unwrap()
+}
+
+/// The voxels in the core are flat boxes.
+fn flat() -> StretchedGrid {
+    StretchedGrid::with_spacing([H, 0.5 * H, 0.75 * H], CORE, DOMAIN, 1.25).unwrap()
 }
 
 fn setup(
@@ -85,13 +91,12 @@ fn stream(speed_m_s: f64) -> VoxelMaterialPhysics<'static> {
     physics
 }
 
-fn drift(backend: PressureBackend) {
-    let grid = grid();
+fn drift(grid: &StretchedGrid, backend: PressureBackend) {
     // Products with the sizes of the voxels round this speed.
     let speed = 0.53;
     let mut center = [0.86, 0.91, 0.77];
     let initial = vec![1.; grid.cell_len()];
-    let mut tank = setup(&grid, center, [0.; 3], stream(speed), &initial, backend).unwrap();
+    let mut tank = setup(grid, center, [0.; 3], stream(speed), &initial, backend).unwrap();
     tank.set_momentum_transport(MomentumTransport::LimitedLinear)
         .unwrap();
     let wall = |center: [f64; 3]| RigidWallVelocity {
@@ -128,19 +133,42 @@ fn drift(backend: PressureBackend) {
 
 #[test]
 fn a_body_that_drifts_with_a_stream_leaves_it_uniform() {
-    drift(PressureBackend::Multigrid);
+    drift(&grid(), PressureBackend::Multigrid);
+    drift(&flat(), PressureBackend::Multigrid);
 }
 
 #[test]
 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
 #[ignore = "needs a GPU"]
 fn a_body_that_drifts_with_a_stream_leaves_it_uniform_on_the_gpu() {
-    drift(PressureBackend::CudaMultigrid);
+    drift(&grid(), PressureBackend::CudaMultigrid);
+    drift(&flat(), PressureBackend::CudaMultigrid);
 }
 
 #[test]
 fn water_with_a_flat_surface_stays_at_rest() {
-    let grid = grid();
+    rest(&grid());
+    rest(&flat());
+}
+
+#[test]
+fn unsuitable_voxels_are_refused() {
+    for spacing in [
+        [H, H, 0.1 * H],
+        [H, 0., H],
+        [H, H, f64::NAN],
+        [H, H, 0.7 * H],
+    ] {
+        let grid = StretchedGrid::with_spacing(spacing, CORE, DOMAIN, 1.25);
+        assert_eq!(
+            grid.err(),
+            Some(VoxelMaterialError::InvalidSettings),
+            "{spacing:?}"
+        );
+    }
+}
+
+fn rest(grid: &StretchedGrid) {
     let initial = vec![0.; grid.cell_len()];
     // One surface inside the core and one among the wider voxels.
     for level in [0.3, 2.2] {
@@ -148,7 +176,7 @@ fn water_with_a_flat_surface_stays_at_rest() {
         let gravity = [0., -9.81, 0.];
         let backend = PressureBackend::Multigrid;
         let mut tank = setup(
-            &grid,
+            grid,
             [0.86, 0.91, 0.77],
             gravity,
             physics,
