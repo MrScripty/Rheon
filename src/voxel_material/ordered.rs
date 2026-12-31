@@ -44,7 +44,8 @@ pub(super) fn in_order<C: Sync + ?Sized, T: Send>(
 }
 
 /// Like [in_order] for expensive items. Threads take `grain` of them at a
-/// time.
+/// time. Items next to each other often cost the same, so larger pieces could
+/// leave most of the work to one thread.
 pub(crate) fn in_order_by<C: Sync + ?Sized, T: Send, E: LoopError>(
     grain: usize,
     context: &mut C,
@@ -70,16 +71,15 @@ pub(crate) fn in_order_by<C: Sync + ?Sized, T: Send, E: LoopError>(
             .try_reserve_exact(length)
             .map_err(|_| E::allocation_failed())?;
         batch.resize_with(length, || None);
-        let chunk = (length / (4 * rayon::current_num_threads())).max(grain);
         for first in (0..count).step_by(length) {
             if cancelled() {
                 return Err(E::cancelled());
             }
             let used = &mut batch[..length.min(count - first)];
             let shared = &*context;
-            used.par_chunks_mut(chunk).enumerate().for_each(|(k, out)| {
+            used.par_chunks_mut(grain).enumerate().for_each(|(k, out)| {
                 for (i, slot) in out.iter_mut().enumerate() {
-                    *slot = Some(find(shared, first + k * chunk + i));
+                    *slot = Some(find(shared, first + k * grain + i));
                 }
             });
             for (i, slot) in used.iter_mut().enumerate() {

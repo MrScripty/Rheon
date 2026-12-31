@@ -202,15 +202,16 @@ fn solve(
     Ok(s)
 }
 
-// Most columns touch only a few projected facets. Keep those on the
-// stack, revisiting the BVH for denser shells without dropping triangles.
-const CACHE: usize = 16;
+// A solve measures the same column many times. Keep its projected facets, and
+// visit the tree of the mesh again only if there are more than this. Tests use
+// a low limit to cover that too.
+const CACHE: usize = if cfg!(test) { 16 } else { 1024 };
 struct Columns<'a> {
     geometry: &'a CutCellGeometry,
     p: [usize; 3],
     axis: usize,
     high: bool,
-    cached: [Polygon; CACHE],
+    cached: Vec<Polygon>,
     count: usize,
 }
 
@@ -221,12 +222,12 @@ impl<'a> Columns<'a> {
             p,
             axis,
             high,
-            cached: [Polygon::default(); CACHE],
+            cached: Vec::new(),
             count: 0,
         };
         project(geometry, p, axis, high, |poly| {
             if this.count < CACHE {
-                this.cached[this.count] = poly;
+                this.cached.push(poly);
             }
             this.count += 1;
         })?;
@@ -253,7 +254,7 @@ impl<'a> Columns<'a> {
         let mut solid = Total::default();
         let mut add = |poly: Polygon| solid.add(poly.slab(width, gate));
         if self.count <= CACHE {
-            for &poly in &self.cached[..self.count] {
+            for &poly in &self.cached {
                 add(poly);
             }
         } else {

@@ -13,7 +13,7 @@ use super::{
 use crate::Axis;
 use crate::voxel_material::{
     coordinate,
-    ordered::{fold, in_order},
+    ordered::{fold, in_order, in_order_by},
     roundoff,
     transport::{
         COURANT_LIMIT, Donor, PhaseDonors, donor, geometric, net_open_volume, phase, scalar,
@@ -109,6 +109,8 @@ fn relative_change(a: f64, b: f64) -> f64 {
 // can orient a plane and spuriously separate a uniform incoming mixture.
 struct Inventory {
     volume: [f64; 2],
+    /// Sum of the amounts of each phase without their signs.
+    gross: [f64; 2],
     uniform: Option<f64>,
 }
 
@@ -116,6 +118,7 @@ impl Inventory {
     fn new(v: f64, f: f64) -> Self {
         Self {
             volume: phases(v, f),
+            gross: phases(v, f),
             uniform: (v > 0.).then_some(f),
         }
     }
@@ -132,6 +135,30 @@ impl Inventory {
         let [water, gas] = phases(amount, f);
         self.volume[0] += water;
         self.volume[1] += gas;
+        self.gross[0] += water.abs();
+        self.gross[1] += gas.abs();
+    }
+
+    /// Amounts of both phases without what is only rounding. A surface that
+    /// leaves a voxel would otherwise leave such a trace behind. Traces spread,
+    /// and each needs a surface of its own.
+    fn settled(&self) -> [f64; 2] {
+        /// Water that thins out in gas never ends on its own. Gas in water
+        /// does, because its fraction is the difference to one.
+        const VANISHED: f64 = 1e-20;
+        let [water, gas] = std::array::from_fn(|i| {
+            let rounding = 16. * f64::EPSILON * self.gross[i];
+            if self.volume[i] > rounding {
+                self.volume[i]
+            } else {
+                0.
+            }
+        });
+        if water + gas == 0. {
+            // A voxel that all but closes can keep less than that of both.
+            return self.volume.map(|v| v.max(0.));
+        }
+        [if water > VANISHED * gas { water } else { 0. }, gas]
     }
 
     fn fraction(&self, cell: usize, tolerance: f64) -> Result<f64, Error> {
@@ -142,9 +169,10 @@ impl Inventory {
         if water < -tolerance || gas < -tolerance || water + gas <= 0. {
             return Err(Error::InvalidFraction { cell });
         }
-        let f = self
-            .uniform
-            .unwrap_or_else(|| water.max(0.) / (water.max(0.) + gas.max(0.)));
+        let f = self.uniform.unwrap_or_else(|| {
+            let [water, gas] = self.settled();
+            water / (water + gas)
+        });
         if !(0.0..=1.).contains(&f) {
             return Err(Error::InvalidFraction { cell });
         }
@@ -168,7 +196,7 @@ enum Found {
     Row(Row, Outlets),
     /// A row with patches can have more outlets.
     Patched(Row, Vec<f64>),
-    /// Needs the openings, which share one work allowance.
+    /// Needs the openings, which are only prepared for such rows.
     Shared,
 }
 
@@ -209,17 +237,29 @@ impl Rows<'_, '_> {
         walls: super::Walls<'_>,
         cancel: impl FnMut() -> bool,
     ) -> Result<(), Error> {
-        let mut openings = aperture::Openings::new(self.graph, walls, self.dt);
         let mut shared = Vec::new();
-        // Both the loop and an opening may ask for a cancellation.
-        let cancel = std::cell::RefCell::new(cancel);
-        let mut poll = || (*cancel.borrow_mut())();
-        let rest = self.one_fluid_traces(next, flags, report, &mut poll)?;
-        in_order(
-            &mut (next, flags, work),
+        let mut cancel = cancel;
+        let rest = self.one_fluid_traces(next, flags, report, &mut cancel)?;
+        let mut accept = |next: &mut State, flags: &mut [f64], work: &mut Work, i, row: Row| {
+            report.volume_courant = report.volume_courant.max(row.courant);
+            report.implicit_cells += usize::from(row.implicit.is_some());
+            work.mark(flags, i, row.implicit.is_some());
+            work.set(next, i, row.implicit.unwrap_or(0.));
+        };
+        let store = |next: &mut State, work: &mut Work, i, row: &Row, traces: &[f64]| {
+            let faces = self.edges(i).filter(|a| a.leaves());
+            for (a, &trace) in faces.zip(&traces[..row.len]) {
+                work.store(next, a, trace);
+            }
+        };
+        // Voxels that hold both a wall and the surface cost far more than
+        // others, and often follow each other.
+        in_order_by(
+            8,
+            &mut (&mut *next, &mut *flags, &mut *work),
             rest.len(),
-            &mut poll,
-            |(next, _, _), k| {
+            &mut cancel,
+            |(next, _, _), k| -> Result<_, Error> {
                 let i = rest[k];
                 if i >= self.graph.n || self.graph.contacts(i).next().is_some() {
                     let mut traces = vec![0.; self.edges(i).count()];
@@ -258,31 +298,46 @@ impl Rows<'_, '_> {
                         row
                     }
                     Found::Patched(row, traces) => {
-                        let faces = self.edges(i).filter(|a| a.leaves());
-                        for (a, &trace) in faces.zip(&traces[..row.len]) {
-                            work.store(next, a, trace);
-                        }
+                        store(next, work, i, &row, &traces);
                         row
                     }
                     Found::Shared => {
-                        shared.clear();
-                        shared.resize(self.edges(i).count(), 0.);
-                        let opening = |face, plane| {
-                            let mut poll = || (*cancel.borrow_mut())();
-                            openings.trace(face, plane, self.graph, &mut poll)
-                        };
-                        let row = self.row(next, i, walls, &mut shared, opening)?;
-                        let faces = self.edges(i).filter(|a| a.leaves());
-                        for (a, &trace) in faces.zip(&shared[..row.len]) {
-                            work.store(next, a, trace);
-                        }
-                        row
+                        shared.push(i);
+                        return Ok(());
                     }
                 };
-                report.volume_courant = report.volume_courant.max(row.courant);
-                report.implicit_cells += usize::from(row.implicit.is_some());
-                work.mark(flags, i, row.implicit.is_some());
-                work.set(next, i, row.implicit.unwrap_or(0.));
+                accept(next, flags, work, i, row);
+                Ok(())
+            },
+        )?;
+        if shared.is_empty() {
+            return Ok(());
+        }
+        let openings = aperture::Openings::new(self.graph, walls, self.dt, &mut cancel)?;
+        // Each row may use the whole allowance. Charge the rows in order, so
+        // that the limit is reached at the same row on any number of threads.
+        let allowance = openings.allowance();
+        let mut rest = allowance;
+        in_order_by(
+            1,
+            &mut (next, flags, work),
+            shared.len(),
+            &mut cancel,
+            |(next, _, _), k| {
+                let i = shared[k];
+                let mut left = allowance;
+                let mut traces = vec![0.; self.edges(i).count()];
+                let row = self.row(next, i, walls, &mut traces, |face, plane| {
+                    openings.trace(face, plane, self.graph, &mut left)
+                })?;
+                Ok((row, traces, allowance - left))
+            },
+            |(next, flags, work), k, (row, traces, used)| {
+                rest = rest.checked_sub(used).ok_or(Error::MovingGeometry(
+                    crate::CutCellError::RasterizationLimit,
+                ))?;
+                store(next, work, shared[k], &row, &traces);
+                accept(next, flags, work, shared[k], row);
                 Ok(())
             },
         )
@@ -689,4 +744,35 @@ fn swept_volumes(state: &State) -> Result<[f64; 2], Error> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_remainder_of_a_sum_counts_as_rounding() {
+        let fraction = |terms: &[(f64, f64)]| {
+            let mut sum = Inventory::new(1., terms[0].1);
+            for &(amount, f) in &terms[1..] {
+                sum.add(amount, f);
+            }
+            sum.fraction(0, 1e-15).unwrap()
+        };
+        // All water leaves but for the last bit.
+        assert_eq!(fraction(&[(1., 0.3), (-0.3 + 1e-16, 1.), (0.3, 0.)]), 0.);
+        assert_eq!(fraction(&[(1., 0.7), (-0.3 + 1e-16, 0.), (0.3, 1.)]), 1.);
+        // Little water that really flows in stays, and so does a mixture.
+        assert_eq!(fraction(&[(1., 0.), (1., 2e-16)]), 1e-16);
+        assert_eq!(fraction(&[(1., 1e-16), (1., 1e-16)]), 1e-16);
+        // Water that thins out in gas ends.
+        assert_eq!(fraction(&[(1., 0.), (1., 1e-21)]), 0.);
+        // A voxel can close with less than the rounding of both.
+        let sum = Inventory {
+            volume: [1e-20, 3e-20],
+            gross: [1.; 2],
+            uniform: None,
+        };
+        assert!((sum.fraction(0, 1e-15).unwrap() - 0.25).abs() < 1e-15);
+    }
 }
