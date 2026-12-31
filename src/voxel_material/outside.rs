@@ -16,6 +16,9 @@ pub(crate) struct Outside {
     ends: [(f64, f64); 2],
 }
 
+/// The water outside of each `[X/Y/Z][low/high]` opening.
+pub(crate) type Levels = [[Option<std::sync::Arc<Outside>>; 2]; 3];
+
 impl Outside {
     /// `level_m` is a position along the axis of gravity, which must be one of
     /// the three axes of the tank.
@@ -108,13 +111,22 @@ impl Outside {
 }
 
 impl State {
+    /// Whether still water with a surface lies outside of a pressure opening.
+    /// It enters without any speed along the opening. An eddy there would
+    /// otherwise feed itself with the fluid that it draws in.
+    pub(super) fn still_outside(&self, d: usize, high: bool) -> bool {
+        let side = usize::from(high);
+        self.outside[d][side].is_some()
+            && self.open.0[d][side].is_some_and(|face| face.pressure().is_some())
+    }
+
     /// Density of the fluid outside of an opening in kg/m³ that moves with the
     /// fluid in the last half voxel. The pressure outside then belongs to a
     /// point half a voxel beyond the opening, as inside of the tank. Without
     /// this, still water outside would hurl away the gas in a wave trough that
     /// arrives at an outlet.
     pub(super) fn inertia_outside(&self, d: usize, high: bool, p: [usize; 3]) -> f64 {
-        let outside = self.outside.as_ref();
+        let outside = self.outside[d][usize::from(high)].as_ref();
         outside.map_or(0., |o| self.materials.density(o.at(d, high, p).0))
     }
 
@@ -122,10 +134,12 @@ impl State {
     /// projection knows one pressure for each opening. The rest of the
     /// pressure outside changes the speed there just as it would in the
     /// projection, so it can go first.
-    pub(super) fn push_openings(&mut self, dt: f64) -> Result<(), Error> {
-        let Some(outside) = self.outside.clone() else {
-            return Ok(());
-        };
+    ///
+    /// The fluid outside is at rest. What enters at speed u has used up the
+    /// pressure ρ u² / 2 to reach it, so that the level is the total head of
+    /// the flow. Fluid that leaves loses its motion outside. `before` is the
+    /// flow at the start of the step.
+    pub(super) fn push_openings(&mut self, before: &State, dt: f64) -> Result<(), Error> {
         let grid = self.grid.clone();
         for axis in Axis::ALL {
             let d = axis.index();
@@ -135,6 +149,9 @@ impl State {
                 if open.and_then(|face| face.pressure()).is_none() {
                     continue;
                 }
+                let Some(outside) = self.outside[d][usize::from(high)].clone() else {
+                    continue;
+                };
                 let [a, b] = [(d + 1) % 3, (d + 2) % 3];
                 for i in 0..n[a] * n[b] {
                     let mut p = [0; 3];
@@ -149,12 +166,18 @@ impl State {
                     let cell = grid.cell_unchecked(cell);
                     let gap = self.stretch.as_ref().map_or(1., |s| s.gap(d, p[d]));
                     // The projection counts half a voxel on both sides.
-                    let density = self.materials.density(self.liquid_fraction[cell])
-                        + self.inertia_outside(d, high, p);
+                    let entering = self.inertia_outside(d, high, p);
+                    let density = self.materials.density(self.liquid_fraction[cell]) + entering;
                     let inertia = density * (0.5 * gap * grid.spacing()[d]);
                     let push = dt * outside.at(d, high, p).1 / inertia;
-                    let speed = &mut self.velocity[d][grid.face_unchecked(axis, p)];
-                    *speed = checked(if high { *speed - push } else { *speed + push })?;
+                    let face = grid.face_unchecked(axis, p);
+                    let sign = if high { -1. } else { 1. };
+                    let inward = (sign * before.velocity[d][face]).max(0.);
+                    // Implicit in one of the two factors of the square.
+                    let loss = dt * 0.5 * entering * inward / inertia;
+                    let loss = inward * loss / (1. + loss);
+                    let speed = &mut self.velocity[d][face];
+                    *speed = checked(*speed + sign * (push - loss))?;
                 }
             }
         }

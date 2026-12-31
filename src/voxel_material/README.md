@@ -94,6 +94,8 @@ layers](../../docs/implementation/voxel-turbulent-walls.md).
 Openings can have [still water with a surface](../../docs/implementation/voxel-outside-level.md)
 outside, so that a stream carries a [plate that planes](../../docs/implementation/voxel-planing.md)
 or flows around a [ship that makes waves](../../docs/implementation/voxel-ship.md).
+Water from a lake that flows over a [dam](../../docs/implementation/voxel-spillway.md)
+passes at the rate that experiments give.
 [Waves and other streams](../../docs/implementation/voxel-stream.md) that change with
 time can enter, such as those that push against a pile on the sea floor.
 A [hull in head seas](../../docs/implementation/voxel-seakeeping.md) heaves and pitches

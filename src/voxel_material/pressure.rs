@@ -638,6 +638,13 @@ impl MaterialProjectionWorkspace {
                         if let Some(layer) = state.pressure_layer {
                             rho = layer.density(state, axis, p, rho)?;
                         }
+                        let high = p[d] != 0;
+                        if (lo == hi && !state.periodic.0[d])
+                            && state.open.0[d][usize::from(high)]
+                                .is_some_and(|face| face.pressure().is_some())
+                        {
+                            rho += state.inertia_outside(d, high, p);
+                        }
                         if !rho.is_normal() || !(rho * self.grid.cell_volume()).is_normal() {
                             return Err(VoxelMaterialError::ArithmeticFailure);
                         }

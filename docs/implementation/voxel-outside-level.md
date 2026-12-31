@@ -17,6 +17,10 @@ tank.set_outside_level(Some(1.2))?;
 - A velocity inlet keeps its speed for both fluids. Together with a pressure
   opening at the other end this gives a stream with a free surface.
 - The level can change between steps, as with a tide or in a lock.
+- `set_outside_level_at` sets the level of one opening, as on the two sides of a
+  [dam](voxel-spillway.md). Each opening has its own pressure at its own level. The
+  same air weighs more on the lower one, so add the weight of the air between
+  them to its pressure. Otherwise a wind blows through the tank.
 
 Gravity must point along one of the three axes, in either direction. The level is a
 position along that axis. It also works with [voxels that grow towards the
@@ -40,14 +44,23 @@ that meets the air in a wave trough would accelerate the air alone, which is 800
 times lighter. In a first version a level 0.2 m higher blew the air away at 11 m/s
 in the first step.
 
+**The water outside is at rest.** What enters at speed u has lost the pressure
+ρ u² / 2 on its way, so the level is the total head of the flow. It enters without
+any speed along the opening. Before this, an eddy at an opening fed itself with
+the water that it drew in, and a small difference between two openings accelerated the air
+without end.
+
 ## Checks
 
-The [tests](../../tests/voxel_outside_level.rs) use a tank with growing voxels:
+The [tests](../../tests/voxel_outside_level.rs) use tanks with growing and with equal
+voxels:
 
 - Water as high as the level stays at rest, with speeds below 1e-9 m/s after four
   steps. They cover five levels and gravity along x, y and z in both directions.
 - A stream with a surface carries the right volume within 0.1% while a body drifts
   through its surface.
+- Water between two lakes speeds up as Bernoulli's equation says, within 4% after
+  a second.
 - A tank with a lower level fills and swings about the level outside. The mean over
   one period of the longest wave is within 0.03 m of a rise of 0.2 m.
 
@@ -55,6 +68,6 @@ The [tests](../../tests/voxel_outside_level.rs) use a tank with growing voxels:
 
 - The water outside is at rest or moves with the speed of the inlet. Incoming waves
   need a [stream](voxel-stream.md). Waves that reach an opening are partly reflected.
-- A pressure opening lets water in without the loss at an entrance.
+- An opening without a level lets fluid in without the loss at an entrance.
 - The GPU transport of cut cells does not support it and returns an error. The
   [pressure iterations](solve-speed.md) can still run on the GPU.

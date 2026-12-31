@@ -1059,6 +1059,8 @@ impl TransportWorkspace {
                             hi[a] += 1;
                             0.5 * state.inlet_tangent(axis, side, component, p)
                                 + 0.5 * state.inlet_tangent(axis, side, component, hi)
+                        } else if incoming && state.still_outside(d, side == 1) {
+                            0.
                         } else {
                             let cell = adjacent_cell(&self.grid, axis, p);
                             let mut hi = cell;
@@ -1725,7 +1727,10 @@ impl MomentumFluxes<'_> {
                 if a != b && matches!(state.open.0[b][side], Some(OpenFace::VelocityInlet { .. })) {
                     return state.inlet_tangent(normal, side, component, p);
                 }
-                // Pressure boundaries extrapolate tangential speed. An
+                if a != b && state.still_outside(b, upper) {
+                    return 0.;
+                }
+                // Other pressure boundaries extrapolate tangential speed. An
                 // outer normal DOF supplies its own outward transport speed.
             } else if upper {
                 p[b] = state.periodic.next(b, p[b], counts[b]);

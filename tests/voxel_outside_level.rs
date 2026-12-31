@@ -4,7 +4,7 @@ use rheon::voxel_material::{
     OpenFace, PressureBackend, RigidWallVelocity, StretchedGrid, VoxelMaterialConfig,
     VoxelMaterialError, VoxelMaterialPhysics,
 };
-use rheon::{Axis, CollisionMesh, MeshPolicy, PressureSettings};
+use rheon::{Axis, CollisionMesh, GridGeometry, MeshPolicy, PressureSettings};
 
 const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
 const H: f64 = 0.125;
@@ -51,7 +51,18 @@ fn tank(
     open: [[Option<OpenFace>; 2]; 3],
     center: [f64; 3],
 ) -> (StretchedGrid, MovingCutTank) {
+    // Voxels grow towards the ends.
     let core = [[0., 2.], [0., 1.75], [0., 1.5]];
+    tank_with(core, (axis, sign), level, open, center)
+}
+
+fn tank_with(
+    core: [[f64; 2]; 3],
+    (axis, sign): (usize, f64),
+    level: f64,
+    open: [[Option<OpenFace>; 2]; 3],
+    center: [f64; 3],
+) -> (StretchedGrid, MovingCutTank) {
     let grid = StretchedGrid::new(H, core, DOMAIN, 1.25).unwrap();
     let counts = grid.counts();
     let planes = grid.planes_m(AXES[axis]);
@@ -70,27 +81,37 @@ fn tank(
     physics.open_boundaries.0 = open;
     let mut gravity = [0.; 3];
     gravity[axis] = sign * 9.81;
-    let mut tank = MovingCutTank::new_stretched(
-        &grid,
-        MaterialPair::new(material(1000., 0.001), material(1.2, 2e-5)),
-        &initial,
-        VoxelMaterialConfig {
-            gravity,
-            pressure: PressureSettings {
-                relative_residual: 1e-12,
-                absolute_residual: 1e-14,
-                divergence_limit: 1e-8,
-                max_iterations: 2000,
-            },
-            memory_limit: 1 << 30,
+    let materials = MaterialPair::new(material(1000., 0.001), material(1.2, 2e-5));
+    let config = VoxelMaterialConfig {
+        gravity,
+        pressure: PressureSettings {
+            relative_residual: 1e-12,
+            absolute_residual: 1e-14,
+            divergence_limit: 1e-8,
+            max_iterations: 2000,
         },
-        physics,
-        PressureBackend::Multigrid,
-        CrossingBodies {
-            meshes: &[&octahedron(center, 0.31)],
-            crossed: Default::default(),
-        },
-    )
+        memory_limit: 1 << 30,
+    };
+    let backend = PressureBackend::Multigrid;
+    let bodies = CrossingBodies {
+        meshes: &[&octahedron(center, 0.31)],
+        crossed: Default::default(),
+    };
+    // Equal voxels have solvers of their own.
+    let mut tank = if core == DOMAIN {
+        let grid = GridGeometry::new(counts.map(|n| n as u64), [H; 3], DOMAIN.map(|d| d[0]));
+        MovingCutTank::new_with_crossing_bodies(
+            grid.unwrap(),
+            materials,
+            &initial,
+            config,
+            physics,
+            backend,
+            bodies,
+        )
+    } else {
+        MovingCutTank::new_stretched(&grid, materials, &initial, config, physics, backend, bodies)
+    }
     .unwrap();
     tank.set_momentum_transport(MomentumTransport::LimitedLinear)
         .unwrap();
@@ -108,21 +129,32 @@ fn fastest(tank: &MovingCutTank, axis: Axis, speed: f64) -> f64 {
 #[test]
 fn water_as_high_as_the_lake_outside_stays_at_rest() {
     // The surface lies inside a voxel or on a face, in the core or above it.
-    for (axis, sign, level) in [
-        (2, -1., 1.),
-        (2, -1., 1.79),
-        (1, -1., 1.03),
-        (2, 1., 0.55),
-        (0, 1., 0.31),
+    let grown = [[0., 2.], [0., 1.75], [0., 1.5]];
+    for (core, axis, sign, level) in [
+        (grown, 2, -1., 1.),
+        (grown, 2, -1., 1.79),
+        (grown, 1, -1., 1.03),
+        (grown, 2, 1., 0.55),
+        (grown, 0, 1., 0.31),
+        (DOMAIN, 2, -1., 1.),
+        (DOMAIN, 1, -1., 1.03),
+        (DOMAIN, 0, 1., 0.31),
     ] {
         // Openings on two sides and on the top, which gas fills.
         let mut open = [[None; 2]; 3];
         open[(axis + 1) % 3] = [LAKE; 2];
         open[(axis + 2) % 3][1] = LAKE;
         open[axis][usize::from(sign < 0.)] = LAKE;
-        let (_, mut tank) = tank((axis, sign), level, open, [0.86, 0.91, 0.77]);
+        let (_, mut tank) = tank_with(core, (axis, sign), level, open, [0.86, 0.91, 0.77]);
         tank.set_outside_level(Some(level)).unwrap();
-        assert_eq!(tank.outside_level_m(), Some(level));
+        assert_eq!(
+            tank.outside_level_m(Axis::X, false),
+            open[0][0].map(|_| level)
+        );
+        assert_eq!(
+            tank.outside_level_m(Axis::Z, true),
+            open[2][1].map(|_| level)
+        );
         for _ in 0..4 {
             tank.step_up_to(0.02, |_| STILL, |_| false).unwrap();
         }
@@ -218,6 +250,99 @@ fn a_higher_lake_fills_the_tank_to_its_level() {
     assert!((mean - 0.2).abs() < 0.03, "{mean}");
     let most = filled.iter().fold(0_f64, |m, x| m.max(*x));
     assert!(filled[2] > 0. && most < 0.42, "{most} {:?}", &filled[..4]);
+}
+
+#[test]
+fn water_flows_from_the_higher_to_the_lower_lake() {
+    // Both levels are above the tank, so that it is full. The water starts as
+    // one column between points half a voxel beyond each opening.
+    let mut open = [[None; 2]; 3];
+    open[0] = [LAKE; 2];
+    let dt = 1e-3;
+    let flow = |core, levels: [f64; 2]| {
+        let (grid, mut tank) = tank_with(core, (2, -1.), 9., open, [0.86, 0.91, 0.77]);
+        for (high, level) in [false, true].into_iter().zip(levels) {
+            tank.set_outside_level_at(Axis::X, high, Some(level))
+                .unwrap();
+            assert_eq!(tank.outside_level_m(Axis::X, high), Some(level));
+        }
+        tank.step(dt, STILL, |_| false).unwrap();
+        let planes = grid.planes_m(Axis::X);
+        let n = planes.len() - 1;
+        let ends = 0.5 * (planes[1] - planes[0] + planes[n] - planes[n - 1]);
+        let speed = 9.81 * (levels[0] - levels[1]) / (4. + ends) * dt;
+        let rate = [0, 1].map(|side| {
+            tank.state().velocity(Axis::X)[side * n + (n + 1) * (grid.counts()[1] + 1)]
+        });
+        // The flow of the first step carries water in the second one.
+        let report = tank.step(dt, STILL, |_| false).unwrap();
+        (rate.map(|u| u / speed), report.transport.open_exchange[0])
+    };
+    let grown = [[0., 2.], [0., 1.75], [0., 1.5]];
+    for (core, levels) in [
+        (grown, [4., 3.]),
+        (grown, [3., 5.]),
+        (DOMAIN, [4., 3.]),
+        (DOMAIN, [3., 5.]),
+    ] {
+        let (share, exchange) = flow(core, levels);
+        // The body in the tank holds back a few percent.
+        assert!(share.iter().all(|u| (0.93..1.).contains(u)), "{share:?}");
+        let from = usize::from(levels[1] > levels[0]);
+        assert!(exchange[from].volume_in_m3[0] > 0.);
+        assert!(exchange[1 - from].volume_out_m3[0] > 0.);
+    }
+    // One of the lakes can go without the other.
+    let (_, mut one) = tank((2, -1.), 1., open, [0.86, 0.91, 0.77]);
+    one.set_outside_level(Some(1.)).unwrap();
+    one.set_outside_level_at(Axis::X, true, None).unwrap();
+    assert_eq!(one.outside_level_m(Axis::X, false), Some(1.));
+    assert_eq!(one.outside_level_m(Axis::X, true), None);
+    let closed = one.set_outside_level_at(Axis::Y, true, Some(1.));
+    assert_eq!(closed, Err(VoxelMaterialError::InvalidSettings));
+}
+
+#[test]
+fn the_level_of_a_lake_is_the_total_head_of_the_flow() {
+    // A full channel between two lakes. The speed follows from Bernoulli's
+    // equation for a column of water of length l that starts at rest:
+    // l du/dt = g Δ − u² / 2.
+    let mut open = [[None; 2]; 3];
+    open[0] = [LAKE; 2];
+    let drop = 4.;
+    for (core, high) in [
+        ([[0., 2.], [0., 1.75], [0., 1.5]], false),
+        (DOMAIN, false),
+        (DOMAIN, true),
+    ] {
+        let (grid, mut tank) = tank_with(core, (2, -1.), 9., open, [0.86, 0.91, 0.77]);
+        tank.set_outside_level_at(Axis::X, high, Some(9.)).unwrap();
+        tank.set_outside_level_at(Axis::X, !high, Some(9. - drop))
+            .unwrap();
+        let mut request = 1e-3;
+        while tank.state().time() < 1. {
+            let step = tank.step_up_to(request, |_| STILL, |_| false).unwrap();
+            request = step.next_dt(0.05);
+        }
+        let planes = grid.planes_m(Axis::X);
+        let n = planes.len() - 1;
+        let ends = 0.5 * (planes[1] - planes[0] + planes[n] - planes[n - 1]);
+        let last = (2. * 9.81 * drop).sqrt();
+        let time = tank.state().time();
+        let expected = last * (0.5 * last * time / (4. + ends)).tanh();
+        let [nx, ny, nz] = grid.counts();
+        let speeds = tank.state().velocity(Axis::X);
+        let mean = (0..ny * nz)
+            .map(|row| speeds[row * (nx + 1)] / (ny * nz) as f64)
+            .sum::<f64>();
+        let mean = if high { -mean } else { mean };
+        // The body covers 1% of the channel and slows the water a little.
+        // Without the loss at the entrance the speed would be 9.4 m/s.
+        assert!(
+            (mean / expected - 1.).abs() < 0.04,
+            "{mean} and {expected} m/s after {time} s"
+        );
+    }
 }
 
 #[test]

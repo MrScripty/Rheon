@@ -151,7 +151,7 @@ impl State {
         {
             return Some(fraction[plane_index(d, p, self.grid.counts())]);
         }
-        let outside = self.outside.as_ref()?;
+        let outside = self.outside[d][usize::from(high)].as_ref()?;
         Some(outside.at(d, high, p).0)
     }
 

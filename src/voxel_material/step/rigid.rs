@@ -35,6 +35,7 @@ use carried::Carried;
 pub use free::{FreeBody, FreeBodyStep};
 pub use load::BodyLoad;
 use pace::Pace;
+use std::sync::Arc;
 pub use wall_load::TankWallLoad;
 
 /// An experimental world-fixed Cartesian tank with prescribed rigid
@@ -209,28 +210,50 @@ impl MovingCutTank {
     /// [super::super::Inflow]. A pressure opening adds the weight of the fluid
     /// above each voxel to its own pressure, which then holds at the level.
     /// The level can change between steps, as in a lock or with the tide.
-    /// `None` returns to equal conditions across each opening.
+    /// `None` returns to equal conditions across each opening. Use
+    /// [Self::set_outside_level_at] if the levels differ, as beside a dam.
     pub fn set_outside_level(&mut self, level_m: Option<f64>) -> Result<(), Error> {
-        let sim = &mut self.sim;
-        let outside = match level_m {
-            Some(_) if sim.state.open.is_empty() => return Err(Error::InvalidSettings),
-            Some(level) => {
-                let gravity = sim.config.gravity;
-                Some(std::sync::Arc::new(Outside::new(
-                    &sim.state, gravity, level,
-                )?))
-            }
-            None => None,
-        };
-        sim.state.outside.clone_from(&outside);
-        sim.candidate.outside = outside;
+        let open = self.sim.state.open.0;
+        if level_m.is_some() && open.as_flattened().iter().all(Option::is_none) {
+            return Err(Error::InvalidSettings);
+        }
+        let outside = self.outside(level_m)?;
+        self.sim.state.outside =
+            std::array::from_fn(|d| std::array::from_fn(|side| open[d][side].and(outside.clone())));
+        self.sim.candidate.outside = self.sim.state.outside.clone();
         Ok(())
     }
 
-    /// Position of the still surface outside of the openings, if
-    /// [Self::set_outside_level] placed one.
-    pub fn outside_level_m(&self) -> Option<f64> {
-        self.sim.state.outside.as_ref().map(|o| o.level_m())
+    /// Place still water with its surface at `level_m` outside of the opening
+    /// on one side only, or remove it. See [Self::set_outside_level].
+    pub fn set_outside_level_at(
+        &mut self,
+        axis: Axis,
+        high: bool,
+        level_m: Option<f64>,
+    ) -> Result<(), Error> {
+        let [d, side] = [axis.index(), usize::from(high)];
+        if self.sim.state.open.0[d][side].is_none() {
+            return Err(Error::InvalidSettings);
+        }
+        let outside = self.outside(level_m)?;
+        self.sim.state.outside[d][side].clone_from(&outside);
+        self.sim.candidate.outside[d][side] = outside;
+        Ok(())
+    }
+
+    fn outside(&self, level_m: Option<f64>) -> Result<Option<Arc<Outside>>, Error> {
+        let sim = &self.sim;
+        level_m
+            .map(|level| Outside::new(&sim.state, sim.config.gravity, level).map(Arc::new))
+            .transpose()
+    }
+
+    /// Position of the still surface outside of the opening on one side, if
+    /// there is one.
+    pub fn outside_level_m(&self, axis: Axis, high: bool) -> Option<f64> {
+        let outside = &self.sim.state.outside[axis.index()][usize::from(high)];
+        outside.as_ref().map(|o| o.level_m())
     }
 
     /// Let a flow that changes with time and place enter through the velocity
@@ -244,7 +267,7 @@ impl MovingCutTank {
         &mut self,
         axis: Axis,
         high: bool,
-        stream: std::sync::Arc<dyn Stream>,
+        stream: Arc<dyn Stream>,
     ) -> Result<(), Error> {
         let sim = &mut self.sim;
         let state = &sim.state;
@@ -253,11 +276,11 @@ impl MovingCutTank {
         }
         let end = (axis, usize::from(high));
         let inlet = Inlet::new(state, sim.config.gravity, end, stream)?;
-        let profile = std::sync::Arc::new(inlet.at(state, state.time())?);
+        let profile = Arc::new(inlet.at(state, state.time())?);
         // Every step holds the values at both of its ends.
         let used = sim.allocated_bytes + 2 * profile.bytes;
         check_limit(used, sim.config.memory_limit)?;
-        let stream = Some(std::sync::Arc::new(inlet));
+        let stream = Some(Arc::new(inlet));
         for state in [&mut sim.state, &mut sim.candidate] {
             state.stream.clone_from(&stream);
             state.inlet = Some(profile.clone());
@@ -1259,12 +1282,12 @@ fn attempt(
         return Err(Error::Cancelled);
     }
     sim.gravity(dt)?;
-    sim.candidate.push_openings(dt)?;
+    sim.candidate.push_openings(&sim.state, dt)?;
     if let Some(stream) = sim.candidate.stream.clone() {
         // These speeds carry the fluid through the next step. Take them from
         // its middle, or the waves would come half a step late.
         let inlet = stream.at(&sim.candidate, time + 0.5 * dt)?;
-        sim.candidate.inlet = Some(std::sync::Arc::new(inlet));
+        sim.candidate.inlet = Some(Arc::new(inlet));
         impose_inlets(&mut sim.candidate);
     }
     // A moving wall changes the pressure too much to save iterations.
