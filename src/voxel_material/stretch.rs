@@ -16,6 +16,8 @@ type Cell = [usize; 3];
 const CLEARANCE: f64 = 3.;
 /// Neighbors differ by less than this, so all rules for equal voxels hold up.
 const MAX_GROWTH: f64 = 1.5;
+/// Longest edge of a voxel in the core over the shortest one.
+const MAX_RATIO: f64 = 8. * (1. + 1e-9);
 
 /// Factors on the sizes of the lattice.
 #[derive(Debug, PartialEq)]
@@ -82,7 +84,24 @@ impl StretchedGrid {
         domain: [[f64; 2]; 3],
         growth: f64,
     ) -> Result<Self, Error> {
-        let sound = spacing_m.is_normal() && spacing_m > 0. && growth > 1. && growth <= MAX_GROWTH;
+        Self::with_spacing([spacing_m; 3], core, domain, growth)
+    }
+
+    /// The same with a spacing for each axis, up to a ratio of 8. The flow along
+    /// a wing or a blade changes slowly, so voxels can be longer in that
+    /// direction.
+    pub fn with_spacing(
+        spacing_m: [f64; 3],
+        core: [[f64; 2]; 3],
+        domain: [[f64; 2]; 3],
+        growth: f64,
+    ) -> Result<Self, Error> {
+        let largest = spacing_m.into_iter().fold(0., f64::max);
+        let sound = spacing_m
+            .iter()
+            .all(|h| h.is_normal() && *h > 0. && largest <= MAX_RATIO * h)
+            && growth > 1.
+            && growth <= MAX_GROWTH;
         if !sound || core.iter().chain(&domain).flatten().any(|x| !x.is_finite()) {
             return Err(Error::InvalidSettings);
         }
@@ -91,6 +110,7 @@ impl StretchedGrid {
         let mut origin = [0.; 3];
         for d in 0..3 {
             let [low, high] = core[d];
+            let spacing_m = spacing_m[d];
             let cells = ((high - low) / spacing_m).round();
             let whole = ((high - low) / spacing_m - cells).abs() < 1e-6;
             if !whole || !(1. ..=1e4).contains(&cells) {
@@ -111,8 +131,8 @@ impl StretchedGrid {
             width[d] = widths;
         }
         let counts = [0, 1, 2].map(|d| width[d].len() as u64);
-        let lattice = GridGeometry::new(counts, [spacing_m; 3], origin)
-            .map_err(|_| Error::InvalidSettings)?;
+        let lattice =
+            GridGeometry::new(counts, spacing_m, origin).map_err(|_| Error::InvalidSettings)?;
         Ok(Self {
             stretch: Arc::new(Stretch::new(&lattice, width, range)),
             lattice,
