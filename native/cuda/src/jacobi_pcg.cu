@@ -87,6 +87,19 @@ __global__ void next_direction(double* direction, const double* z, double beta, 
     if (i < n) direction[i] = z[i] + beta * direction[i];
 }
 
+// Whether a weight is unusable or a source is not finite. The diagonal must be
+// positive, the other weights must not be negative.
+__global__ void find_bad_input(const double* stencil, const double* rhs, int n, int* bad) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    bool good = isfinite(rhs[i]) && stencil[i] > 0 && isfinite(stencil[i]);
+    for (int field = 1; field < 5; ++field) {
+        const double weight = stencil[size_t(field) * n + i];
+        good = good && weight >= 0 && isfinite(weight);
+    }
+    if (!good) atomicOr(bad, 1);
+}
+
 int blas_code(cublasStatus_t status) {
     return status == CUBLAS_STATUS_SUCCESS ? 0 : 10000 + status;
 }
@@ -179,6 +192,19 @@ extern "C" int rheon_cuda_pcg_start(Pcg* p, const double* const* fields, const d
     if (!code) code = cudaMemcpyAsync(p->residual(), rhs, p->vector_size(),
                                      cudaMemcpyHostToDevice, p->stream);
     if (!code) code = cudaMemsetAsync(p->pressure(), 0, p->vector_size(), p->stream);
+    // Checking the copies is much faster than checking on the host. The first
+    // direction gets written later, so its memory is free.
+    int bad = 0;
+    int* found = reinterpret_cast<int*>(p->direction());
+    if (!code) code = cudaMemsetAsync(found, 0, sizeof(int), p->stream);
+    if (!code) {
+        find_bad_input<<<blocks(p->count), block_size, 0, p->stream>>>(
+            p->stencil, p->residual(), p->count, found);
+        code = cudaGetLastError();
+    }
+    if (!code) code = cudaMemcpyAsync(&bad, found, sizeof(int), cudaMemcpyDeviceToHost, p->stream);
+    code = finish(*p, code);
+    if (!code && bad) return -4;
     if (!code && p->hierarchy.storage) code = p->hierarchy.prepare(p->stream);
     if (code) return finish(*p, code);
     return precondition(*p, true);

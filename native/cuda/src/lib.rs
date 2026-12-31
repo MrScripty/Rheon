@@ -265,14 +265,8 @@ impl Workspace {
         };
         let [x, y, z] = stencil.lower;
         let fields = [stencil.diagonal, stencil.dirichlet, x, y, z];
-        if rhs.len() != self.count
-            || rhs.iter().any(|x| !x.is_finite())
-            || fields.iter().any(|field| field.len() != self.count)
-            || stencil.diagonal.iter().any(|&d| !d.is_finite() || d <= 0.0)
-            || fields[1..]
-                .iter()
-                .any(|field| field.iter().any(|&v| !v.is_finite() || v < 0.0))
-        {
+        // The device checks the values themselves.
+        if rhs.len() != self.count || fields.iter().any(|field| field.len() != self.count) {
             return Err(Error::InvalidInput);
         }
         self.correct(correction)?;
