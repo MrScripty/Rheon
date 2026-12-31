@@ -5,7 +5,7 @@ use super::{
 };
 use crate::cut_cell::fragments::FragmentOwner;
 use crate::cut_cell::swept::{BRIEF, BodyMotion, PatchSweep};
-use crate::voxel_material::{VoxelMaterialState, sum_checked};
+use crate::voxel_material::{VoxelMaterialState, coordinate, sum_checked};
 use crate::{Axis, CutCellGeometry};
 
 #[derive(Clone, Copy, Default)]
@@ -23,6 +23,8 @@ pub(super) struct Panel {
     area: f64,
     speed: f64,
     rho_h: f64,
+    /// Real area per area of the lattice. See [State::unscale].
+    scale: f64,
 }
 
 #[derive(Clone, Default)]
@@ -335,6 +337,25 @@ impl Graph {
                 [None, None] => sweep.birth_density(owners, cancel)?,
             };
             panel.rho_h = multiply(rho, distance)?;
+            panel.scale = 1.;
+            if let Some(stretch) = &sweep.state.stretch {
+                // As for undivided faces, solve for the flux per lattice area.
+                let (axis, p, length) = match panel.cartesian {
+                    Some((axis, face)) => {
+                        let [nx, ny, _] = grid.face_counts(axis);
+                        let p = [face % nx, face / nx % ny, face / (nx * ny)];
+                        (axis, p, stretch.gap(axis.index(), p[axis.index()]))
+                    }
+                    None => {
+                        let axis = input.next.links()[i - count].axis;
+                        let p = coordinate(grid, owners[0].cell);
+                        (axis, p, stretch.width(axis.index(), p[axis.index()]))
+                    }
+                };
+                panel.scale = stretch.area(axis.index(), p);
+                panel.speed *= panel.scale;
+                panel.rho_h *= length / panel.scale;
+            }
             panel.weight = divide(panel.area, panel.rho_h)?;
             for p in panel.ports {
                 if let Some(k) = p.index {
@@ -407,7 +428,7 @@ impl Graph {
             let q = multiply(panel.area, speed)?;
             *flow = FragmentFlow {
                 rate_m3_s: q,
-                velocity_m_s: speed,
+                velocity_m_s: speed / panel.scale,
             };
             panel.add_balance(&mut self.rows, q)?;
             if let Some((axis, f)) = panel.cartesian {

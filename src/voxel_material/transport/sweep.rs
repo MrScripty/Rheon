@@ -77,7 +77,7 @@ impl TransportWorkspace {
             &mut memory,
         )?;
         let mut report = MovingTransportReport::default();
-        graph.close(sweep.dt, self.grid.cell_volume(), &mut memory, &mut report)?;
+        graph.close(sweep.dt, state, &mut memory, &mut report)?;
         graph.merge_rates(sweep.rates)?;
         let tree = FluxTree::swept(start, end, &graph.separated, state.open, memory.remaining())
             .map_err(|e| match e {

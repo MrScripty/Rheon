@@ -43,6 +43,40 @@ fn flat() -> StretchedGrid {
     StretchedGrid::with_spacing([H, 0.5 * H, 0.75 * H], CORE, DOMAIN, 1.25).unwrap()
 }
 
+/// Layers of all widths cut the body. The tank is the same.
+fn uneven() -> StretchedGrid {
+    let planes = [0, 1, 2].map(|d| {
+        let [low, high] = DOMAIN[d];
+        let narrow = [0.62, 1.1, 0.77][d];
+        let mut below = vec![narrow];
+        let mut above = vec![narrow];
+        for (side, end) in [(&mut below, low), (&mut above, high)] {
+            let sign = (end - narrow).signum();
+            let room = (end - narrow).abs();
+            // The widths grow by a constant ratio.
+            let widths = (0..).map(|i| 0.6 * H * 1.12_f64.powi(i));
+            let mut sum = 0.;
+            let widths = widths
+                .take_while(|w| {
+                    sum += w;
+                    sum <= room
+                })
+                .collect::<Vec<_>>();
+            let scale = room / widths.iter().sum::<f64>();
+            let mut from = 0.;
+            for w in widths {
+                from += scale * w;
+                side.push(narrow + sign * from);
+            }
+        }
+        below.reverse();
+        below.pop();
+        below.extend(above);
+        below
+    });
+    StretchedGrid::from_planes(planes.each_ref().map(Vec::as_slice)).unwrap()
+}
+
 fn setup(
     grid: &StretchedGrid,
     center: [f64; 3],
@@ -149,6 +183,7 @@ fn a_body_that_drifts_with_a_stream_leaves_it_uniform_on_the_gpu() {
 fn water_with_a_flat_surface_stays_at_rest() {
     rest(&grid());
     rest(&flat());
+    rest(&uneven());
 }
 
 #[test]
@@ -191,6 +226,12 @@ fn rest(grid: &StretchedGrid) {
             let water = report.transport.phase_volumes[0];
             let body = tank.state().cut_cell_geometry().unwrap().solid_volume_m3();
             if level > 2. {
+                // The lattice shows another volume outside of the core.
+                let body = if grid.cell_len() == uneven().cell_len() {
+                    4. / 3. * 0.31_f64.powi(3)
+                } else {
+                    body
+                };
                 let expected = 6.5 * 3.75 * (level + 2.) - body;
                 assert!((water - expected).abs() < 1e-8, "{water} {expected}");
                 // Buoyancy of the submerged body.
@@ -211,7 +252,7 @@ fn rest(grid: &StretchedGrid) {
 }
 
 #[test]
-fn bodies_must_keep_away_from_wider_voxels() {
+fn moving_bodies_must_keep_away_from_wider_voxels() {
     let grid = grid();
     let initial = vec![1.; grid.cell_len()];
     let backend = PressureBackend::Multigrid;
@@ -225,21 +266,20 @@ fn bodies_must_keep_away_from_wider_voxels() {
             backend,
         )
     };
-    assert!(matches!(
-        make(0.6),
-        Err(VoxelMaterialError::MovingGeometry(_))
-    ));
-    let mut tank = make(0.7).unwrap();
-    let before = tank.state().time();
     let back = RigidWallVelocity {
         translation_m_s: [-1., 0., 0.],
         ..STILL
     };
-    assert!(matches!(
-        tank.step(0.05, back, |_| false),
-        Err(VoxelMaterialError::MovingGeometry(_))
-    ));
-    assert_eq!(tank.state().time(), before);
+    for x in [0.6, 0.7] {
+        let mut tank = make(x).unwrap();
+        assert!(matches!(
+            tank.step(0.05, back, |_| false),
+            Err(VoxelMaterialError::MovingGeometry(_))
+        ));
+        assert_eq!(tank.state().time(), 0.);
+        // At rest it may touch them.
+        tank.step(0.01, STILL, |_| false).unwrap();
+    }
 }
 
 /// Water of viscosity `nu` that slides past all of a tank at `speed`, with

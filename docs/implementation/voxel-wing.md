@@ -91,8 +91,9 @@ lift:
 | 8° | 64 | 0.202 | 0.197 | 0.342 | 0.360 |
 
 - The remaining error of the lift falls slowly from 32 to 64 voxels. Its cause is
-  not known. Smaller voxels only at the nose would show whether the grid is to blame,
-  but the [core](voxel-stretched-grid.md) has a single voxel size.
+  not known. [Narrow layers at the nose and the
+  tail](voxel-stretched-grid.md#narrow-layers-at-the-nose-and-tail-of-a-wing) were not
+  tried here yet.
 - The first stream of this example was only 6 chords wide. That raised the drag at 8°
   by about 4% and the lift by 2% to 5%.
 - Earlier trials at 0° found no gain from the limited method in more voxels. They used

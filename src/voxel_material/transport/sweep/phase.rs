@@ -217,11 +217,11 @@ impl Rows<'_, '_> {
     }
 
     fn size(&self, i: usize) -> f64 {
-        // Divided voxels only exist in the core.
-        if self.state.stretch.is_none() || i >= self.graph.n {
+        if self.state.stretch.is_none() {
             return 1.;
         }
-        self.state.size(coordinate(self.state.geometry(), i))
+        let cell = self.graph.cell(i);
+        self.state.size(coordinate(self.state.geometry(), cell))
     }
 
     fn edges(&self, i: usize) -> impl Iterator<Item = Face> + '_ {
@@ -604,10 +604,10 @@ impl Rows<'_, '_> {
                 .max((actual[1] - parts.volume[1]).abs()),
         )?;
         let closure = if i < self.graph.n {
-            workspace.residual[i].abs() / self.size(i)
+            workspace.residual[i].abs()
         } else {
             fragment_error
-        };
+        } / self.size(i);
         let budget = roundoff(128, scale)? + closure;
         if difference > budget {
             return Err(Error::Balance {
