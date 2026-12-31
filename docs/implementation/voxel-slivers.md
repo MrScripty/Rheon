@@ -37,6 +37,23 @@ above a stability limit is shortened by the excess plus 10%, to between 0.5 and
 step one fifth as long. There are at most 24 retries. Halving alone soon ends
 at poses so close together that they all fail for the same reason.
 
+## Flow through pinholes
+
+A corner can also leave an opening of a thousandth of a face between two
+pockets. Water on one side drives air through it at tens of m/s.
+
+- The fluid carries its momentum through a pocket. An opening keeps its
+  difference from the mean flow of the face only as far as the flow upstream has
+  the same difference. The speed then settles near √(p/ρ). It used to grow without
+  bound.
+- The limit on speed × step / voxel size uses the mean speed through a face, without
+  regard to direction. The flow through a pinhole is implicit in time, so it does
+  not need a limit of its own.
+
+A column of water that collapses against a box turned by 17° needed 179 steps
+for 0.25 s on 16³ voxels. Now it needs 86. On 32³ voxels, the number of steps for the first
+0.2 s fell from about 300 to 128, and the fastest opening from 223 to 64 m/s.
+
 ## Search for poses that fail
 
 An empty jug with 48 sides tips by 80° about its rim in 1.5 s on a grid of

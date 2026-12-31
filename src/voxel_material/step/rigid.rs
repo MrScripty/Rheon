@@ -64,7 +64,8 @@ pub struct MovingCutStep {
     /// Projection enforcing the instantaneous wall velocity at the new pose.
     pub projection: ProjectionReport,
     /// Largest endpoint face speed times dt divided by its normal grid
-    /// spacing. Includes individual split apertures before area averaging.
+    /// spacing. Where a wall divides the fluid, this is the mean speed through
+    /// the face without regard to direction.
     pub endpoint_courant: f64,
     /// Old total wet volume minus new total wet volume, in m³.
     pub geometry_residual_m3: f64,
@@ -1023,19 +1024,33 @@ fn aggregate(err: Error, used: usize, limit: usize) -> Error {
 // normal speed is too large to resolve with the current step. Check the
 // endpoint independently of the time-integrated transport. A retry then
 // resamples the whole motion, preserving both pressure constraints.
+// Where a wall divides the fluid, take the mean speed through a face without
+// regard to direction. Both sides of a blade then count, but the flow through
+// a pinhole beside a larger opening does not set the step of the whole tank.
 fn endpoint_courant(state: &State, fragments: Option<&Fragments>, dt: f64) -> Result<f64, Error> {
     let mut speeds = Axis::ALL.map(|a| {
         let speeds = state.velocity(a);
         crate::parallel::maximum(0., speeds.len(), |i| speeds[i].abs())
     });
     if let Some(fragments) = fragments {
-        for patch in fragments.apertures() {
-            let d = patch.axis.index();
-            speeds[d] = speeds[d].max(patch.velocity_m_s.abs());
+        let mut rate = 0.;
+        let mut area = 0.;
+        let mut patches = fragments.apertures().peekable();
+        while let Some(patch) = patches.next() {
+            rate += patch.area_m2 * patch.velocity_m_s.abs();
+            area += patch.area_m2;
+            let same = |next: &FragmentAperture| (next.axis, next.face) == (patch.axis, patch.face);
+            if !patches.peek().is_some_and(same) {
+                let d = patch.axis.index();
+                speeds[d] = speeds[d].max(rate / area);
+                [rate, area] = [0.; 2];
+            }
         }
+        let h = state.geometry().spacing();
         for link in fragments.connections() {
             let d = link.axis.index();
-            speeds[d] = speeds[d].max(link.velocity_m_s.abs());
+            let share = link.area_m2 / (h[(d + 1) % 3] * h[(d + 2) % 3]);
+            speeds[d] = speeds[d].max(share.min(1.) * link.velocity_m_s.abs());
         }
     }
     let mut actual = 0_f64;
@@ -1152,7 +1167,8 @@ fn attempt(
         sweep_pressure_work_j =
             checked(sweep_pressure_work_j + data.work_correction(&pressure, sweep.pressure)?)?;
         let flows = carried.as_ref().map_or(&patches, |c| &c.patches);
-        data.next.store_relative_velocity(flows)?;
+        data.next
+            .store_relative_velocity(sim.state.geometry(), flows, dt)?;
     }
     let mut sweep_loads = if let Some(carried) = &mut carried {
         std::mem::take(&mut carried.loads)
