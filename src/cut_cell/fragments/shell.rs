@@ -288,7 +288,7 @@ impl Section<'_> {
                 {
                     return Ok(());
                 }
-                polygon = polygon.slab(d, lo, hi)?;
+                polygon = polygon.slab_of(&triangle, d, lo, hi)?;
                 if polygon.empty() {
                     return Ok(());
                 }

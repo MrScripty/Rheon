@@ -363,7 +363,7 @@ impl Section<'_> {
                 poly = poly.above(d, base, direction)?;
             }
             for j in [e, f] {
-                poly = poly.slab(j, bounds.lo[j], bounds.hi[j])?;
+                poly = poly.slab_of(&triangle, j, bounds.lo[j], bounds.hi[j])?;
                 if poly.empty() {
                     return Ok(());
                 }

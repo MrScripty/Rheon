@@ -122,7 +122,12 @@ impl Search<'_, '_> {
             }
             self.remaining -= 1;
             let [low, high] = plane.split(bounds);
-            let status = [self.inspect(low, root)?, self.inspect(high, root)?];
+            let first = self.inspect(low, root)?;
+            // Two boxes suffice only if both have a proof.
+            if limit == 2 && !matches!(first, Child::Wet(_)) {
+                continue;
+            }
+            let status = [first, self.inspect(high, root)?];
             match status {
                 [Child::Wet(a), Child::Wet(b)] => {
                     accepted += 1;

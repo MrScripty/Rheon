@@ -51,11 +51,10 @@ impl Tree<'_, '_> {
             crossed: false,
         };
         for (section, wet) in self.sections.iter().zip(&mut node.wet) {
-            *wet = section.volume(bounds)?.value > 0.;
-            if *wet
-                && !Walls::collect(section, bounds)?.connected(bounds)
-                && !visible_edge(section, bounds)?
-            {
+            let walls = Walls::collect(section, bounds)?;
+            // The volume takes much longer than the walls.
+            *wet = walls.wet_corner() || section.volume(bounds)?.value > 0.;
+            if *wet && !walls.connected(bounds) && !visible_edge(section, bounds)? {
                 node.proven = false;
             }
         }
@@ -73,8 +72,11 @@ impl Tree<'_, '_> {
     /// that gains nothing, so its boxes stay long and few.
     fn bisect(&self, parent: Bounds) -> Result<[Node; 2]> {
         let extent = |axis: Axis| parent.hi[axis.index()] - parent.lo[axis.index()];
-        let mut best: Option<(f64, f64, [Node; 2])> = None;
-        for axis in Axis::ALL {
+        let whole: f64 = Axis::ALL.into_iter().map(extent).product();
+        let mut axes = Axis::ALL;
+        axes.sort_by(|&a, &b| extent(b).total_cmp(&extent(a)));
+        let mut best: Option<(f64, [Node; 2])> = None;
+        for axis in axes {
             if extent(axis) <= THIN {
                 continue;
             }
@@ -87,15 +89,16 @@ impl Tree<'_, '_> {
             };
             let nodes = [half(0)?, half(1)?];
             let proven = nodes.iter().filter(|n| n.proven).map(|n| n.volume).sum();
-            let length = extent(axis);
-            if best
-                .as_ref()
-                .is_none_or(|&(p, l, _)| proven > p || (proven == p && length > l))
-            {
-                best = Some((proven, length, nodes));
+            // The longest axis comes first and wins a tie.
+            if best.as_ref().is_none_or(|&(p, _)| proven > p) {
+                best = Some((proven, nodes));
+            }
+            // The boxes are dyadic, so this sum is exact.
+            if proven == whole {
+                break;
             }
         }
-        best.map(|(.., nodes)| nodes).ok_or(Error::InvalidShell)
+        best.map(|(_, nodes)| nodes).ok_or(Error::InvalidShell)
     }
 
     fn divide(&mut self, cell: usize) -> Result<()> {
