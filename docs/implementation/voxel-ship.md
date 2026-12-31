@@ -33,6 +33,7 @@ Froude number of 0.316 and a Reynolds number of 7.04 million:
 | ---: | ---: | ---: | ---: |
 | 60 | 4.68 | 2.71 | 1.96 |
 | 120 | 4.87 | 3.01 | 1.86 |
+| 160 | 4.92 | 3.10 | 1.82 |
 | Solution on a fitted grid | 4.81 | 3.16 | 1.65 |
 | Measured | 4.80 | | |
 
@@ -41,10 +42,15 @@ extrapolated to an infinitely fine grid, are quoted in [Orych's
 thesis](https://publications.lib.chalmers.se/records/fulltext/176584/176584.pdf),
 table 4.
 
-- With 120 voxels the total is 1.5% above the measurement. The friction is 5% too
-  low and the pressure drag 13% too high, so a part of the error cancels.
+- With 160 voxels the total is 2.5% above the measurement, and with 120 voxels 1.5%.
+  Finer voxels bring both parts closer to the fitted solution but the total further
+  from it, because their errors have opposite signs. With 160 voxels the friction is
+  2% too low and the pressure drag 10% too high.
 - With 60 voxels the total is as close only by chance. Both parts have larger errors.
-- The mean over the last two periods agrees in all digits shown.
+- The mean over the last two periods agrees in all digits shown up to 120 voxels, and
+  within 0.2% at 160.
+- At a Froude number of 0.25 and with 120 voxels the total is 4.37 (friction 3.15,
+  pressure 1.23). The measurement is 4.20, so the error of 4% is larger at this speed.
 - At 120 voxels 11 of 4527 steps had to be repeated with a shorter time, at 60 voxels
   none.
 
