@@ -5,10 +5,10 @@
 mod remap;
 use super::{FluidFragment, FragmentAperture, FragmentConnection};
 use crate::{
-    CutCellError, CutCellGeometry,
+    CutCellError, CutCellGeometry, GridGeometry,
     cut_cell::{
         MAX_PARTS,
-        fragments::{FragmentCell, FragmentGeometry, FragmentLayout, FragmentOwner},
+        fragments::{FragmentCell, FragmentFace, FragmentGeometry, FragmentLayout, FragmentOwner},
         swept::BodyMotion,
     },
     voxel_material::{
@@ -18,6 +18,8 @@ use crate::{
     },
 };
 pub(in crate::voxel_material) use remap::distribute;
+
+use std::ops::Range;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -372,27 +374,73 @@ impl Fragments {
         self.sample_links(state)
     }
 
-    // MAC transport updates the total staggered momentum. Carry the
-    // difference of each aperture from the new-area mean separately.
-    // Adding it back cannot change the mean volume velocity supplied by
-    // the momentum, wall traction and gravity predictor.
-    pub fn store_relative_velocity(&mut self, patches: &[FragmentFlow]) -> Result<()> {
+    /// Keep the difference of each opening from the mean flow through its
+    /// face. MAC transport moves the mean. Adding the difference back cannot
+    /// change the volume flow from momentum, wall traction and gravity.
+    ///
+    /// The fluid carries the difference along with it. An opening takes that of
+    /// the pocket upstream, which is zero where the flow comes from an
+    /// undivided voxel. Without this, a pressure difference would speed up the
+    /// flow through a pinhole forever.
+    pub fn store_relative_velocity(
+        &mut self,
+        grid: &GridGeometry,
+        patches: &[FragmentFlow],
+        dt: f64,
+    ) -> Result<()> {
         let faces = self.geometry.faces();
+        // Mean speed through some openings of a face.
+        let mean = |range: Range<usize>, keep: &dyn Fn(&FragmentFace) -> bool| {
+            let mut sum = [0.; 2];
+            for i in range.filter(|&i| keep(&faces[i])) {
+                sum[0] += faces[i].area_m2;
+                sum[1] += faces[i].area_m2 * patches[i].velocity_m_s;
+            }
+            (sum[0] > 0.).then(|| sum[1] / sum[0])
+        };
         let mut start = 0;
         for group in faces.chunk_by(|a, b| a.axis == b.axis && a.face == b.face) {
-            let end = start + group.len();
-            let mut area = 0.;
+            let range = start..start + group.len();
+            start = range.end;
+            let Some(all) = mean(range.clone(), &|_| true) else {
+                continue;
+            };
+            let single = group.iter().filter(|f| f.area_m2 > 0.).count() == 1;
             let mut rate = 0.;
-            for (g, patch) in group.iter().zip(&patches[start..end]) {
-                area += g.area_m2;
-                rate += g.area_m2 * patch.velocity_m_s;
-            }
-            for i in start..end {
-                if faces[i].area_m2 > 0. {
-                    self.velocity[i] = checked(patches[i].velocity_m_s - rate / area)?;
+            let mut area = 0.;
+            for i in range.clone().filter(|&i| faces[i].area_m2 > 0.) {
+                let speed = patches[i].velocity_m_s;
+                let mut own = speed - all;
+                if !single {
+                    let d = faces[i].axis.index();
+                    let stride = grid.counts()[..d].iter().product::<usize>();
+                    let from = [faces[i].high, faces[i].low][usize::from(speed > 0.)];
+                    // The other face of the voxel upstream, unless it is a wall.
+                    let p = coordinate(grid, from.cell)[d];
+                    let behind = if speed > 0. && p > 0 {
+                        Some([from.cell - stride, from.cell])
+                    } else if speed < 0. && p + 1 < grid.counts()[d] {
+                        Some([from.cell, from.cell + stride])
+                    } else {
+                        None
+                    };
+                    let upstream = behind.and_then(|[low, high]| {
+                        let owned = self.geometry.face_owners(low, high);
+                        let same = |f: &FragmentFace| [f.low.cell, f.high.cell] == [low, high];
+                        let part = |f: &FragmentFace| same(f) && (f.low == from || f.high == from);
+                        Some(mean(owned.clone(), &part)? - mean(owned, &same)?)
+                    });
+                    // Implicit in time, so that any step is stable.
+                    let passed = dt * speed.abs() / grid.spacing()[d];
+                    own += passed / (1. + passed) * (upstream.unwrap_or(0.) - own);
                 }
+                self.velocity[i] = checked(own)?;
+                area += faces[i].area_m2;
+                rate += faces[i].area_m2 * own;
             }
-            start = end;
+            for i in range.filter(|&i| faces[i].area_m2 > 0.) {
+                self.velocity[i] = checked(self.velocity[i] - rate / area)?;
+            }
         }
         Ok(())
     }

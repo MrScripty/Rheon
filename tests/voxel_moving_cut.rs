@@ -21,6 +21,8 @@ mod notches;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "voxel_moving_cut/oblique.rs"]
 mod oblique;
+#[path = "voxel_moving_cut/pinhole.rs"]
+mod pinhole;
 #[path = "voxel_moving_cut/pipe_mouth.rs"]
 mod pipe_mouth;
 #[path = "voxel_moving_cut/piston.rs"]
