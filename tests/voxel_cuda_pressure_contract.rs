@@ -252,6 +252,55 @@ fn cuda_rejects_an_incomplete_stencil_before_upload() {
 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
+fn cuda_rejects_weights_and_sources_that_make_no_sense() {
+    use rheon_cuda::{Error, Stencil, Workspace};
+    // More than one block of threads.
+    let shape = [6, 5, 7];
+    let n = 210;
+    for mut workspace in [
+        Workspace::new(shape).unwrap(),
+        Workspace::with_multigrid(shape).unwrap(),
+    ] {
+        // The diagonal, the boundary, three edges and the source.
+        let good = [8., 2., 1., 1., 1., 0.5].map(|value| vec![value; n]);
+        let mut begin = |fields: &[Vec<f64>; 6]| {
+            let [diagonal, dirichlet, x, y, z, rhs] = fields;
+            let lower = [&x[..], y, z];
+            let stencil = Stencil {
+                diagonal,
+                dirichlet,
+                lower,
+            };
+            workspace.begin(stencil, rhs).map(|_| ())
+        };
+        assert_eq!(begin(&good), Ok(()));
+        for field in 0..6 {
+            for at in [0, 127, 128, n - 1] {
+                for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.] {
+                    let mut bad = good.clone();
+                    bad[field][at] = value;
+                    if field == 5 && value == -1. {
+                        continue; // A source may have any sign.
+                    }
+                    assert_eq!(
+                        begin(&bad),
+                        Err(Error::InvalidInput),
+                        "{field} {at} {value}"
+                    );
+                }
+            }
+        }
+        let mut bad = good.clone();
+        bad[0][7] = 0.;
+        assert_eq!(begin(&bad), Err(Error::InvalidInput));
+        // The workspace still works.
+        assert_eq!(begin(&good), Ok(()));
+    }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
 fn cuda_multigrid_rejects_a_reference_outside_the_device_vectors() {
     use rheon_cuda::{Error, Stencil, Workspace};
     let mut workspace = Workspace::with_multigrid([4; 3]).unwrap();
