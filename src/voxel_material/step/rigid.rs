@@ -105,6 +105,9 @@ impl MovingCutStep {
 /// Trial durations, as fractions of an interval, for a cut that cannot be
 /// resolved at some end poses.
 const POSES: [f64; 6] = [1., 0.5, 0.8, 0.35, 0.65, 0.25];
+/// The same once steps are refused often. Then their length matters and not a
+/// single pose. A refused trial costs far less than a step.
+const LENGTHS: [f64; POSES.len()] = [1., 0.8, 0.65, 0.5, 0.35, 0.25];
 /// The next, shorter interval for those trials.
 const SHORTER: f64 = 0.2;
 const MAX_RETRIES: usize = 24;
@@ -843,6 +846,7 @@ impl MovingCutTank {
         if !max_dt.is_normal() || max_dt < 0. {
             return Err(Error::InvalidTimeStep);
         }
+        let trials = if self.pace.limited() { LENGTHS } else { POSES };
         let mut top = self.pace.first(max_dt);
         let mut dt = top;
         let mut retries = 0;
@@ -881,14 +885,14 @@ impl MovingCutTank {
                 ) => {
                     refused = true;
                     poses += 1;
-                    if poses == POSES.len() {
+                    if poses == trials.len() {
                         top *= SHORTER;
                         poses = 0;
                     }
                 }
                 _ => return Err(err),
             }
-            dt = top * POSES[poses];
+            dt = top * trials[poses];
             let time = self.state().time();
             if retries == MAX_RETRIES || !dt.is_normal() || time + dt <= time {
                 return Err(err);

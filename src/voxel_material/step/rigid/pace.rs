@@ -6,7 +6,7 @@
 /// unresolved pose says nothing about the next step.
 const STEPS: u32 = 2;
 /// Largest ratio between consecutive trials then.
-const GROWTH: f64 = 1.2;
+const GROWTH: f64 = 1.3;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct Pace {
@@ -18,9 +18,14 @@ pub(super) struct Pace {
 }
 
 impl Pace {
+    /// Whether refused poses keep the steps short.
+    pub(super) fn limited(self) -> bool {
+        self.count >= STEPS
+    }
+
     /// First trial of a step of up to `max_dt`.
     pub(super) fn first(self, max_dt: f64) -> f64 {
-        if self.count < STEPS {
+        if !self.limited() {
             max_dt
         } else {
             max_dt.min(GROWTH * self.dt)
@@ -58,17 +63,18 @@ mod tests {
         pace.accept(1., 0.5, true);
         assert_eq!(pace.first(1.), 1.);
         pace.accept(1., 0.5, true);
-        assert_eq!(pace.first(1.), 0.6);
+        assert_eq!(pace.first(1.), 0.65);
+        assert!(pace.limited());
         // A short request does not count.
         pace.accept(0.1, 0.1, false);
-        assert_eq!(pace.first(1.), 0.6);
+        assert_eq!(pace.first(1.), 0.65);
         // The trials grow until the whole request passes again.
         let mut steps = 0;
         while pace.first(1.) < 1. {
             pace.accept(1., pace.first(1.), false);
             steps += 1;
         }
-        assert_eq!(steps, 3);
+        assert_eq!(steps, 2);
         pace.accept(1., 1., false);
         pace.accept(1., 0.5, true);
         assert_eq!(pace.first(1.), 1.);
