@@ -37,6 +37,12 @@ above a stability limit is shortened by the excess plus 10%, to between 0.5 and
 step one fifth as long. There are at most 24 retries. Halving alone soon ends
 at poses so close together that they all fail for the same reason.
 
+If two steps in a row fail like this, the length of the step matters rather than single
+poses, as with the thin edge of a turning blade. The next steps then start with 1.3
+times the last length that worked, and try 0.8, 0.65, 0.5, 0.35 and 0.25 of it. A
+failed trial costs about a sixth of a step. With a ship propeller, this saves
+21% of the steps and 10% of the time compared to a growth of 1.2 and the order above.
+
 ## Flow through pinholes
 
 A corner can also leave an opening of a thousandth of a face between two
