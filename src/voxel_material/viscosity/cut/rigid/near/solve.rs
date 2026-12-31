@@ -96,7 +96,9 @@ struct Part {
     loads: Vec<(usize, usize, f64, Point)>,
     /// Shear force and mean inverse distance of each patch.
     patches: Vec<(usize, Point, f64)>,
-    ends: [[Point; 2]; 3],
+    /// Forces on the sides of the tank as the axis and side, the direction,
+    /// the force and its position.
+    ends: Vec<((usize, usize), usize, f64, Point)>,
     fixed: Point,
 }
 
@@ -346,11 +348,10 @@ impl Near<'_> {
             }
             for d in 0..3 {
                 ws.constrained_solid_shear_n[d] += part.fixed[d];
-                for side in 0..2 {
-                    for a in 0..3 {
-                        ws.domain_wall_force_n[d][side][a] += part.ends[d][side][a];
-                    }
-                }
+            }
+            for ((d, side), a, force, at) in part.ends {
+                ws.domain_wall_force_n[d][side][a] += force;
+                ws.add_wall_torque((d, side), a, force, at);
             }
         }
         // Backward Euler damps more than the losses at the final speeds. The
@@ -391,7 +392,10 @@ impl Near<'_> {
                 part.power += force * self.speed(term.site);
             }
             if let Source::End(axis, side) = strain.source {
-                part.ends[axis][side][d] += force;
+                let n = self.state.geometry().counts()[axis];
+                let mut at = site.position;
+                at[axis] = self.state.plane_m(axis, side * n);
+                part.ends.push(((axis, side), d, force, at));
             }
             let mut load = |force: f64, at: Point| {
                 if force == 0. {

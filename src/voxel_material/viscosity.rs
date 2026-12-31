@@ -457,6 +457,8 @@ pub(crate) struct MaterialViscosityWorkspace {
     body_reactions: [ForceTorque; crate::cut_cell::MAX_CUT_BODIES],
     constrained_solid_shear_n: [f64; 3],
     domain_wall_force_n: [[[f64; 3]; 2]; 3],
+    /// Moments of these forces about the origin of the coordinates.
+    domain_wall_torque_n_m: [[[f64; 3]; 2]; 3],
     prescribed_power: f64,
     /// Rate of the extra damping by implicit friction, and the imbalance
     /// that its solver leaves.
@@ -488,6 +490,7 @@ impl MaterialViscosityWorkspace {
             body_reactions: Default::default(),
             constrained_solid_shear_n: [0.; 3],
             domain_wall_force_n: [[[0.0; 3]; 2]; 3],
+            domain_wall_torque_n_m: [[[0.0; 3]; 2]; 3],
             prescribed_power: 0.0,
             implicit_power: 0.,
             implicit_slack: 0.,
@@ -641,6 +644,7 @@ impl MaterialViscosityWorkspace {
         self.body_reactions = Default::default();
         self.constrained_solid_shear_n = [0.; 3];
         self.domain_wall_force_n = [[[0.0; 3]; 2]; 3];
+        self.domain_wall_torque_n_m = [[[0.0; 3]; 2]; 3];
         self.prescribed_power = 0.0;
         self.implicit_power = 0.;
         self.implicit_slack = 0.;
@@ -922,12 +926,34 @@ impl MaterialViscosityWorkspace {
                             )?;
                             let force = &mut self.domain_wall_force_n[d][side][a];
                             *force = checked(*force + reaction)?;
+                            let mut at = state.face_middle_m(tangent, p);
+                            at[d] = state.plane_m(d, side * counts[d]);
+                            self.add_wall_torque((d, side), a, reaction, at);
                         }
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Moment about the origin of a force along `a` on a side of the domain.
+    fn add_wall_torque(&mut self, (d, side): (usize, usize), a: usize, force: f64, at: [f64; 3]) {
+        let [b, c] = [(a + 1) % 3, (a + 2) % 3];
+        let torque = &mut self.domain_wall_torque_n_m[d][side];
+        torque[b] += at[c] * force;
+        torque[c] -= at[b] * force;
+    }
+
+    /// Friction on the sides of the domain in the last step, with moments
+    /// about the origin of the coordinates.
+    pub(in crate::voxel_material) fn domain_wall_loads(&self) -> [[ForceTorque; 2]; 3] {
+        std::array::from_fn(|d| {
+            std::array::from_fn(|side| ForceTorque {
+                force_n: self.domain_wall_force_n[d][side],
+                torque_n_m: self.domain_wall_torque_n_m[d][side],
+            })
+        })
     }
 
     fn assemble_solid_shear(

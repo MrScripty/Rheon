@@ -8,6 +8,7 @@ mod pace;
 #[cfg(test)]
 mod rows_tests;
 mod tag;
+mod wall_load;
 use super::{
     MaterialPair, MomentumTransport, OccupiedSolid, PressureBackend, ProjectionReport, SolidMotion,
     ViscosityReport, VoxelMaterialConfig, VoxelMaterialError as Error, VoxelMaterialPhysics,
@@ -34,6 +35,7 @@ use carried::Carried;
 pub use free::{FreeBody, FreeBodyStep};
 pub use load::BodyLoad;
 use pace::Pace;
+pub use wall_load::TankWallLoad;
 
 /// An experimental world-fixed Cartesian tank with prescribed rigid
 /// cut meshes. Supply motion to [Self::step] or [Self::step_bodies].
@@ -43,6 +45,7 @@ pub struct MovingCutTank {
     report: Option<MovingCutStep>,
     fragments: Option<Fragments>,
     loads: Vec<BodyLoad>,
+    wall_loads: wall_load::Sides<TankWallLoad>,
     pace: Pace,
 }
 
@@ -159,6 +162,7 @@ impl MovingCutTank {
             pace: Pace::default(),
             fragments: None,
             loads: Vec::new(),
+            wall_loads: Default::default(),
         })
     }
 
@@ -975,7 +979,7 @@ impl MovingCutTank {
             free,
             cancelled,
         );
-        let (report, reference, budgets, loads) = match accepted {
+        let (report, reference, budgets, (loads, wall_loads)) = match accepted {
             Ok(accepted) => accepted,
             Err(err) => {
                 sim.candidate.set_cut_pose(&start);
@@ -999,6 +1003,7 @@ impl MovingCutTank {
             tag.commit();
         }
         self.loads = loads;
+        self.wall_loads = wall_loads;
         self.report = Some(report);
         Ok(report)
     }
@@ -1043,8 +1048,14 @@ fn endpoint_courant(state: &State, fragments: Option<&Fragments>, dt: f64) -> Re
     Ok(actual)
 }
 
-/// Report, reference volumes, their budgets and the load on each body.
-type Accepted = (MovingCutStep, [f64; 2], [f64; 2], Vec<BodyLoad>);
+/// Report, reference volumes, their budgets and the loads on the bodies and
+/// on the sides of the tank.
+type Accepted = (
+    MovingCutStep,
+    [f64; 2],
+    [f64; 2],
+    (Vec<BodyLoad>, wall_load::Sides<TankWallLoad>),
+);
 
 #[expect(clippy::too_many_arguments)]
 fn attempt(
@@ -1148,6 +1159,14 @@ fn attempt(
     } else {
         let parts = interval.as_deref().map(|data| (data, pressure.as_slice()));
         load::sweep(&sim.state, next, parts, sweep.pressure, wall, dt)?
+    };
+    let start = sim
+        .state
+        .cut_cell_geometry()
+        .ok_or(Error::GeometryMismatch)?;
+    let sweep_on_sides = match &carried {
+        Some(carried) => carried.sides,
+        None => wall_load::pressure_on_sides(&sim.state, [start, next], sweep.pressure, [0.; 3])?,
     };
     let transport_used = used
         .checked_add(allocated_bytes)
@@ -1311,6 +1330,13 @@ fn attempt(
         (&sweep_loads, sim.viscosity.body_reactions()),
         sim.config.gravity,
     )?;
+    let wall_loads = wall_load::combine(
+        [
+            sweep_on_sides,
+            wall_load::pressure_on_sides(trial, [next, next], &trial.pressure, sim.config.gravity)?,
+        ],
+        sim.viscosity.domain_wall_loads(),
+    );
     trial.pressure_available = true;
     trial.time = time;
     trial.generation = generation;
@@ -1334,6 +1360,6 @@ fn attempt(
         },
         reference,
         budgets,
-        loads,
+        (loads, wall_loads),
     ))
 }

@@ -104,6 +104,9 @@ length and power of the waves that a piston makes against theory.
 motion of a free body in them.
 The default simulation and its recordings retain donor phase transport.
 
+`MovingCutTank::wall_loads` returns the forces and moments on the outer sides of a tank. See
+[Loads on the walls of a tank](../../docs/implementation/voxel-wall-loads.md).
+
 In an empty tank with two free-slip ends, [exactly repeated planes](span.rs)
 with zero normal velocity are invariant in that direction. The geometric
 update closes phase volume within each independent plane. If the predictor,
