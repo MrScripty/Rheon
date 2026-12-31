@@ -50,7 +50,7 @@ pub use step::{
     CutPressureResponse, CutWallWork, ForcedCutReport, ForcedCutSimulation, FreeBody, FreeBodyStep,
     GeometricTank, MatchedPressure, MomentTransfer, MovingCutStep, MovingCutTank, NormalPressure,
     OpenMomentum, OpenSstSimulation, OscillatingInlet, RefinedCutCells, RefinedEnergy,
-    RefinedEnergyStage, RefinedOpenMomentum, RefinedStepReport, SubfacePressure,
+    RefinedEnergyStage, RefinedOpenMomentum, RefinedStepReport, SubfacePressure, TankWallLoad,
     TemporalDifference, TemporalTolerance, VoxelConstituents, VoxelMaterialConfig,
     VoxelMaterialPhysics, VoxelMaterialSimulation, VoxelMaterialStage, VoxelMaterialStepReport,
     WallBlock,

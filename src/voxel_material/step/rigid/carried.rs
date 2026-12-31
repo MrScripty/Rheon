@@ -5,7 +5,7 @@
 //! short step it can far exceed the physical one. Solve the same sweep in a
 //! frame that moves with the shift, where the wall only has its physical
 //! velocity relative to the fluid. The transported momentum uses this field.
-use super::{Error, Interval, Simulation, Stage, aggregate, load};
+use super::{Error, ForceTorque, Interval, Simulation, Stage, aggregate, load, wall_load};
 use crate::{
     Axis, CutCellGeometry,
     voxel_material::{
@@ -20,6 +20,8 @@ pub(super) struct Carried {
     pub patches: Vec<FragmentFlow>,
     /// Pressure load of this solve on each body about its pivot.
     pub loads: Vec<Motion>,
+    /// The same on the outer walls.
+    pub sides: wall_load::Sides<ForceTorque>,
     pub allocated_bytes: usize,
 }
 
@@ -76,11 +78,15 @@ impl Carried {
             .map_err(|e| aggregate(e, memory.used, memory.limit))
             .and_then(|out| {
                 let parts = Some((interval, out.pressure.as_slice()));
-                let loads = load::sweep(&sim.state, next, parts, out.base.pressure, wall, dt)?;
-                Ok((out.patches, loads))
+                let p = out.base.pressure;
+                let loads = load::sweep(&sim.state, next, parts, p, wall, dt)?;
+                let start = sim.state.cut_cell_geometry();
+                let poses = [start.ok_or(Error::GeometryMismatch)?, next];
+                let sides = wall_load::pressure_on_sides(&sim.state, poses, p, [0.; 3])?;
+                Ok((out.patches, loads, sides))
             });
         std::mem::swap(&mut sim.state.velocity, &mut velocity);
-        let (mut patches, loads) = solved?;
+        let (mut patches, loads, sides) = solved?;
         let start = sim
             .state
             .cut_cell_geometry()
@@ -105,6 +111,7 @@ impl Carried {
             velocity,
             patches,
             loads,
+            sides,
             allocated_bytes: memory.used - used,
         })
     }

@@ -321,6 +321,30 @@ impl State {
         self.stretch.as_ref().map_or(1., |s| s.size(p))
     }
 
+    /// Position of a plane between two layers, or of an end, in m.
+    pub(crate) fn plane_m(&self, d: usize, i: usize) -> f64 {
+        self.stretch.as_ref().map_or_else(
+            || self.grid.origin()[d] + i as f64 * self.grid.spacing()[d],
+            |s| s.plane(d, i),
+        )
+    }
+
+    /// Position of the middle of a layer in m.
+    pub(crate) fn middle_m(&self, d: usize, i: usize) -> f64 {
+        0.5 * self.plane_m(d, i) + 0.5 * self.plane_m(d, i + 1)
+    }
+
+    /// Centre of a face in m.
+    pub(crate) fn face_middle_m(&self, axis: Axis, p: Cell) -> Point {
+        std::array::from_fn(|d| {
+            if d == axis.index() {
+                self.plane_m(d, p[d])
+            } else {
+                self.middle_m(d, p[d])
+            }
+        })
+    }
+
     /// Share of the low voxel in the distance across a face.
     pub(crate) fn low_share(&self, d: usize, low: usize, high: usize) -> f64 {
         self.stretch.as_ref().map_or(0.5, |s| {
