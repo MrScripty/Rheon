@@ -22,8 +22,8 @@ general code. So does any piece of a row in which a number is too small or too l
 ## Results stay the same
 
 Speeds, pressures and fractions agree with the general code to rounding. The
-friction forces, the phases and the flow into the pressure solve still agree in
-every bit. Momentum uses a simpler form:
+phases and the flow into the pressure solve still agree in every bit, and so do the
+friction forces between equal layers without eddies. Momentum uses a simpler form:
 
 - Each link between two faces gets one mass and one speed. The upper and the lower
   face use the same two numbers, so no momentum gets lost between them.
@@ -116,6 +116,25 @@ branches. The other pass ran almost on one thread, because the voxels that hold
 both a wall and the surface took turns. It also fitted a surface to traces of
 water that only rounding had left in the air. Such remainders are now removed. A
 mixture that is the same everywhere keeps even the smallest trace.
+
+### Friction with eddies or growing layers
+
+Here every face used to work out the volumes, areas and stability limits of its six
+strains again. All of these are products of sizes along single axes. They now come
+from tables with one value per layer, made once per step, and only the viscosity
+differs from voxel to voxel. The forces agree with the general code within 1e-13 of
+the largest one.
+
+The hull in waves with 100 voxels per length has 581,000 voxels. One pair of
+profiled runs on four CPU threads, with the pressure on the GPU, gave these times:
+
+| Pass | CPU time per step before (ms) | After (ms) |
+| --- | ---: | ---: |
+| Friction in whole rows | 448 | 221 |
+| Friction next to walls and the surface, unchanged | 236 | 211 |
+
+The second row shows the noise between the runs. In a shorter comparison with 60
+voxels per length all printed digits were the same over 65 steps.
 
 ## Momentum on the GPU
 
