@@ -37,6 +37,7 @@ total drag as an estimate.
 | 1e6 | 12 | on | 0.00513 | 0.00440 | 0.00506 | 0.00469 |
 | 1.2e7 | 12 | on | 0.00347 | 0.00279 | 0.00314 | 0.00291 |
 | 1.2e7 | 24 | on | 0.00315 | 0.00296 | 0.00314 | 0.00291 |
+| 1.2e7 | 36 | on | 0.00309 | 0.00296 | 0.00314 | 0.00291 |
 | 1e9 | 12 | on | 0.00214 | 0.00150 | 0.00165 | 0.00153 |
 | 1.2e7 | 12 | off | 0.00071 | 0.00016 | 0.00314 | 0.00291 |
 | 1.2e7 | 24 | off | 0.00029 | 0.00022 | 0.00314 | 0.00291 |
@@ -44,7 +45,8 @@ total drag as an estimate.
 - The friction is within 6% of the line over three decades of the Reynolds number,
   even with 12 voxels per diameter.
 - The pressure drag is too high on the coarse grid: 0.00068 instead of about
-  0.0002 at 1.2e7. With 24 voxels it is 0.00019.
+  0.0002 at 1.2e7. With 24 voxels it is 0.00019
+  and with 36 it is 0.00013.
 - Without the model the voxels can't resolve the thin layer at the hull. The
   friction is then more than ten times too low, and a finer grid hardly helps.
 - The drag of the third and the last quarter of each run agree in all digits shown.
