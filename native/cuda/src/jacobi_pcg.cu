@@ -5,6 +5,7 @@
 #include <cmath>
 #include <memory>
 #include <new>
+#include <vector>
 
 // The current device is thread-local. Select the workspace's device and
 // restore the caller's selection when leaving the boundary.
@@ -271,6 +272,7 @@ extern "C" int rheon_cuda_pcg_read(Pcg* p, double* pressure) {
 #include "cut_strain.cuh"
 #include "cut_momentum.cuh"
 #include "sweep.cuh"
+#include "flow.cuh"
 #include "cut_phase.cuh"
 #include "cut_projection.cuh"
 #include "channel.cuh"

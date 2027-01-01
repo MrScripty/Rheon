@@ -11,6 +11,11 @@ pub use channel::{ChannelDevice, ChannelRows};
 mod correction;
 mod cut;
 pub use cut::{CutWorkspace, MomentumInput};
+mod flow;
+pub use flow::{
+    FlowAxis, FlowCopy, FlowDevice, FlowJoint, FlowLevel, FlowParameters, FlowReport, FlowStage,
+    FlowWall,
+};
 mod phase;
 pub use phase::{PhaseInput, PhaseOutput};
 mod projection;

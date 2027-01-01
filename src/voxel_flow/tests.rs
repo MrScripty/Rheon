@@ -2,7 +2,7 @@ use super::{body::wall_stress, *};
 use crate::{CollisionMesh, MeshPolicy};
 
 /// A sphere of diameter 1 at the origin.
-fn sphere() -> CollisionMesh {
+pub(super) fn sphere() -> CollisionMesh {
     let (rings, parts) = (16, 32);
     let mut vertices = vec![[0., 0., 0.5]];
     for r in 1..rings {
@@ -27,16 +27,16 @@ fn sphere() -> CollisionMesh {
     CollisionMesh::new(vertices, faces, MeshPolicy::ConvexSolid).unwrap()
 }
 
-fn around_sphere(cells: f64, boxes: u32) -> FlowGrid {
+pub(super) fn around_sphere(cells: f64, boxes: u32) -> FlowGrid {
     let tank = [[-4., 8.], [-4., 4.], [-4., 4.]];
     FlowGrid::around([[-0.5, 0.5]; 3], tank, 1. / cells, boxes, 0.5).unwrap()
 }
 
-fn laminar(reynolds: f64) -> FlowSettings {
+pub(super) fn laminar(reynolds: f64) -> FlowSettings {
     FlowSettings::new(1., 1., 1. / reynolds)
 }
 
-const MEMORY: usize = 1 << 30;
+pub(super) const MEMORY: usize = 1 << 30;
 
 #[test]
 fn a_uniform_stream_passes_all_boxes_unchanged() {

@@ -4,6 +4,10 @@
 //! half the spacing of the one around it, put small cubes only near the
 //! bodies. See `docs/implementation/voxel-flow.md`.
 mod body;
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+mod cuda;
+#[cfg(all(test, feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+mod cuda_tests;
 mod fields;
 mod grid;
 mod momentum;
@@ -18,7 +22,7 @@ pub use grid::{FlowBox, FlowGrid};
 use poisson::Poisson;
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FlowError {
     /// A value is not finite, has the wrong sign or is out of range.
     InvalidSettings,
@@ -31,6 +35,8 @@ pub enum FlowError {
     Pressure(f64),
     /// A speed or a load is no longer finite.
     Unstable,
+    /// The GPU is missing, too small or has failed.
+    Cuda(String),
 }
 
 impl fmt::Display for FlowError {
@@ -45,6 +51,7 @@ impl fmt::Display for FlowError {
                 write!(f, "pressure error is {rest:.1e} times the tolerance")
             }
             Self::Unstable => f.write_str("the flow is not finite"),
+            Self::Cuda(e) => f.write_str(e),
         }
     }
 }
@@ -141,7 +148,15 @@ pub struct VoxelFlow {
     change: Vec<Vec<f64>>,
     loads: Vec<FlowLoad>,
     time: f64,
+    #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+    device: Option<cuda::Device>,
+    /// Whether the GPU holds newer fields.
+    stale: bool,
 }
+
+/// Length of a step in s, pressure iterations, largest net flow of a cell per
+/// volume and friction of the walls of each box.
+type Moved = (f64, [usize; 3], f64, Vec<Friction>);
 
 /// Stages of a Runge-Kutta method that keeps the total variation low. Each
 /// takes a part of the speeds at the start and a part of the moved ones.
@@ -188,6 +203,9 @@ impl VoxelFlow {
             bodies,
             levels,
             time: 0.,
+            #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+            device: None,
+            stale: false,
         };
         // Start with the flow that has no swirl.
         flow.exchange();
@@ -210,6 +228,7 @@ impl VoxelFlow {
 
     /// Pressure in Pa and velocity in m/s in the smallest cell that holds a
     /// point, or nothing outside of the tank. Both are zero in solid cells.
+    /// Call [Self::fetch] first if the flow is on the GPU.
     pub fn sample(&self, point_m: [f64; 3]) -> Option<(f64, [f64; 3])> {
         self.levels.iter().rev().find_map(|f| {
             let (shape, h) = (f.patch.shape, f.patch.h);
@@ -229,11 +248,87 @@ impl VoxelFlow {
         })
     }
 
+    /// Move the flow to the first NVIDIA GPU, where all later steps run. The
+    /// results differ from those of the CPU only by rounding and by what the
+    /// pressure tolerance leaves. Needs the `cuda` feature.
+    pub fn use_cuda(&mut self) -> Result<(), FlowError> {
+        #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+        {
+            self.fetch()?;
+            let device = cuda::Device::new(self);
+            self.device = Some(device.map_err(|e| FlowError::Cuda(e.to_string()))?);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux", target_arch = "x86_64")))]
+        Err(FlowError::Cuda("built without the cuda feature".into()))
+    }
+
+    /// Copy the fields from the GPU, for [Self::sample]. Does nothing if the
+    /// host holds the newest ones.
+    pub fn fetch(&mut self) -> Result<(), FlowError> {
+        #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+        if let Some(device) = self.device.as_mut().filter(|_| self.stale) {
+            let read = device.read(&mut self.levels);
+            read.map_err(|e| FlowError::Cuda(e.to_string()))?;
+            for f in &mut self.levels {
+                f.set_flows();
+            }
+        }
+        self.stale = false;
+        Ok(())
+    }
+
+    /// Advance on the GPU. Returns the length of the step, the iterations,
+    /// the largest net flow per volume and the friction of all walls.
+    #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+    fn step_cuda(&mut self, longest: f64) -> Result<Option<Moved>, FlowError> {
+        let Some(device) = &mut self.device else {
+            return Ok(None);
+        };
+        self.stale = true;
+        let (report, friction) =
+            device.step(&self.settings, longest, &mut self.levels, &self.bodies);
+        let friction = friction.map_err(|e| match e {
+            rheon_cuda::Error::Breakdown if report.dt > 0. && report.missed.is_finite() => {
+                FlowError::Pressure(report.missed)
+            }
+            rheon_cuda::Error::Breakdown => FlowError::Unstable,
+            e => FlowError::Cuda(e.to_string()),
+        })?;
+        Ok(Some((report.dt, report.iterations, report.rest, friction)))
+    }
+
     /// Advance by at most `longest` seconds.
     pub fn step(&mut self, longest: f64) -> Result<FlowStep, FlowError> {
         if !(longest > 0. && longest.is_finite()) {
             return Err(FlowError::InvalidSettings);
         }
+        #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+        let moved = self.step_cuda(longest)?;
+        #[cfg(not(all(feature = "cuda", target_os = "linux", target_arch = "x86_64")))]
+        let moved: Option<Moved> = None;
+        let (dt, iterations, rest, friction) = match moved {
+            Some(moved) => moved,
+            None => self.step_host(longest)?,
+        };
+        self.loads.fill(FlowLoad::default());
+        for ((body, f), friction) in self.bodies.iter().zip(&self.levels).zip(&friction) {
+            body.add_loads(f, friction, self.settings.density_kg_m3, &mut self.loads);
+        }
+        let finite = |load: &FlowLoad| load.force_n().iter().all(|f| f.is_finite());
+        if !self.loads.iter().all(finite) {
+            return Err(FlowError::Unstable);
+        }
+        self.time += dt;
+        Ok(FlowStep {
+            time_s: self.time,
+            dt_s: dt,
+            iterations,
+            net_inflow: rest * dt,
+        })
+    }
+
+    fn step_host(&mut self, longest: f64) -> Result<Moved, FlowError> {
         let set = self.settings;
         for f in &mut self.levels {
             for d in 0..3 {
@@ -280,21 +375,7 @@ impl VoxelFlow {
             let (a, b) = self.levels.split_at_mut(l);
             b[0].restrict_pressure(&mut a[b[0].patch.parent]);
         }
-        self.loads.fill(FlowLoad::default());
-        for ((body, f), friction) in self.bodies.iter().zip(&self.levels).zip(&friction) {
-            body.add_loads(f, friction, set.density_kg_m3, &mut self.loads);
-        }
-        let finite = |load: &FlowLoad| load.force_n().iter().all(|f| f.is_finite());
-        if !self.loads.iter().all(finite) {
-            return Err(FlowError::Unstable);
-        }
-        self.time += dt;
-        Ok(FlowStep {
-            time_s: self.time,
-            dt_s: dt,
-            iterations,
-            net_inflow: self.poisson.largest_rest() * dt,
-        })
+        Ok((dt, iterations, self.poisson.largest_rest(), friction))
     }
 
     /// Set the values around the boxes and under finer boxes.

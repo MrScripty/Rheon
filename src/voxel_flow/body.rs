@@ -20,38 +20,38 @@ const SLIT: f64 = 1e-4;
 const BATCH: usize = 512;
 
 /// All pieces of the surface in one cell on one side of the body.
-struct Wall {
+pub(super) struct Wall {
     body: usize,
-    area: f64,
-    normal: [f64; 3],
+    pub area: f64,
+    pub normal: [f64; 3],
     center: [f64; 3],
     /// Distance to the first point.
-    reach: f64,
+    pub reach: f64,
     /// Faces around both points with their weights, for each component.
-    points: [[Vec<(usize, f64)>; 3]; 2],
+    pub points: [[Vec<(usize, f64)>; 3]; 2],
     /// Faces that take up the friction, with their parts.
-    takes: [[(usize, f64); 2]; 3],
+    pub takes: [[(usize, f64); 2]; 3],
 }
 
 /// What the pressure of a cell pushes on, as parts of a full side.
-struct Push {
+pub(super) struct Push {
     body: usize,
-    cell: usize,
+    pub cell: usize,
     center: [f64; 3],
     part: [f64; 3],
 }
 
 #[derive(Default)]
 pub(super) struct Body {
-    walls: Vec<Wall>,
-    pushes: Vec<Push>,
+    pub walls: Vec<Wall>,
+    pub pushes: Vec<Push>,
     /// Covered faces and the open ones next to them.
-    hidden: [Vec<(usize, Vec<usize>)>; 3],
+    pub hidden: [Vec<(usize, Vec<usize>)>; 3],
 }
 
 /// Force over density of each wall on the fluid.
 #[derive(Default)]
-pub(super) struct Friction(Vec<[f64; 3]>);
+pub(super) struct Friction(pub Vec<[f64; 3]>);
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     (0..3).map(|d| a[d] * b[d]).sum()

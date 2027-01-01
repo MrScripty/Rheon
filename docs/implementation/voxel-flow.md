@@ -55,6 +55,22 @@ be the mirror plane of a wing. It may also pass through the ends of boxes.
 Four cores of a laptop processor (Core Ultra 9 275HX) move 2 to 5 million cubes by one
 step per second. Results do not depend on the number of threads.
 
+## On the GPU
+
+`flow.use_cuda()` moves a flow to the first NVIDIA GPU, where all later steps run. It
+needs the `cuda` feature. All fields stay there. Each step only returns the friction
+of the walls and the pressures next to them. Call `flow.fetch()` before `sample`. The
+examples take `cuda` as their last argument.
+
+The kernels follow the CPU code line by line, with double precision for the flow
+and single precision for the multigrid cycle. Tests compare both after six steps:
+the iterations agree, and speeds, pressures and loads differ by less than 1e-6.
+
+A laptop RTX 5090 moves 35 to 60 million cubes by one step per second for flows of more
+than a million cubes, and 10 to 30 million for the small wing sections. Each cube
+takes about 250 bytes. The sphere at 64 cubes per diameter needs 5 minutes for
+10,000 steps.
+
 ## Sphere
 
 The [example](../../examples/voxel_flow_sphere.rs) puts a sphere of diameter 1

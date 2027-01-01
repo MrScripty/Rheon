@@ -1,0 +1,1020 @@
+// One fluid around fixed bodies on nested boxes. Mirrors src/voxel_flow: the
+// host finds the openings of the faces, the walls and the order of the
+// boxes. All fields then stay on the device. Each operation is a functor that
+// one generic kernel runs for a range of items.
+#pragma once
+
+namespace flow {
+constexpr int pad = 2;
+constexpr int batch = 16; // items of each thread in a sum
+
+template <class F>
+__global__ void run(F f, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) f(i);
+}
+
+// Sums and maxima do not depend on the order in which blocks finish.
+template <class F>
+__global__ void gather(F f, int count, double* out) {
+    __shared__ double part[block_size];
+    const int t = threadIdx.x, first = blockIdx.x * block_size * batch + t;
+    double own = 0;
+    for (int k = 0; k < batch; ++k) {
+        const int i = first + k * block_size;
+        if (i < count) own = F::join(own, f(i));
+    }
+    part[t] = own;
+    for (int step = block_size / 2; step > 0; step /= 2) {
+        __syncthreads();
+        if (t < step) part[t] = F::join(part[t], part[t + step]);
+    }
+    if (t == 0) out[blockIdx.x] = part[0];
+}
+
+struct Box {
+    int n[3], m[3], stride[3];
+
+    __host__ void set(const int* counts) {
+        for (int d = 0; d < 3; ++d) {
+            n[d] = counts[d];
+            m[d] = counts[d] + 2 * pad + 1;
+        }
+        stride[0] = 1;
+        stride[1] = m[0];
+        stride[2] = m[0] * m[1];
+    }
+    __host__ __device__ int cells() const { return n[0] * n[1] * n[2]; }
+    __host__ __device__ int faces(int d) const {
+        return (n[0] + (d == 0)) * (n[1] + (d == 1)) * (n[2] + (d == 2));
+    }
+    __host__ size_t values() const { return size_t(m[0]) * m[1] * m[2]; }
+    __host__ __device__ int at(int i, int j, int k) const {
+        return i + pad + m[0] * (j + pad + m[1] * (k + pad));
+    }
+    // Position in the fields of the cell or the face with a number.
+    __device__ int cell(int i) const {
+        return at(i % n[0], i / n[0] % n[1], i / (n[0] * n[1]));
+    }
+    __device__ int face(int d, int i) const {
+        const int x = n[0] + (d == 0), y = n[1] + (d == 1);
+        return at(i % x, i / x % y, i / (x * y));
+    }
+};
+
+// Side of a parent cell with the four cells behind it.
+struct Joint {
+    int outer, axis, cells[4], faces[4];
+    double inward, ease, share[4];
+};
+
+struct Wall {
+    int face[2][3][8];
+    double weight[2][3][8];
+    double normal[3], area, reach;
+};
+
+// A value beyond a wall of the tank: scale * speed[from] + add.
+struct Copy {
+    int axis, to, from;
+    double scale, add;
+};
+
+struct Level {
+    Box s;
+    int parent, low[3], high[3];
+    double h;
+    double *u[3], *old[3], *next[3], *open[3], *give[3], *light[3], *c[3];
+    double *p, *nu, *phi, *r, *d, *q;
+    int joints, joint_end[3], ghosts[3], copies, walls, hidden[3], slowed[3], pushes;
+    Joint* joint;
+    int* ghost[3];
+    Copy* copy;
+    Wall* wall;
+    double* force;
+    // Faces with the range of their entries, for the mean of open neighbors
+    // and for the friction that a face takes up.
+    int *hidden_face[3], *hidden_end[3], *hidden_from[3];
+    int *slowed_face[3], *slowed_end[3], *slowed_wall[3];
+    double* slowed_part[3];
+    int* push;
+    double* pushed;
+};
+
+__device__ double third(double flow, double l2, double l1, double r1, double r2) {
+    const double up = (2.0 * r1 + 5.0 * l1 - l2) / 6.0;
+    const double down = (2.0 * l1 + 5.0 * r1 - r2) / 6.0;
+    return flow > 0 ? up : down;
+}
+__device__ double both(double a, double b) { return a * b > 0 ? 0.5 * (a + b) : 0.0; }
+__device__ double joined(const Joint& j, const double* v) {
+    double sum = 0;
+    for (int k = 0; k < 4; ++k) sum += j.share[k] * v[j.cells[k]];
+    return sum;
+}
+
+struct Viscosity {
+    Level a;
+    double nu, constant;
+    __device__ void operator()(int i) const {
+        const int q = a.s.cell(i);
+        if (constant == 0) {
+            a.nu[q] = nu;
+            return;
+        }
+        double g[3][3], sq[3][3];
+        for (int d = 0; d < 3; ++d)
+            for (int e = 0; e < 3; ++e) {
+                const double* v = a.u[d] + q;
+                const int t = a.s.stride[d], o = a.s.stride[e];
+                g[d][e] = e == d ? v[t] - v[0] : 0.25 * (v[o] + v[o + t] - v[-o] - v[t - o]);
+            }
+        for (int x = 0; x < 3; ++x)
+            for (int y = 0; y < 3; ++y)
+                sq[x][y] = g[x][0] * g[0][y] + g[x][1] * g[1][y] + g[x][2] * g[2][y];
+        const double trace = (sq[0][0] + sq[1][1] + sq[2][2]) / 3.0;
+        double ss = 0, dd = 0;
+        for (int x = 0; x < 3; ++x)
+            for (int y = 0; y < 3; ++y) {
+                const double s = 0.5 * (g[x][y] + g[y][x]);
+                const double t = 0.5 * (sq[x][y] + sq[y][x]) - (x == y ? trace : 0.0);
+                ss += s * s;
+                dd += t * t;
+            }
+        const double below = ss * ss * sqrt(ss) + dd * sqrt(sqrt(dd));
+        const double eddies = below > 0 ? dd * sqrt(dd) / below : 0.0;
+        a.nu[q] = nu + constant * constant * a.h * eddies;
+    }
+};
+
+struct Rate {
+    Level a;
+    __device__ double operator()(int i) const {
+        const int q = a.s.cell(i);
+        double sum = 6.0 * a.nu[q] / a.h;
+        for (int d = 0; d < 3; ++d) {
+            const int t = a.s.stride[d];
+            sum += fmax(fabs(a.u[d][q] * a.open[d][q]), fabs(a.u[d][q + t] * a.open[d][q + t]));
+        }
+        // A speed that is not a number must not get lost in the maximum.
+        return isnan(sum) ? CUDART_INF : sum / a.h;
+    }
+    __device__ static double join(double x, double y) { return fmax(x, y); }
+};
+
+struct Friction {
+    Level a;
+    double nu;
+    __device__ void operator()(int i) const {
+        const Wall& w = a.wall[i];
+        double slide[2][3];
+        for (int k = 0; k < 2; ++k) {
+            double through = 0;
+            for (int d = 0; d < 3; ++d) {
+                double sum = 0;
+                for (int t = 0; t < 8; ++t)
+                    if (w.weight[k][d][t] != 0) sum += w.weight[k][d][t] * a.u[d][w.face[k][d][t]];
+                slide[k][d] = sum;
+                through += sum * w.normal[d];
+            }
+            for (int d = 0; d < 3; ++d) slide[k][d] -= through * w.normal[d];
+        }
+        const double* near = slide[0];
+        const double speed = sqrt(near[0] * near[0] + near[1] * near[1] + near[2] * near[2]);
+        double stress = 0, smooth = 0;
+        if (speed > 0 && nu > 0) {
+            stress = spalding(speed, w.reach);
+            const double units = w.reach * sqrt(stress) / nu / 10.0;
+            smooth = exp(-units * units) * nu / w.reach;
+            stress /= speed;
+        }
+        for (int d = 0; d < 3; ++d)
+            a.force[3 * i + d] =
+                -w.area * (near[d] * stress + smooth * (near[d] - 0.5 * slide[1][d]));
+    }
+    __device__ double spalding(double speed, double distance) const {
+        const double k = 0.41, b = 5.2, product = speed * distance / nu;
+        if (product < 1e-6) return speed * nu / distance;
+        double up = fmin(sqrt(product), log(fmax(product, 1.0)) / k + b);
+        const double small = exp(-k * b);
+        for (int n = 0; n < 40; ++n) {
+            const double x = k * up, rest = exp(x) - 1.0 - x - 0.5 * x * x;
+            const double y = up + small * (rest - x * x * x / 6.0);
+            const double step = (up * y - product) / (y + up * (1.0 + small * k * rest));
+            up -= step;
+            if (fabs(step) < 1e-12 * up) break;
+        }
+        return (speed / up) * (speed / up);
+    }
+};
+
+struct Advance {
+    Level a;
+    int d;
+    double dt, start, moved;
+    __device__ double flow(int e, int q) const { return a.u[e][q] * a.open[e][q]; }
+    __device__ void operator()(int i) const {
+        const int q = a.s.face(d, i), back = a.s.stride[d];
+        const double* u = a.u[d] + q;
+        const double give = a.give[d][q];
+        if (!(give > 0)) {
+            a.next[d][q] = u[0];
+            return;
+        }
+        const double* open = a.open[d] + q;
+        double gain = 0;
+        for (int e = 0; e < 3; ++e) {
+            const int t = a.s.stride[e];
+            double low, high, pull_low, pull_high;
+            if (e == d) {
+                const double middle = flow(d, q);
+                low = 0.5 * (flow(d, q - t) + middle);
+                high = 0.5 * (middle + flow(d, q + t));
+                pull_low = 2.0 * both(open[-t], open[0]) * a.nu[q - t] * (u[0] - u[-t]);
+                pull_high = 2.0 * both(open[0], open[t]) * a.nu[q] * (u[t] - u[0]);
+            } else {
+                const double *w = a.u[e] + q, *side = a.open[e] + q, *nu = a.nu + q;
+                low = 0.5 * (flow(e, q - back) + flow(e, q));
+                high = 0.5 * (flow(e, q - back + t) + flow(e, q + t));
+                const double middle = nu[-back] + nu[0];
+                const double nu_low = 0.25 * (nu[-back - t] + nu[-t] + middle);
+                const double nu_high = 0.25 * (nu[t - back] + nu[t] + middle);
+                const double open_low = both(open[-t], open[0]) * both(side[-back], side[0]);
+                const double open_high = both(open[0], open[t]) * both(side[t - back], side[t]);
+                pull_low = open_low * nu_low * (u[0] - u[-t] + w[0] - w[-back]);
+                pull_high = open_high * nu_high * (u[t] - u[0] + w[t] - w[t - back]);
+            }
+            gain += low * (third(low, u[-2 * t], u[-t], u[0], u[t]) - u[0]);
+            gain -= high * (third(high, u[-t], u[0], u[t], u[2 * t]) - u[0]);
+            gain += (pull_high - pull_low) / a.h;
+        }
+        const double push = give * (a.p[q - back] - a.p[q]);
+        const double now = u[0] + dt / a.h * (a.light[d][q] * gain + push);
+        a.next[d][q] = start * a.old[d][q] + moved * now;
+    }
+};
+
+struct JoinPressure {
+    Level a, outer;
+    double dt;
+    __device__ void operator()(int i) const {
+        const Joint& j = a.joint[i];
+        const int t = a.s.stride[j.axis];
+        const double right = j.inward * (outer.p[j.outer] - joined(j, a.p)) / 1.5;
+        for (int q : j.faces) {
+            const double wrong = a.p[q - t] - a.p[q];
+            a.next[j.axis][q] += dt / a.h * a.give[j.axis][q] * (right - wrong);
+        }
+    }
+};
+
+// Runs after the speeds and the next ones changed places.
+struct Slow {
+    Level a;
+    int d;
+    double dt;
+    __device__ void operator()(int i) const {
+        double sum = 0;
+        for (int k = a.slowed_end[d][i]; k < a.slowed_end[d][i + 1]; ++k)
+            sum += a.slowed_part[d][k] * a.force[3 * a.slowed_wall[d][k] + d];
+        a.u[d][a.slowed_face[d][i]] += dt * sum;
+    }
+};
+
+// Mean speeds of the faces of the parent under a box.
+struct Restrict {
+    Level a, outer;
+    int d;
+    __device__ void operator()(int i) const {
+        int size[3];
+        for (int e = 0; e < 3; ++e) size[e] = a.high[e] - a.low[e] + (e == d);
+        const int x = i % size[0], y = i / size[0] % size[1], z = i / (size[0] * size[1]);
+        const int q = a.s.at(2 * x, 2 * y, 2 * z);
+        const int s = a.s.stride[(d + 1) % 3], t = a.s.stride[(d + 2) % 3];
+        const double *u = a.u[d] + q, *open = a.open[d] + q;
+        const double sum =
+            u[0] * open[0] + u[s] * open[s] + u[t] * open[t] + u[s + t] * open[s + t];
+        const int to = outer.s.at(a.low[0] + x, a.low[1] + y, a.low[2] + z);
+        const double whole = outer.open[d][to];
+        outer.u[d][to] = whole > 0 ? 0.25 * sum / whole : 0.0;
+    }
+    __host__ int count() const {
+        int all = 1;
+        for (int e = 0; e < 3; ++e) all *= a.high[e] - a.low[e] + (e == d);
+        return all;
+    }
+};
+
+struct RestrictPressure {
+    Level a, outer;
+    __device__ void operator()(int i) const {
+        const int nx = a.high[0] - a.low[0], ny = a.high[1] - a.low[1];
+        const int x = i % nx, y = i / nx % ny, z = i / (nx * ny);
+        const double* p = a.p + a.s.at(2 * x, 2 * y, 2 * z);
+        double sum = 0;
+        for (int c = 0; c < 8; ++c)
+            sum += p[(c & 1) + (c >> 1 & 1) * a.s.stride[1] + (c >> 2) * a.s.stride[2]];
+        outer.p[outer.s.at(a.low[0] + x, a.low[1] + y, a.low[2] + z)] = 0.125 * sum;
+    }
+    __host__ int count() const {
+        return (a.high[0] - a.low[0]) * (a.high[1] - a.low[1]) * (a.high[2] - a.low[2]);
+    }
+};
+
+// Speeds around a box, from the open faces of its parent.
+struct Surround {
+    Level a, outer;
+    int d;
+    __device__ void operator()(int i) const {
+        const int q = a.ghost[d][i];
+        const int c[3] = {q % a.s.m[0] - pad, q / a.s.m[0] % a.s.m[1] - pad,
+                          q / a.s.stride[2] - pad};
+        int from[3][2];
+        double weight[3][2];
+        for (int e = 0; e < 3; ++e) {
+            const int half = c[e] >= 0 ? c[e] / 2 : -((1 - c[e]) / 2);
+            const bool odd = c[e] - 2 * half == 1;
+            from[e][0] = a.low[e] + half;
+            if (e == d) {
+                from[e][1] = from[e][0] + odd;
+                weight[e][0] = odd ? 0.5 : 1.0;
+                weight[e][1] = odd ? 0.5 : 0.0;
+            } else {
+                from[e][1] = from[e][0] + (odd ? 1 : -1);
+                weight[e][0] = 0.75;
+                weight[e][1] = 0.25;
+            }
+        }
+        double sum = 0, all = 0;
+        for (int k = 0; k < 8; ++k) {
+            const int x = k & 1, y = k >> 1 & 1, z = k >> 2;
+            const double w = weight[0][x] * weight[1][y] * weight[2][z];
+            if (w == 0) continue;
+            const int p = outer.s.at(from[0][x], from[1][y], from[2][z]);
+            if (!(outer.open[d][p] > 0)) continue;
+            sum += w * outer.u[d][p];
+            all += w;
+        }
+        a.u[d][q] = all > 0 ? sum / all : 0.0;
+    }
+};
+
+struct Extend {
+    Level a;
+    int d;
+    __device__ void operator()(int i) const {
+        const int begin = a.hidden_end[d][i], end = a.hidden_end[d][i + 1];
+        double sum = 0;
+        for (int k = begin; k < end; ++k) sum += a.u[d][a.hidden_from[d][k]];
+        a.u[d][a.hidden_face[d][i]] = sum / (end - begin);
+    }
+};
+
+struct Outside {
+    Level a;
+    __device__ void operator()(int i) const {
+        const Copy& c = a.copy[i];
+        a.u[c.axis][c.to] = c.scale * a.u[c.axis][c.from] + c.add;
+    }
+};
+
+struct NetFlow {
+    Level a;
+    __device__ void operator()(int i) const {
+        const int q = a.s.cell(i);
+        double sum = 0;
+        for (int d = 0; d < 3; ++d) {
+            const int t = a.s.stride[d];
+            sum += a.u[d][q] * a.open[d][q] - a.u[d][q + t] * a.open[d][q + t];
+        }
+        a.r[q] = a.h * a.h * sum;
+        a.phi[q] = 0;
+    }
+};
+// Cells under a finer box take no part.
+struct Exclude {
+    Level a, outer;
+    __device__ void operator()(int i) const {
+        const int nx = a.high[0] - a.low[0], ny = a.high[1] - a.low[1];
+        outer.r[outer.s.at(a.low[0] + i % nx, a.low[1] + i / nx % ny, a.low[2] + i / (nx * ny))] =
+            0;
+    }
+};
+
+struct Push {
+    Level a;
+    int d;
+    __device__ void operator()(int i) const {
+        const int q = a.s.face(d, i);
+        // Sides towards the parent have no conductance here.
+        if (a.c[d][q] > 0)
+            a.u[d][q] += a.give[d][q] * (a.phi[q - a.s.stride[d]] - a.phi[q]) / a.h;
+    }
+};
+
+struct PushJoints {
+    Level a, outer;
+    __device__ void operator()(int i) const {
+        const Joint& j = a.joint[i];
+        const double change =
+            j.inward * (outer.phi[j.outer] - joined(j, a.phi)) / (1.5 * a.h);
+        for (int q : j.faces) a.u[j.axis][q] += change * a.give[j.axis][q];
+    }
+};
+
+struct AddPressure {
+    Level a;
+    double scale;
+    __device__ void operator()(int i) const {
+        const int q = a.s.cell(i);
+        a.p[q] += scale * a.phi[q];
+    }
+};
+
+struct Pick {
+    Level a;
+    __device__ void operator()(int i) const { a.pushed[i] = a.p[a.push[i]]; }
+};
+
+// Pressure iterations. The correction runs in single precision.
+struct Stage {
+    Box s;
+    int low[3];
+    float *c[3], *inverse, *x, *b, *t;
+
+    __device__ float inflow(const float* v, int q) const {
+        float sum = 0;
+        for (int d = 0; d < 3; ++d) {
+            const int o = s.stride[d];
+            sum += c[d][q] * (v[q - o] - v[q]) + c[d][q + o] * (v[q + o] - v[q]);
+        }
+        return sum;
+    }
+};
+
+struct Load {
+    Level a;
+    Stage k;
+    __device__ void operator()(int i) const {
+        const int q = a.s.cell(i);
+        k.b[q] = float(a.r[q]);
+    }
+};
+struct Start {
+    Stage k;
+    float step;
+    __device__ void operator()(int i) const {
+        const int q = k.s.cell(i);
+        k.x[q] = step * k.inverse[q] * k.b[q];
+    }
+};
+struct Smooth {
+    Stage k;
+    float step;
+    __device__ void operator()(int i) const {
+        const int q = k.s.cell(i);
+        k.t[q] = k.x[q] + step * k.inverse[q] * (k.b[q] + k.inflow(k.x, q));
+    }
+};
+struct Rest {
+    Stage k;
+    __device__ void operator()(int i) const {
+        const int q = k.s.cell(i);
+        k.t[q] = k.b[q] + k.inflow(k.x, q);
+    }
+};
+// The rest of up to eight cells for the coarse cell around them.
+struct Coarsen {
+    Stage fine, coarse;
+    __device__ void operator()(int i) const {
+        const int nx = (fine.s.n[0] + 1) / 2, ny = (fine.s.n[1] + 1) / 2;
+        const int x = i % nx, y = i / nx % ny, z = i / (nx * ny);
+        float sum = 0;
+        for (int k = 2 * z; k < 2 * z + 2 && k < fine.s.n[2]; ++k)
+            for (int j = 2 * y; j < 2 * y + 2 && j < fine.s.n[1]; ++j)
+                for (int l = 2 * x; l < 2 * x + 2 && l < fine.s.n[0]; ++l)
+                    sum += fine.t[fine.s.at(l, j, k)];
+        coarse.b[coarse.s.at(fine.low[0] + x, fine.low[1] + y, fine.low[2] + z)] = sum;
+    }
+    __host__ int count() const {
+        return ((fine.s.n[0] + 1) / 2) * ((fine.s.n[1] + 1) / 2) * ((fine.s.n[2] + 1) / 2);
+    }
+};
+// What the smoothing took from the parent's cells around a box.
+struct CoarsenJoints {
+    Level a;
+    Stage fine, coarse;
+    __device__ void operator()(int i) const {
+        const Joint& j = a.joint[i];
+        float sum = 0;
+        for (int k = 0; k < 4; ++k) sum += fine.c[j.axis][j.faces[k]] * fine.x[j.cells[k]];
+        coarse.b[j.outer] += sum;
+    }
+};
+struct Refine {
+    Stage fine, coarse;
+    __device__ void operator()(int i) const {
+        const int x = i % fine.s.n[0], y = i / fine.s.n[0] % fine.s.n[1];
+        const int z = i / (fine.s.n[0] * fine.s.n[1]);
+        fine.x[fine.s.at(x, y, z)] += coarse.x[coarse.s.at(
+            fine.low[0] + x / 2, fine.low[1] + y / 2, fine.low[2] + z / 2)];
+    }
+};
+// Correction of the parent around a box, or zero before there is one.
+struct RefineJoints {
+    Level a;
+    Stage fine, coarse;
+    bool zero;
+    __device__ void operator()(int i) const {
+        const Joint& j = a.joint[i];
+        const int t = a.s.stride[j.axis];
+        for (int q : j.cells) {
+            const int to = j.inward > 0 ? q - t : q + t;
+            fine.x[to] = fine.t[to] = zero ? 0.0f : coarse.x[j.outer];
+        }
+    }
+};
+
+struct Direction {
+    Level a;
+    Stage k;
+    double beta;
+    __device__ void operator()(int i) const {
+        const int q = a.s.cell(i);
+        a.d[q] = double(k.x[q]) + beta * a.d[q];
+    }
+};
+struct Apply {
+    Level a;
+    __device__ void operator()(int i) const {
+        const int q = a.s.cell(i);
+        const double* v = a.d + q;
+        double sum = 0;
+        for (int d = 0; d < 3; ++d) {
+            const int o = a.s.stride[d];
+            sum += a.c[d][q] * (v[-o] - v[0]) + a.c[d][q + o] * (v[o] - v[0]);
+        }
+        a.q[q] = -sum;
+    }
+};
+// The joints of one axis touch each cell only once.
+struct ApplyJoints {
+    Level a, outer;
+    int first;
+    __device__ void operator()(int i) const {
+        const Joint& j = a.joint[first + i];
+        const double flow = j.ease * a.h / 1.5 * (outer.d[j.outer] - joined(j, a.d));
+        outer.q[j.outer] += flow;
+        for (int k = 0; k < 4; ++k) a.q[j.cells[k]] -= j.share[k] * flow;
+    }
+};
+struct Correct {
+    Level a;
+    double alpha;
+    __device__ void operator()(int i) const {
+        const int q = a.s.cell(i);
+        a.phi[q] += alpha * a.d[q];
+        a.r[q] -= alpha * a.q[q];
+    }
+};
+struct Sum {
+    __device__ static double join(double x, double y) { return x + y; }
+};
+struct RestTimesCorrection : Sum {
+    Level a;
+    Stage k;
+    __device__ double operator()(int i) const {
+        const int q = a.s.cell(i);
+        return a.r[q] * double(k.x[q]);
+    }
+};
+struct DirectionTimesFlow : Sum {
+    Level a;
+    __device__ double operator()(int i) const {
+        const int q = a.s.cell(i);
+        return a.d[q] * a.q[q];
+    }
+};
+struct RestSquared : Sum {
+    Level a;
+    __device__ double operator()(int i) const {
+        const double r = a.r[a.s.cell(i)] / (a.h * a.h);
+        return r * r;
+    }
+};
+struct LargestRest {
+    Level a;
+    __device__ double operator()(int i) const {
+        return fabs(a.r[a.s.cell(i)]) / (a.h * a.h * a.h);
+    }
+    __device__ static double join(double x, double y) { return fmax(x, y); }
+};
+struct Total : Sum {
+    const double* v;
+    __device__ double operator()(int i) const { return v[i]; }
+};
+struct Largest {
+    const double* v;
+    __device__ double operator()(int i) const { return v[i]; }
+    __device__ static double join(double x, double y) { return fmax(x, y); }
+};
+
+constexpr float steps[2] = {0.5695f, 1.733f};
+constexpr double stages[3][2] = {{0.0, 1.0}, {0.75, 0.25}, {1.0 / 3.0, 2.0 / 3.0}};
+constexpr int most = 200;
+
+struct Owner {
+    cudaStream_t stream = nullptr;
+    std::vector<void*> memory;
+    std::vector<Level> levels;
+    std::vector<Stage> chain; // boxes in their order, then coarser tanks
+    double* partial = nullptr;
+    size_t partials = 0;
+    int code = 0;
+
+    ~Owner() {
+        for (void* p : memory) cudaFree(p);
+        if (stream) cudaStreamDestroy(stream);
+    }
+
+    // After the first failure nothing else runs.
+    template <class T>
+    T* make(size_t count, const T* from = nullptr) {
+        if (code || count == 0) return nullptr;
+        void* p = nullptr;
+        code = cudaMalloc(&p, count * sizeof(T));
+        if (code) return nullptr;
+        memory.push_back(p);
+        code = from ? cudaMemcpyAsync(p, from, count * sizeof(T), cudaMemcpyHostToDevice, stream)
+                    : cudaMemsetAsync(p, 0, count * sizeof(T), stream);
+        return static_cast<T*>(p);
+    }
+    template <class F>
+    void each(const F& f, int count) {
+        if (code || count == 0) return;
+        run<<<blocks(count), block_size, 0, stream>>>(f, count);
+        code = cudaGetLastError();
+    }
+    // One value over the cells of all boxes.
+    template <class Last, class Make>
+    double over(Make make_part) {
+        int used = 0;
+        for (Level& a : levels) {
+            const int count = a.s.cells();
+            const int parts = (count + block_size * batch - 1) / (block_size * batch);
+            if (!code) {
+                gather<<<parts, block_size, 0, stream>>>(make_part(a), count, partial + used);
+                code = cudaGetLastError();
+            }
+            used += parts;
+        }
+        double* from = partial;
+        for (int count = used; count > 1;) {
+            const int parts = (count + block_size * batch - 1) / (block_size * batch);
+            Last last;
+            last.v = from;
+            if (!code) {
+                gather<<<parts, block_size, 0, stream>>>(last, count, from + count);
+                code = cudaGetLastError();
+            }
+            from += count;
+            count = parts;
+        }
+        double value = NAN;
+        if (!code) code = cudaMemcpyAsync(&value, from, sizeof value, cudaMemcpyDeviceToHost, stream);
+        if (!code) code = cudaStreamSynchronize(stream);
+        return code ? NAN : value;
+    }
+    size_t cells() const {
+        size_t sum = 0;
+        for (const Level& a : levels) sum += a.s.cells();
+        return sum;
+    }
+
+    void exchange() {
+        for (size_t l = levels.size(); l-- > 1;)
+            for (int d = 0; d < 3; ++d) {
+                const Restrict f{levels[l], levels[levels[l].parent], d};
+                each(f, f.count());
+            }
+        for (Level& a : levels) {
+            for (int d = 0; d < 3; ++d) {
+                each(Surround{a, levels[a.parent], d}, a.ghosts[d]);
+                each(Extend{a, d}, a.hidden[d]);
+            }
+            each(Outside{a}, a.copies);
+        }
+    }
+
+    void smooth(Stage& k, float step) {
+        each(Smooth{k, step}, k.s.cells());
+        std::swap(k.x, k.t);
+    }
+    void descend(Stage& k, const Stage& next, const Level* box) {
+        if (box) each(RefineJoints{*box, k, next, true}, box->joints);
+        each(Start{k, steps[0]}, k.s.cells());
+        smooth(k, steps[1]);
+        each(Rest{k}, k.s.cells());
+        const Coarsen f{k, next};
+        each(f, f.count());
+        if (box) each(CoarsenJoints{*box, k, next}, box->joints);
+    }
+    void ascend(Stage& k, const Stage& next, const Level* box) {
+        each(Refine{k, next}, k.s.cells());
+        if (box) each(RefineJoints{*box, k, next, false}, box->joints);
+        smooth(k, steps[1]);
+        smooth(k, steps[0]);
+    }
+    void cycle() {
+        const int boxes = int(levels.size()), count = int(chain.size());
+        for (int l = 0; l < boxes; ++l) each(Load{levels[l], chain[l]}, levels[l].s.cells());
+        for (int l = boxes - 1; l > 0; --l)
+            descend(chain[l], chain[levels[l].parent], &levels[l]);
+        std::vector<int> tank{0};
+        for (int k = boxes; k < count; ++k) tank.push_back(k);
+        const int last = int(tank.size()) - 1;
+        for (int k = 0; k < last; ++k) descend(chain[tank[k]], chain[tank[k + 1]], nullptr);
+        Stage& end = chain[tank[last]];
+        each(Start{end, steps[0]}, end.s.cells());
+        for (int k = 0; k < 8; ++k) {
+            smooth(end, steps[1]);
+            smooth(end, steps[0]);
+        }
+        smooth(end, steps[1]);
+        for (int k = last - 1; k >= 0; --k) ascend(chain[tank[k]], chain[tank[k + 1]], nullptr);
+        for (int l = 1; l < boxes; ++l) ascend(chain[l], chain[levels[l].parent], &levels[l]);
+    }
+
+    double norm() {
+        const double sum = over<Total>([](const Level& a) {
+            RestSquared f;
+            f.a = a;
+            return f;
+        });
+        return sqrt(sum / double(cells()));
+    }
+
+    // Number of iterations, or -1 without an answer.
+    int project(double tolerance, double speed, double& rest) {
+        for (Level& a : levels) each(NetFlow{a}, a.s.cells());
+        for (size_t l = 1; l < levels.size(); ++l) {
+            const Exclude f{levels[l], levels[levels[l].parent]};
+            each(f, RestrictPressure{f.a, f.outer}.count());
+        }
+        const double target = tolerance * speed;
+        double rz = 0;
+        int iterations = 0;
+        rest = norm();
+        for (; !code && !(rest <= target); ++iterations) {
+            if (iterations == most || !std::isfinite(rest)) return -1;
+            cycle();
+            size_t l = 0;
+            const double now = over<Total>([&](const Level& a) {
+                RestTimesCorrection f;
+                f.a = a;
+                f.k = chain[l++];
+                return f;
+            });
+            const double beta = iterations == 0 ? 0.0 : now / rz;
+            rz = now;
+            for (size_t k = 0; k < levels.size(); ++k)
+                each(Direction{levels[k], chain[k], beta}, levels[k].s.cells());
+            for (Level& a : levels) each(Apply{a}, a.s.cells());
+            for (Level& a : levels)
+                for (int d = 0; d < 3; ++d) {
+                    const int first = d ? a.joint_end[d - 1] : 0;
+                    each(ApplyJoints{a, levels[a.parent], first}, a.joint_end[d] - first);
+                }
+            const double alpha = rz / over<Total>([](const Level& a) {
+                DirectionTimesFlow f;
+                f.a = a;
+                return f;
+            });
+            for (Level& a : levels) each(Correct{a, alpha}, a.s.cells());
+            rest = norm();
+        }
+        rest /= target;
+        for (Level& a : levels)
+            for (int d = 0; d < 3; ++d) each(Push{a, d}, a.s.faces(d));
+        for (Level& a : levels) each(PushJoints{a, levels[a.parent]}, a.joints);
+        exchange();
+        return iterations;
+    }
+
+    // Settings are speed, viscosity, eddy constant, Courant number, tolerance
+    // and the longest step. The report holds the step, the iterations, the
+    // largest net flow and the rest of a pressure that did not converge.
+    int step(const double* set, double* report) {
+        const double speed = set[0], nu = set[1];
+        for (Level& a : levels) {
+            for (int d = 0; d < 3; ++d)
+                if (!code)
+                    code = cudaMemcpyAsync(a.old[d], a.u[d], a.s.values() * sizeof(double),
+                                           cudaMemcpyDeviceToDevice, stream);
+            each(Viscosity{a, nu, set[2]}, a.s.cells());
+        }
+        const double fastest = over<Largest>([](const Level& a) { return Rate{a}; });
+        const double dt = std::min(set[5], set[3] / fastest);
+        report[0] = dt;
+        if (code || !(dt > 0)) return code ? code : -1;
+        for (int stage = 0; stage < 3; ++stage) {
+            const double start = stages[stage][0], moved = stages[stage][1];
+            for (Level& a : levels) each(Friction{a, nu}, a.walls);
+            for (Level& a : levels) {
+                for (int d = 0; d < 3; ++d) each(Advance{a, d, dt, start, moved}, a.s.faces(d));
+                each(JoinPressure{a, levels[a.parent], moved * dt}, a.joints);
+            }
+            for (Level& a : levels) {
+                for (int d = 0; d < 3; ++d) {
+                    std::swap(a.u[d], a.next[d]);
+                    each(Slow{a, d, moved * dt}, a.slowed[d]);
+                }
+            }
+            exchange();
+            const int iterations =
+                project(stage == 2 ? set[4] : 10.0 * set[4], speed, report[5]);
+            if (iterations < 0 && !code) return -1;
+            report[1 + stage] = iterations;
+            if (stage == 2)
+                for (Level& a : levels) each(AddPressure{a, 1.0 / (moved * dt)}, a.s.cells());
+        }
+        for (size_t l = levels.size(); l-- > 1;) {
+            const RestrictPressure f{levels[l], levels[levels[l].parent]};
+            each(f, f.count());
+        }
+        report[4] = over<Largest>([](const Level& a) { return LargestRest{a}; });
+        return code;
+    }
+};
+} // namespace flow
+
+using FlowOwner = flow::Owner;
+
+// Report the first failure once, and leave the owner usable.
+static int flow_done(FlowOwner* owner) {
+    const int done = cudaStreamSynchronize(owner->stream);
+    const int code = owner->code ? owner->code : done;
+    return code;
+}
+
+extern "C" int rheon_flow_create(int levels, FlowOwner** out) {
+    *out = nullptr;
+    int available = 0;
+    cudaError_t found = cudaGetDeviceCount(&available);
+    if (found == cudaErrorNoDevice || (!found && available == 0)) return -3;
+    if (found) return found;
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    cudaDeviceProp props{};
+    if (int code = cudaGetDeviceProperties(&props, 0)) return code;
+    if (props.major * 10 + props.minor < 75) return -2;
+    std::unique_ptr<FlowOwner> owner(new (std::nothrow) FlowOwner);
+    if (!owner) return cudaErrorMemoryAllocation;
+    if (int code = cudaStreamCreateWithFlags(&owner->stream, cudaStreamNonBlocking)) return code;
+    owner->levels.reserve(levels);
+    *out = owner.release();
+    return 0;
+}
+
+// Integers are the cells, the parent, and the low and high ends in it. Fields
+// are openings, give, light, speeds and conductances by axis, then pressure.
+extern "C" int rheon_flow_level(FlowOwner* owner, const int* integers, double h,
+                                const double* const* fields) {
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    flow::Level a{};
+    a.s.set(integers);
+    a.parent = integers[3];
+    a.h = h;
+    const size_t size = a.s.values();
+    for (int d = 0; d < 3; ++d) {
+        a.low[d] = integers[4 + d];
+        a.high[d] = integers[7 + d];
+        a.open[d] = owner->make(size, fields[d]);
+        a.give[d] = owner->make(size, fields[3 + d]);
+        a.light[d] = owner->make(size, fields[6 + d]);
+        a.u[d] = owner->make(size, fields[9 + d]);
+        a.c[d] = owner->make(size, fields[12 + d]);
+        a.old[d] = owner->make<double>(size);
+        a.next[d] = owner->make<double>(size);
+    }
+    a.p = owner->make(size, fields[15]);
+    for (double** v : {&a.nu, &a.phi, &a.r, &a.d, &a.q}) *v = owner->make<double>(size);
+    if (!owner->code) {
+        // Cells around the box keep the viscosity of the fluid.
+        owner->code = cudaMemcpyAsync(a.nu, fields[16], size * sizeof(double),
+                                      cudaMemcpyHostToDevice, owner->stream);
+    }
+    owner->levels.push_back(a);
+    return flow_done(owner);
+}
+
+// Sparse parts of the last box. Counts are joints and their ends by axis,
+// then walls and cells for the load, copies, and by axis ghosts, hidden
+// faces with their sources, and slowed faces with their entries.
+extern "C" int rheon_flow_lists(FlowOwner* owner, const int* counts, const flow::Joint* joints,
+                                const flow::Wall* walls, const int* push,
+                                const flow::Copy* copies, const int* const* integers,
+                                const double* const* parts) {
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    flow::Level& a = owner->levels.back();
+    a.joints = counts[0];
+    a.walls = counts[4];
+    a.pushes = counts[5];
+    a.copies = counts[6];
+    a.joint = owner->make(a.joints, joints);
+    a.wall = owner->make(a.walls, walls);
+    a.force = owner->make<double>(3 * size_t(a.walls));
+    a.push = owner->make(a.pushes, push);
+    a.pushed = owner->make<double>(a.pushes);
+    a.copy = owner->make(a.copies, copies);
+    for (int d = 0; d < 3; ++d) {
+        a.joint_end[d] = counts[1 + d];
+        const int* n = counts + 7 + 5 * d;
+        const int* const* v = integers + 7 * d;
+        a.ghosts[d] = n[0];
+        a.hidden[d] = n[1];
+        a.slowed[d] = n[3];
+        a.ghost[d] = owner->make(n[0], v[0]);
+        a.hidden_face[d] = owner->make(n[1], v[1]);
+        a.hidden_end[d] = owner->make(size_t(n[1]) + 1, v[2]);
+        a.hidden_from[d] = owner->make(n[2], v[3]);
+        a.slowed_face[d] = owner->make(n[3], v[4]);
+        a.slowed_end[d] = owner->make(size_t(n[3]) + 1, v[5]);
+        a.slowed_wall[d] = owner->make(n[4], v[6]);
+        a.slowed_part[d] = owner->make(n[4], parts[d]);
+    }
+    return flow_done(owner);
+}
+
+extern "C" int rheon_flow_stage(FlowOwner* owner, const int* integers, const float* const* fields) {
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    flow::Stage k{};
+    k.s.set(integers);
+    const size_t size = k.s.values();
+    for (int d = 0; d < 3; ++d) {
+        k.low[d] = integers[3 + d];
+        k.c[d] = owner->make(size, fields[d]);
+    }
+    k.inverse = owner->make(size, fields[3]);
+    for (float** v : {&k.x, &k.b, &k.t}) *v = owner->make<float>(size);
+    owner->chain.push_back(k);
+    return flow_done(owner);
+}
+
+// Room for the sums, after all boxes.
+extern "C" int rheon_flow_ready(FlowOwner* owner) {
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    const size_t each = block_size * flow::batch;
+    size_t size = 64;
+    for (const flow::Level& a : owner->levels) size += 2 * (a.s.cells() / each + 1);
+    owner->partial = owner->make<double>(size);
+    return flow_done(owner);
+}
+
+// Forces hold three values for each wall, box by box, and pressures one for
+// each cell of the load.
+extern "C" int rheon_flow_step(FlowOwner* owner, const double* settings, double* report,
+                               double* forces, double* pressures) {
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    int code = owner->step(settings, report);
+    for (const flow::Level& a : owner->levels) {
+        if (code) break;
+        owner->each(flow::Pick{a}, a.pushes);
+        code = owner->code;
+        if (!code && a.walls)
+            code = cudaMemcpyAsync(forces, a.force, 3 * size_t(a.walls) * sizeof(double),
+                                   cudaMemcpyDeviceToHost, owner->stream);
+        if (!code && a.pushes)
+            code = cudaMemcpyAsync(pressures, a.pushed, a.pushes * sizeof(double),
+                                   cudaMemcpyDeviceToHost, owner->stream);
+        forces += 3 * size_t(a.walls);
+        pressures += a.pushes;
+    }
+    const int done = flow_done(owner);
+    return code ? code : done;
+}
+
+extern "C" int rheon_flow_read(FlowOwner* owner, int level, double* const* speeds,
+                               double* pressure) {
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    const flow::Level& a = owner->levels[level];
+    const size_t bytes = a.s.values() * sizeof(double);
+    int code = owner->code;
+    for (int d = 0; d < 3 && !code; ++d)
+        code = cudaMemcpyAsync(speeds[d], a.u[d], bytes, cudaMemcpyDeviceToHost, owner->stream);
+    if (!code)
+        code = cudaMemcpyAsync(pressure, a.p, bytes, cudaMemcpyDeviceToHost, owner->stream);
+    const int done = flow_done(owner);
+    return code ? code : done;
+}
+
+extern "C" void rheon_flow_destroy(FlowOwner* owner) {
+    DeviceScope scope(0);
+    delete owner;
+}

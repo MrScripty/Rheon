@@ -77,7 +77,11 @@ fn wing(outline: &[[f64; 2]], tip: f64) -> Result<CollisionMesh, Box<dyn Error>>
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let (args, case) = match args.as_slice() {
+    let (args, cuda) = match args.as_slice() {
+        [args @ .., last] if last == "cuda" => (args, true),
+        args => (args, false),
+    };
+    let (args, case) = match args {
         [args @ .., last] if last == "laminar" => (args, LAMINAR),
         args => (args, TURBULENT),
     };
@@ -86,7 +90,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         args => (args, None),
     };
     let [cells, degrees, seconds] = args else {
-        return Err("expected cells per chord, degrees, seconds, [half span] and [laminar]".into());
+        return Err(
+            "expected cells per chord, degrees, seconds, [half span], [laminar] and [cuda]".into(),
+        );
     };
     let cells = cells.parse::<u32>()?;
     let degrees = degrees.parse::<f64>()?;
@@ -133,6 +139,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..FlowSettings::new(1., 1., 1. / case.reynolds)
     };
     let mut flow = VoxelFlow::new(&grid, &[&mesh], settings, 16 << 30)?;
+    if cuda {
+        flow.use_cuda()?;
+    }
     eprintln!("{} cells in {} boxes", flow.cell_count(), grid.boxes.len());
     println!("s,lift,pressure_drag,friction_drag,moment");
     let unit = 0.5 * span.unwrap_or(depth);

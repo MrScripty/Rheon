@@ -325,54 +325,69 @@ impl Fields {
         }
     }
 
+    /// Whether a position in the fields is a cell of the box.
+    #[cfg(all(test, feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+    pub fn inside(&self, q: usize) -> bool {
+        let s = self.patch.shape;
+        let p = [q % s.m[0], q / s.m[0] % s.m[1], q / s.stride[2]];
+        (0..3).all(|d| (PAD..PAD + s.n[d]).contains(&p[d]))
+    }
+
     /// Speeds beyond the walls of the tank.
     pub fn outside(&mut self, speed: f64) {
+        let mut u = std::mem::take(&mut self.u);
+        self.beyond(speed, |d, to, from, scale, add| {
+            u[d][to] = scale * u[d][from] + add;
+        });
+        self.u = u;
+    }
+
+    /// Visit the component and the place of each speed beyond the walls of
+    /// the tank, with the speed inside that it follows from, a factor and an
+    /// addition. Later ones may follow from earlier ones.
+    pub fn beyond(&self, speed: f64, mut put: impl FnMut(usize, usize, usize, f64, f64)) {
         let s = self.patch.shape;
         for e in 0..3 {
             let (a, b) = ((e + 1) % 3, (e + 2) % 3);
+            let n = s.n[e] as isize;
             for side in [0, 1] {
                 let end = self.patch.ends[e][side];
                 if end == End::Parent {
                     continue;
                 }
+                let (wall, out) = if side == 0 { (0, -1) } else { (n, 1) };
                 for d in 0..3 {
-                    let n = s.n[e] as isize;
-                    let normal = d == e;
                     for v in 0..s.m[b] {
                         for u in 0..s.m[a] {
-                            let at = |i: isize| {
-                                u * s.stride[a]
-                                    + v * s.stride[b]
-                                    + (i + PAD as isize) as usize * s.stride[e]
+                            let row = u * s.stride[a] + v * s.stride[b];
+                            let mut set = |to: isize, from: isize, scale, add| {
+                                let at = |i: isize| row + (i + PAD as isize) as usize * s.stride[e];
+                                put(d, at(to), at(from), scale, add);
                             };
-                            let f = &mut self.u[d];
-                            match (end, normal) {
-                                (End::Inlet, true) => (-2..=0).for_each(|i| f[at(i)] = speed),
-                                (End::Inlet, false) => (-2..0).for_each(|i| f[at(i)] = 0.),
-                                (End::Outlet, true) => {
-                                    (1..=2).for_each(|i| f[at(n + i)] = f[at(n)])
-                                }
-                                (End::Outlet, false) => {
-                                    (0..2).for_each(|i| f[at(n + i)] = f[at(n - 1)]);
-                                }
-                                (_, true) => {
-                                    let wall = if side == 0 { 0 } else { n };
-                                    let out = if side == 0 { -1 } else { 1 };
-                                    f[at(wall)] = 0.;
-                                    for i in 1..=2 {
-                                        let inner = (wall - out * i).clamp(0, n);
-                                        f[at(wall + out * i)] = -f[at(inner)];
+                            if d == e {
+                                match end {
+                                    End::Inlet => (-2..=0).for_each(|i| set(i, i, 0., speed)),
+                                    End::Outlet => (1..=2).for_each(|i| set(n + i, n, 1., 0.)),
+                                    _ => {
+                                        set(wall, wall, 0., 0.);
+                                        for i in 1..=2 {
+                                            let inner = (wall - out * i).clamp(0, n);
+                                            set(wall + out * i, inner, -1., 0.);
+                                        }
                                     }
                                 }
-                                (_, false) => {
-                                    for i in 0..2 {
-                                        let (to, from) = if side == 0 {
-                                            (-1 - i, i)
-                                        } else {
-                                            (n + i, n - 1 - i)
-                                        };
-                                        f[at(to)] = f[at(from.clamp(0, n - 1))];
-                                    }
+                                continue;
+                            }
+                            for i in 0..2 {
+                                let (to, inner) = if side == 0 {
+                                    (-1 - i, i)
+                                } else {
+                                    (n + i, n - 1 - i)
+                                };
+                                match end {
+                                    End::Inlet => set(to, to, 0., 0.),
+                                    End::Outlet => set(to, n - 1, 1., 0.),
+                                    _ => set(to, inner.clamp(0, n - 1), 1., 0.),
                                 }
                             }
                         }
