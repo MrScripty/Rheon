@@ -8,7 +8,8 @@ use super::{
     FlowError, FlowLoad, FlowMotion, FlowPose,
     body::{Body, Push, SLIT, hide, mass_of},
     fields::Fields,
-    grid::{End, PAD},
+    floating::Free,
+    grid::{self, End, PAD, Patch},
     shape::{Shape, cube, square},
 };
 use crate::{
@@ -29,9 +30,11 @@ pub(super) struct Mover {
     /// Speeds at the end of the time that the next step may take.
     pub target: FlowMotion,
     started: bool,
+    /// What the water needs to move the body itself.
+    pub free: Option<Free>,
 }
 
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|d| {
         let (e, f) = ((d + 1) % 3, (d + 2) % 3);
         a[e] * b[f] - a[f] * b[e]
@@ -92,7 +95,7 @@ impl FlowMotion {
         }
     }
 
-    fn at(&self, pose: &FlowPose, x: [f64; 3]) -> [f64; 3] {
+    pub(super) fn at(&self, pose: &FlowPose, x: [f64; 3]) -> [f64; 3] {
         let arm = std::array::from_fn(|d| x[d] - pose.place_m[d]);
         let turning = cross(self.spin_rad_s, arm);
         std::array::from_fn(|d| self.velocity_m_s[d] + turning[d])
@@ -119,6 +122,7 @@ impl Mover {
             motion: FlowMotion::default(),
             target: FlowMotion::default(),
             started: false,
+            free: None,
         }
     }
 
@@ -130,7 +134,12 @@ impl Mover {
     /// Largest speed of its points, summed over the axes.
     pub fn fastest(&self) -> f64 {
         let corners = self.corners(&self.pose);
-        let all = [self.motion, self.target].map(|motion| {
+        let target = if self.free.is_some() {
+            self.motion
+        } else {
+            self.target
+        };
+        let all = [self.motion, target].map(|motion| {
             let speed = |x| motion.at(&self.pose, x).map(f64::abs).iter().sum();
             corners.map(speed).into_iter().fold(0., f64::max)
         });
@@ -142,7 +151,7 @@ impl Mover {
     /// of each step, and with it the force. Returns the pose for the openings,
     /// in the middle of the step or `late` at its end.
     fn walk(&mut self, dt: f64, part: f64, late: bool) -> FlowPose {
-        if dt == 0. {
+        if dt == 0. || self.drift(dt) {
             return self.pose;
         }
         let start = if self.started {
@@ -166,7 +175,7 @@ impl Mover {
     }
 
     /// Part of a box that the body can change.
-    fn region(&self, pose: &FlowPose, f: &Fields) -> Option<Region> {
+    pub fn region(&self, pose: &FlowPose, f: &Fields) -> Option<Region> {
         let corners = self.corners(pose);
         let p = &f.patch;
         let pad = PAD as isize;
@@ -201,6 +210,8 @@ pub(super) struct Moving {
     regions: Vec<Option<Region>>,
     /// Places of the last openings.
     poses: Vec<FlowPose>,
+    /// Number of the moving body whose speed each side has, from one on.
+    pub owner: Vec<[Vec<u8>; 3]>,
     /// Change of the mean pressure during a step.
     change: Vec<Vec<f64>>,
     /// Whether the openings belong to the end of a step, as with water.
@@ -208,7 +219,7 @@ pub(super) struct Moving {
     /// Friction on all bodies in the last step, if it acts before they move.
     pub drag: Vec<FlowLoad>,
     /// Number of the first moving body.
-    first: usize,
+    pub first: usize,
 }
 
 /// Covered parts of the sides of the cells of a region.
@@ -292,11 +303,11 @@ impl Cover {
 }
 
 /// Visit the places of a region in parallel, as rows along X.
-fn each_row(
+fn each_row<T: Send>(
     f: [usize; 3],
     r: Region,
-    values: &mut [f64],
-    change: impl Fn([isize; 3], &mut [f64]) + Sync,
+    values: &mut [T],
+    change: impl Fn([isize; 3], &mut [T]) + Sync,
 ) {
     let pad = PAD as isize;
     let plane = f[0] * f[1];
@@ -308,6 +319,18 @@ fn each_row(
             change([r[0][0], j, r[2][0] + k as isize], &mut out[low..high]);
         }
     });
+}
+
+/// Lists of the layers of a region, one after the other.
+pub(super) fn each_plane<T: Send>(
+    r: Region,
+    fill: impl Fn(isize, &mut Vec<T>) + Sync,
+) -> Vec<Vec<T>> {
+    map_costly((r[2][1] - r[2][0]).max(0) as usize, |k| {
+        let mut all = Vec::new();
+        fill(r[2][0] + k as isize, &mut all);
+        all
+    })
 }
 
 impl Moving {
@@ -330,6 +353,10 @@ impl Moving {
             base: base.collect(),
             bodies: levels.iter().map(|_| Body::default()).collect(),
             change: levels.iter().map(|f| vec![0.; f.p.len()]).collect(),
+            owner: levels
+                .iter()
+                .map(|f| std::array::from_fn(|_| vec![0; f.p.len()]))
+                .collect(),
             regions: vec![None; levels.len()],
             poses: movers.iter().map(|m| m.pose).collect(),
             movers,
@@ -405,7 +432,6 @@ impl Moving {
         each.collect()
     }
 
-    #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
     pub fn poses(&self) -> &[FlowPose] {
         &self.poses
     }
@@ -466,6 +492,7 @@ impl Moving {
                 out.copy_from_slice(&base.open[d][q..][..out.len()]);
             });
             each_row(s.m, dirty, &mut f.carry[d], |_, out| out.fill(0.));
+            each_row(s.m, dirty, &mut self.owner[l][d], |_, out| out.fill(0));
         }
         let room = |r: Region| r.map(|[a, b]| [a, b - 1]);
         if !f.volume.is_empty() {
@@ -475,7 +502,7 @@ impl Moving {
             });
         }
         let mut covers = Vec::new();
-        for ((m, pose), region) in self.movers.iter().zip(poses).zip(all) {
+        for (id, ((m, pose), region)) in self.movers.iter().zip(poses).zip(all).enumerate() {
             let Some(region) = region else {
                 covers.push(None);
                 continue;
@@ -499,20 +526,17 @@ impl Moving {
                 };
                 let slip = [0, 1].map(|side| f.patch.ends[d][side] == End::Slip);
                 let n = s.n[d] as isize;
-                let open = &f.open[d];
-                each_row(s.m, wide, &mut f.carry[d], |c, out| {
+                let (open, whole) = (&f.open[d], &base.open[d]);
+                each_row(s.m, wide, &mut self.owner[l][d], |c, out| {
                     let (from, q) = (cover.at(c), s.at(c));
                     for (i, v) in out.iter_mut().enumerate() {
-                        let (part, open) = (part[from + i], open[q + i]);
-                        // A closed side moves with the body as a whole. Then
-                        // the motion of the body also suits closed pockets.
-                        let covered = if open - part < SLIT { open } else { part };
-                        if part > 0. && covered > 0. {
-                            let c = [c[0] + i as isize, c[1], c[2]];
-                            // Nothing passes the sides of the tank.
-                            if !(slip[0] && c[d] <= 0 || slip[1] && c[d] >= n) {
-                                *v += covered * speed(c);
-                            }
+                        let at = c[d] + if d == 0 { i as isize } else { 0 };
+                        // Nothing passes the sides of the tank.
+                        let tank = slip[0] && at <= 0 || slip[1] && at >= n;
+                        // The body that covers most of a side moves all of it.
+                        let (q, part) = (q + i, part[from + i]);
+                        if part > 0. && !tank && part > whole[q] - open[q] {
+                            *v = id as u8 + 1;
                         }
                     }
                 });
@@ -537,7 +561,7 @@ impl Moving {
         }
         let children = finer.iter().filter(|g| g.patch.parent == l);
         for g in children.clone() {
-            g.restrict_cover(f, dirty);
+            g.restrict_covered(f, dirty);
             g.restrict_volume(f);
         }
         let ends = |end: End| {
@@ -549,11 +573,12 @@ impl Moving {
         };
         let (at_wall, at_parent) = (ends(End::Slip), ends(End::Parent));
         if at_parent {
-            f.close_joints(&base.open);
+            f.close_joints(&self.base[l].open);
         }
         if at_wall {
             f.mirror_open();
         }
+        self.carry(l, f, finer, poses);
         // Faces next to changed ones have other masses too.
         let near = |d: usize| {
             std::array::from_fn(|e| {
@@ -661,6 +686,62 @@ impl Moving {
         }
     }
 
+    /// Part of a side that bodies cover.
+    pub fn covered(&self, l: usize, f: &Fields, d: usize, q: usize) -> f64 {
+        self.base[l].open[d][q] - f.open[d][q]
+    }
+
+    /// Flow that the bodies carry through the sides of a box at their present
+    /// speeds. Closed sides move with a body as a whole. Then its motion also
+    /// suits closed pockets.
+    fn carry(&self, l: usize, f: &mut Fields, finer: &[Fields], poses: &[FlowPose]) {
+        let (s, origin, h) = (f.patch.shape, f.patch.origin, f.patch.h);
+        let mut all = None;
+        for (id, (m, pose)) in self.movers.iter().zip(poses).enumerate() {
+            let Some(region) = m.region(pose, f) else {
+                continue;
+            };
+            all = join(all, Some(region));
+            let wide = region.map(|[a, b]| [a, b + 1]);
+            for d in 0..3 {
+                let (owner, base) = (&self.owner[l][d], &self.base[l].open[d]);
+                let open = &f.open[d];
+                each_row(s.m, wide, &mut f.carry[d], |c, out| {
+                    let start = s.at(c);
+                    for (i, v) in out.iter_mut().enumerate() {
+                        let q = start + i;
+                        if usize::from(owner[q]) == id + 1 {
+                            let c = [c[0] + i as isize, c[1], c[2]];
+                            let half = |e: usize| if e == d { 0. } else { 0.5 };
+                            let at = |e: usize| origin[e] + h * (c[e] as f64 + half(e));
+                            let speed = m.motion.at(pose, std::array::from_fn(at));
+                            *v = (base[q] - open[q]) * speed[d];
+                        }
+                    }
+                });
+            }
+        }
+        if let Some(region) = all {
+            let wide = region.map(|[a, b]| [a, b + 1]);
+            for g in finer.iter().filter(|g| g.patch.parent == l) {
+                g.restrict_carry(f, wide);
+            }
+        }
+    }
+
+    /// Let the sides and the walls take over new speeds of the bodies.
+    pub fn follow(&mut self, levels: &mut [Fields]) {
+        for l in (0..levels.len()).rev() {
+            let (a, finer) = levels.split_at_mut(l + 1);
+            self.carry(l, &mut a[l], finer, &self.poses);
+            for w in &mut self.bodies[l].walls {
+                let id = w.body - self.first;
+                let speed = self.movers[id].motion.at(&self.poses[id], w.center);
+                w.moves = [speed; 2];
+            }
+        }
+    }
+
     /// Part of a box that the last motion changed.
     pub fn region(&self, l: usize) -> Option<Region> {
         self.regions[l]
@@ -745,38 +826,50 @@ impl Fields {
                     }
                 }
                 if others < open {
-                    self.carry[d][q] *= base[d][q] / (base[d][q] - open);
                     self.open[d][q] = 0.;
                 }
             }
         }
     }
 
-    /// Openings and carried flow of this box for the parent's faces under it,
-    /// as far as they lie in a region of the parent.
-    fn restrict_cover(&self, parent: &mut Fields, region: Region) {
-        let (p, s, t) = (&self.patch, self.patch.shape, parent.patch.shape);
-        for d in 0..3 {
-            let (a, b) = (s.stride[(d + 1) % 3], s.stride[(d + 2) % 3]);
-            let range: Region = std::array::from_fn(|e| {
-                let [low, high] = [
-                    p.low[e] as isize,
-                    (p.high[e] + usize::from(e == d)) as isize,
-                ];
-                region[e].map(|v| v.clamp(low, high))
-            });
-            for (from, to) in [
-                (&self.open[d], &mut parent.open[d]),
-                (&self.carry[d], &mut parent.carry[d]),
-            ] {
-                each_row(t.m, range, to, |c, out| {
-                    let q = s.at(std::array::from_fn(|e| 2 * (c[e] - p.low[e] as isize)));
-                    for (i, v) in out.iter_mut().enumerate() {
-                        let q = q + 2 * i;
-                        *v = 0.25 * (from[q] + from[q + a] + from[q + b] + from[q + a + b]);
-                    }
-                });
+    /// Openings of this box for the parent's faces under it, as far as they lie
+    /// in a region of the parent.
+    fn restrict_covered(&self, parent: &mut Fields, region: Region) {
+        let [x, y, z] = &self.open;
+        let [a, b, c] = &mut parent.open;
+        let (s, t) = (self.patch.shape, parent.patch.shape);
+        restrict(&self.patch, [s, t], [x, y, z], [a, b, c], region);
+    }
+
+    /// The same for the flow that the bodies carry.
+    fn restrict_carry(&self, parent: &mut Fields, region: Region) {
+        let [x, y, z] = &self.carry;
+        let [a, b, c] = &mut parent.carry;
+        let (s, t) = (self.patch.shape, parent.patch.shape);
+        restrict(&self.patch, [s, t], [x, y, z], [a, b, c], region);
+    }
+}
+
+/// Means of four faces of a box for each face of its parent under it.
+fn restrict(
+    p: &Patch,
+    [s, t]: [grid::Shape; 2],
+    from: [&Vec<f64>; 3],
+    to: [&mut Vec<f64>; 3],
+    region: Region,
+) {
+    for (d, (from, to)) in from.into_iter().zip(to).enumerate() {
+        let (a, b) = (s.stride[(d + 1) % 3], s.stride[(d + 2) % 3]);
+        let range: Region = std::array::from_fn(|e| {
+            let high = p.high[e] + usize::from(e == d);
+            region[e].map(|v| v.clamp(p.low[e] as isize, high as isize))
+        });
+        each_row(t.m, range, to, |c, out| {
+            let q = s.at(std::array::from_fn(|e| 2 * (c[e] - p.low[e] as isize)));
+            for (i, v) in out.iter_mut().enumerate() {
+                let q = q + 2 * i;
+                *v = 0.25 * (from[q] + from[q + a] + from[q + b] + from[q + a + b]);
             }
-        }
+        });
     }
 }

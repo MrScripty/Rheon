@@ -601,11 +601,11 @@ struct Lower {
     __device__ void operator()(int i) const { a.p[a.s.cell(i)] -= *by; }
 };
 // Pressure with the weight of the water above, for the loads.
+__device__ double whole_pressure(const Level& a, int q) {
+    const double z = a.base + (q / a.s.stride[2] - pad + 0.5) * a.h;
+    return a.p[q] - density(a, a.f[q]) * a.gravity * z;
+}
 struct PickWhole {
     Level a;
-    __device__ void operator()(int i) const {
-        const int q = a.push[i];
-        const double z = a.base + (q / a.s.stride[2] - pad + 0.5) * a.h;
-        a.pushed[i] = a.p[q] - density(a, a.f[q]) * a.gravity * z;
-    }
+    __device__ void operator()(int i) const { a.pushed[i] = whole_pressure(a, a.push[i]); }
 };

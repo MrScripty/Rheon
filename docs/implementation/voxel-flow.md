@@ -1,12 +1,11 @@
 # Flow past bodies on nested boxes
 
 `rheon::voxel_flow` moves one fluid of constant density, or water with air above it, past
-bodies that keep still, move with given speeds or turn steadily. The tank holds cubes of
-equal size. Boxes inside of each other, each with half the spacing of the one around it, put
-small cubes only near the bodies. It is a separate and much smaller solver than
-[`voxel_material`](../../src/voxel_material/README.md), which also handles bodies that the
-fluid moves, and heat. Use this one for the loads of bodies in air, deep in water or at its
-surface.
+bodies. They keep still, move with given speeds, float in the water or turn steadily. The
+tank holds cubes of equal size. Boxes inside of each other, each with half the spacing of the
+one around it, put small cubes only near the bodies. It is a separate and much smaller solver
+than [`voxel_material`](../../src/voxel_material/README.md), which also handles heat. Use
+this one for the loads and the motion of bodies in air, deep in water or at its surface.
 
 ```rust
 use rheon::voxel_flow::{FlowGrid, FlowSettings, VoxelFlow};
@@ -417,6 +416,53 @@ cargo run --release --features parallel,cuda --example voxel_flow_wavemaker -- 6
 
 With 128 cubes the finest box must end close behind the gauges, and what it sends back
 lowers the height to 1.369 and the power to 12.74.
+
+### Bodies that the water moves
+
+`release` gives a moving body a mass. From then on the water, gravity and the forces of
+`push` move it:
+
+```rust
+let mut flow = VoxelFlow::with_moving(&grid, &[], &[&hull], settings, 4 << 30)?;
+flow.release(0, FlowMass { mass_kg: 7.1, ..FlowMass::solid(&hull, 500.) })?;
+let step = flow.step(1e-3)?;
+let (place, motion) = (flow.pose(0), flow.motion(0));
+```
+
+- `FlowMass::free` says along and about which axes the water moves the body. For the others
+  it keeps the speeds of `set_motion`. A towed ship can so heave and pitch only.
+- The speeds of the body belong to the same equation as the pressure. Each body adds six
+  unknowns and a symmetric term, as in Batty and others (ACM Trans. Graph. 26, 2007). So
+  bodies much lighter than the water that they move stay stable without repeated steps.
+- This needs a flow with a surface. Bodies do not touch each other or the tank.
+
+Checks: a sphere under water, released at rest, should gain speed as if half of its volume
+of water moved along. It does so to 2.4%, 3.0% and 0.4% with 0.02, 0.5 and 3 times the density of
+water at 16 cubes per diameter.
+
+The [bobbing sphere](../../examples/voxel_flow_heave.rs) repeats the tests of Kramer and
+others ([Energies 14, 269](https://www.mdpi.com/1996-1073/14/2/269)). A sphere of 0.3 m that
+floats half submerged falls from a small height. The table has the heights at which it turns
+around, over the drop, for a drop of a tenth of the diameter:
+
+```sh
+cargo run --release --features parallel,cuda --example voxel_flow_heave -- 32 0.1 cuda
+```
+
+| Cubes per diameter | 1 | 2 | 3 | 4 | 5 | 6 | Time of turn 6 | Time on the GPU |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | -0.910 | 0.629 | -0.497 | 0.336 | -0.276 | 0.171 | 2.992 | 4 s |
+| 32 | -0.886 | 0.660 | -0.493 | 0.377 | -0.276 | 0.212 | 2.989 | 8 s |
+| 64 | -0.876 | 0.653 | -0.477 | 0.366 | -0.260 | 0.203 | 2.996 | 47 s |
+| Linear theory | -0.867 | 0.635 | -0.465 | 0.346 | -0.257 | 0.191 | 2.988 | |
+
+Times are in periods of 0.76 s, the measured one. The theory is for deep water and small
+motions. It uses the mass and the damping of the water around a half sphere at each
+frequency, which agree with the two values in the paper. The measured curves were not at
+hand.
+
+With a drop of half a diameter the first turns come later, at 0.554 and 1.076 periods, with
+-0.853 and 0.675 of the drop at 32 cubes.
 
 ## Limits
 

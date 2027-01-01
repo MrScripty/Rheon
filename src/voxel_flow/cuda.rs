@@ -1,6 +1,6 @@
 //! Hands a flow to the GPU, which then holds all of its fields.
 use super::{
-    FlowSettings, VoxelFlow,
+    FlowError, FlowPose, FlowSettings, VoxelFlow,
     body::{Body, Friction},
     fields::Fields,
     grid::{End, PAD},
@@ -9,8 +9,8 @@ use super::{
     surface::{Edge, Near, Surface},
 };
 use rheon_cuda::{
-    FlowAround, FlowAxis, FlowCopy, FlowDevice, FlowEdge, FlowJoint, FlowLevel, FlowParameters,
-    FlowPlace, FlowReport, FlowRoom, FlowShape, FlowWall, FlowWater,
+    FlowAround, FlowAxis, FlowCopy, FlowDevice, FlowEdge, FlowFree, FlowFreeMotion, FlowJoint,
+    FlowLevel, FlowParameters, FlowPlace, FlowReport, FlowRoom, FlowShape, FlowWall, FlowWater,
 };
 use std::collections::BTreeMap;
 
@@ -313,6 +313,37 @@ impl Device {
         self.0.place(&bodies, &ranges)
     }
 
+    /// Speeds of the free bodies of a step without the force of the pressure,
+    /// after [Self::start] and [Self::place]. `before` holds the places before.
+    pub fn launch(
+        &self,
+        moving: &Moving,
+        before: &[FlowPose],
+        density: f64,
+        gravity: f64,
+        [dt, part]: [f64; 2],
+    ) -> Result<Vec<FlowFree>, FlowError> {
+        let mut all = Vec::new();
+        for (body, (m, before)) in moving.movers.iter().zip(before).enumerate() {
+            let Some(center) = m.center() else { continue };
+            let [_, _, [a, b, c], [d, e, f]] = self.0.loads[body];
+            let drag = [a, b, c, d, e, f].map(|v| v * density);
+            let (speed, gain) = m
+                .launch(before, drag, gravity, dt, part)
+                .ok_or(FlowError::InvalidSettings)?;
+            let gain = gain.map(|row| row.map(|v| v * density));
+            all.push(FlowFree {
+                body,
+                motion: FlowFreeMotion {
+                    center,
+                    speed,
+                    gain,
+                },
+            });
+        }
+        Ok(all)
+    }
+
     /// Find the length of a step with moving bodies.
     pub fn start(&mut self, set: &FlowSettings, longest: f64) -> Result<f64, rheon_cuda::Error> {
         self.0.start(parameters(set, longest))
@@ -393,8 +424,9 @@ impl Device {
         longest: f64,
         levels: &mut [Fields],
         bodies: &[Body],
+        free: &mut [FlowFree],
     ) -> (FlowReport, Result<Vec<Friction>, rheon_cuda::Error>) {
-        let (report, done) = self.0.step(parameters(set, longest));
+        let (report, done) = self.0.step(parameters(set, longest), free);
         if let Err(e) = done {
             return (report, Err(e));
         }

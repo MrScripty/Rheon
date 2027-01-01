@@ -170,3 +170,41 @@ fn the_gpu_moves_bodies_in_water_like_the_host() {
     };
     same(run(), run(), 20);
 }
+
+#[test]
+fn the_gpu_lets_bodies_float_like_the_host() {
+    // A light sphere that turns in the surface, through the end of a box. A
+    // heavy one only sinks, and its other speeds are given.
+    let mut grid = tank([4., 2., 2.], 0.125);
+    grid.refine(0, [[-1.25, 1.5], [-0.75, 0.75], [-0.5, 0.75]])
+        .unwrap();
+    let mut settings = water(0.13);
+    settings.eddy_constant = 0.5;
+    settings.tolerance = 1e-9;
+    let mesh = sphere();
+    let run = || {
+        let free = [&mesh, &mesh];
+        let mut flow = VoxelFlow::with_moving(&grid, &[], &free, settings, MEMORY).unwrap();
+        for (k, place_m) in [[-1.27, 0.1, 0.5], [1.2, 0., -0.2]].into_iter().enumerate() {
+            let pose = FlowPose {
+                place_m,
+                ..FlowPose::default()
+            };
+            flow.set_pose(k, pose).unwrap();
+        }
+        let motion = FlowMotion {
+            velocity_m_s: [0.3, 0., 0.],
+            spin_rad_s: [0., 1., 0.],
+        };
+        flow.set_motion(1, motion).unwrap();
+        let mut light = FlowMass::solid(&mesh, 200.);
+        light.center_m[0] += 0.1;
+        flow.release(0, light).unwrap();
+        flow.push(0, [20., 0., 0.], [0., 0., 10.]).unwrap();
+        let mut heavy = FlowMass::solid(&mesh, 2000.);
+        heavy.free = [false, false, true, false, false, false];
+        flow.release(1, heavy).unwrap();
+        flow
+    };
+    same(run(), run(), 20);
+}
