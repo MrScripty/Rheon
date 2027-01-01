@@ -13,8 +13,8 @@ mod cut;
 pub use cut::{CutWorkspace, MomentumInput};
 mod flow;
 pub use flow::{
-    FlowAxis, FlowCopy, FlowDevice, FlowJoint, FlowLevel, FlowParameters, FlowReport, FlowStage,
-    FlowWall,
+    FlowAround, FlowAxis, FlowCopy, FlowDevice, FlowEdge, FlowJoint, FlowLevel, FlowParameters,
+    FlowReport, FlowStage, FlowWall, FlowWater,
 };
 mod phase;
 pub use phase::{PhaseInput, PhaseOutput};

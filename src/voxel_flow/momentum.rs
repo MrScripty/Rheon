@@ -121,6 +121,28 @@ impl Fields {
         }
     }
 
+    /// Change the speeds inside of the box by the pressure, less a `jump` at
+    /// each face. The sides that touch the parent come separately.
+    pub(super) fn push_loaded(&mut self, jump: &[Vec<f64>; 3], scale: f64) {
+        let s = self.patch.shape;
+        for d in 0..3 {
+            let (give, jump, p, t) = (&self.give[d], &jump[d], &self.p, s.stride[d]);
+            let ends = self.patch.ends[d].map(|e| e == End::Parent);
+            for_each_row_of(&mut self.u[d], s.plane(), |k, plane| {
+                face_rows(s, d, k, |local, q, n| {
+                    for i in 0..n {
+                        let c = [i, local / s.m[0] - PAD, k - PAD][d];
+                        if (c == 0 && ends[0]) || (c == s.n[d] && ends[1]) {
+                            continue;
+                        }
+                        let q = q + i;
+                        plane[local + i] += scale * give[q] * (p[q - t] - p[q] - jump[q]);
+                    }
+                });
+            });
+        }
+    }
+
     /// The same where the box touches its parent.
     pub(super) fn push_joints(&mut self, phi: &[f64], outer: &[f64]) {
         let r = 1. / (1.5 * self.patch.h);

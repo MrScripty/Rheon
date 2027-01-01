@@ -1,13 +1,13 @@
 # Flow past bodies on nested boxes
 
 `rheon::voxel_flow` moves one fluid of constant density past bodies that
-keep still or turn steadily. The
-tank holds cubes of equal size. Boxes inside of each other, each with half the
+keep still or turn steadily, or water with air
+above it. The tank holds cubes of equal size. Boxes inside of each other, each with half the
 spacing of the one around it, put small cubes only near the bodies. It is a
 separate and much smaller solver than
-[`voxel_material`](../../src/voxel_material/README.md), which handles two
-fluids, moving bodies and heat. Use this one for the lift and drag of bodies in
-air or deep in water.
+[`voxel_material`](../../src/voxel_material/README.md), which handles moving
+bodies and heat. Use this one for the loads of bodies in air, deep in water or at
+its surface.
 
 ```rust
 use rheon::voxel_flow::{FlowGrid, FlowSettings, VoxelFlow};
@@ -29,7 +29,7 @@ let force = flow.loads()[0].force_n();
 ```
 
 Fluid enters at the low end of X and leaves at the high end. The other four
-walls let it slip. A body may pass through these walls, so that one of them can
+walls let it slip. `FlowGrid::ends` changes this, for example to a closed tank. A body may pass through these walls, so that one of them can
 be the mirror plane of a wing. It may also pass through the ends of boxes.
 
 ## Method
@@ -224,10 +224,82 @@ The measured values are those of two experiments in Table 3 of
 - Thrust and torque at 128 cubes for other advance ratios: 0.266 and 0.0482 at 0.5, 0.186 and
   0.0369 at 0.7, 0.022 and 0.0125 at 1.1.
 
+## Water and air
+
+`FlowSettings::surface` adds air above the water and gravity along Z. The density and
+the viscosity of the settings are then those of the water.
+
+```rust
+let mut grid = FlowGrid { ends: [[FlowEnd::Slip; 2]; 3], ..tank };
+let settings = FlowSettings {
+    surface: Some(FlowSurface::new(0.)),
+    ..FlowSettings::new(1., 1000., 1e-6)
+};
+let mut flow = VoxelFlow::new(&grid, &[&mesh], settings, 4 << 30)?;
+// Without this the tank holds still water up to the level.
+flow.fill(|[x, _, z]| x < 0.1 && z < 0.2)?;
+```
+
+- Each cube holds a part of water below a plane. The water that crosses a side is the
+  exact volume under that plane. One step moves it along each axis in turn, after Weymouth
+  and Yue (J. Comput. Phys. 229, 2010), so that cubes never overflow.
+- The same water and air carry their momentum through the sides.
+- The pressure leaves out the weight of the water below the still level. What remains of
+  gravity acts where the density changes, in proportion to the height of the surface. Still
+  water then stays still next to any body and across the ends of boxes, to about
+  1e-12 m/s. The loads of bodies include the buoyancy.
+- The water is half a step ahead of the speeds. This keeps the energy of waves.
+- The fluid crosses at most half a cube per step, and waves limit the step too.
+
+The volume of the water changes only by what the pressure leaves of the net flow. In the
+cases below this was about 1e-6 of it.
+
+There is no surface tension. Bodies keep still, and the grid cannot turn. At the inlet
+the stream has a fixed level and speed.
+
+### Checks
+
+- A standing wave at 32 cubes per tank length has a period 2% longer than that of linear
+  theory, with and without a finer box across part of the surface.
+- The [dam break](voxel-dam-break.md) follows the measurements as closely as in the older
+  solver.
+
+### Waves behind a hydrofoil
+
+The [example](../../examples/voxel_flow_hydrofoil.rs) repeats an experiment of Duncan
+(Proc. R. Soc. Lond. A 377, 1981). A NACA 0012 section at 5° moves 9/7 chords below the
+surface at a Froude number of 0.567.
+
+```sh
+cargo run --release --features parallel,cuda --example voxel_flow_hydrofoil -- 32 25 2 cuda
+```
+
+Heights of the surface in chords, as means of the last 5 of 25 chords of travel:
+
+| | 32 cubes per chord | 64 | 32, finer tail | Computed elsewhere | Measured |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First trough | -0.047 | -0.046 | -0.048 | -0.055 | -0.057 |
+| First crest | 0.023 | 0.023 | 0.024 | 0.028 | 0.037 |
+| Second trough | -0.025 | -0.025 | -0.026 | -0.032 | -0.037 |
+| Second crest | 0.029 | 0.030 | 0.031 | 0.030 | 0.036 |
+| Third trough | -0.024 | -0.025 | -0.026 | -0.027 | -0.032 |
+
+The last two columns are read from Figure 9 of
+[this paper](https://arxiv.org/pdf/2002.04885), so they are known to about 0.001.
+
+- The waves are 2.0 chords long, as measured and as linear theory gives.
+- From the first trough to the first crest the surface rises 25% less than measured and 15%
+  less than in the computation of the paper. Later waves are 20% to 35% lower than measured.
+  Finer cubes do not change this, so the cause is not the grid. It is not known yet.
+- All crests and troughs lie 0.9 chords closer to the nose than in the figure, although the
+  paper puts the origin at the nose. Its picture of the grid shows the first crest where it
+  is here. The table therefore compares heights only.
+
+The coarser case has 94,000 cubes and takes 27 s on the GPU and 16 minutes on four cores.
+
 ## Limits
 
-- Bodies keep still or all turn together about one axis along the stream. There is no
-  free surface.
+- Bodies keep still or all turn together about one axis along the stream.
 - The ends of boxes conserve the volume of the fluid exactly but not its momentum.
 - Boxes next to each other need two cubes between them. No box may have more than
   1000 cubes along an axis.

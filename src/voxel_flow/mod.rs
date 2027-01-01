@@ -1,5 +1,5 @@
 //! One fluid of constant density that flows past bodies at rest or in steady
-//! rotation.
+//! rotation, or water with air above it.
 //!
 //! The tank holds cubes of equal size. Boxes inside of each other, each with
 //! half the spacing of the one around it, put small cubes only near the
@@ -11,15 +11,20 @@ mod cuda;
 mod cuda_tests;
 mod fields;
 mod grid;
+mod mixture;
 mod momentum;
+mod plane;
 mod poisson;
 mod sides;
+mod surface;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod surface_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 use crate::{CollisionMesh, CutCellError};
 use body::{Body, Friction};
 use fields::Fields;
-pub use grid::{FlowBox, FlowGrid};
+pub use grid::{FlowBox, FlowEnd, FlowGrid};
 use poisson::Poisson;
 use std::fmt;
 
@@ -82,6 +87,31 @@ pub struct FlowSettings {
     pub tolerance: f64,
     /// For bodies that turn, such as a propeller.
     pub turn: Option<FlowTurn>,
+    /// For water with air above it. The density and the viscosity of the
+    /// settings are then those of the water.
+    pub surface: Option<FlowSurface>,
+}
+
+/// Air above water, and the weight of both along Z.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlowSurface {
+    pub gravity_m_s2: f64,
+    /// Height of the water at the start and far away.
+    pub level_m: f64,
+    pub air_density_kg_m3: f64,
+    pub air_viscosity_m2_s: f64,
+}
+
+impl FlowSurface {
+    /// Air at room temperature.
+    pub fn new(level_m: f64) -> Self {
+        Self {
+            gravity_m_s2: 9.81,
+            level_m,
+            air_density_kg_m3: 1.2,
+            air_viscosity_m2_s: 1.5e-5,
+        }
+    }
 }
 
 /// Steady turning of all bodies about an axis along X, positive from Y to Z.
@@ -104,6 +134,7 @@ impl FlowSettings {
             courant: 1.,
             tolerance: 1e-5,
             turn: None,
+            surface: None,
         }
     }
 
@@ -116,6 +147,14 @@ impl FlowSettings {
             && positive(self.courant)
             && self.courant <= 1.2
             && (1e-10..=1e-2).contains(&self.tolerance)
+            && self.surface.is_none_or(|s| {
+                let finite = |v: f64| (0. ..f64::INFINITY).contains(&v);
+                finite(s.gravity_m_s2)
+                    && s.level_m.is_finite()
+                    && positive(s.air_density_kg_m3)
+                    && finite(s.air_viscosity_m2_s)
+                    && self.turn.is_none()
+            })
             && self.turn.is_none_or(|t| {
                 t.rate_rad_s.is_finite() && t.center_m.iter().all(|c| c.is_finite())
             })
@@ -164,6 +203,9 @@ pub struct VoxelFlow {
     sources: Vec<Vec<f64>>,
     change: Vec<Vec<f64>>,
     loads: Vec<FlowLoad>,
+    water: Option<mixture::Water>,
+    /// Order of the sweeps of the water.
+    odd: bool,
     time: f64,
     #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
     device: Option<cuda::Device>,
@@ -192,7 +234,9 @@ impl VoxelFlow {
             return Err(FlowError::InvalidSettings);
         }
         let patches = grid.patches()?;
-        let mut levels: Vec<Fields> = patches.iter().map(|p| Fields::new(p, &settings)).collect();
+        let stream = grid.ends[0][0] == FlowEnd::Inlet;
+        let fields = patches.iter().map(|p| Fields::new(p, &settings, stream));
+        let mut levels: Vec<Fields> = fields.collect();
         let mut bodies: Vec<Body> = Vec::new();
         for l in (0..levels.len()).rev() {
             let children: Vec<_> = (l + 1..levels.len())
@@ -216,6 +260,8 @@ impl VoxelFlow {
             sources: zero(),
             change: zero(),
             loads: vec![FlowLoad::default(); meshes.len()],
+            water: None,
+            odd: false,
             settings,
             bodies,
             levels,
@@ -224,6 +270,10 @@ impl VoxelFlow {
             device: None,
             stale: false,
         };
+        flow.water = settings
+            .surface
+            .map(|set| mixture::Water::new(set, &settings, &flow.levels));
+        flow.load_water();
         // Start with the flow that has no swirl.
         flow.exchange();
         flow.project(1e-3 * settings.tolerance)?;
@@ -243,13 +293,13 @@ impl VoxelFlow {
         &self.loads
     }
 
-    /// Pressure in Pa and velocity in m/s in the smallest cell that holds a
+    /// Pressure in Pa, with the weight of the water, and velocity in m/s in the smallest cell that holds a
     /// point, or nothing outside of the tank. Both are zero in solid cells.
     /// Turning bodies and points keep their places, and the velocity has the
     /// directions of the axes that turn with them.
     /// Call [Self::fetch] first if the flow is on the GPU.
     pub fn sample(&self, point_m: [f64; 3]) -> Option<(f64, [f64; 3])> {
-        self.levels.iter().rev().find_map(|f| {
+        self.levels.iter().enumerate().rev().find_map(|(l, f)| {
             let (shape, h) = (f.patch.shape, f.patch.h);
             let at = |d: usize| (point_m[d] - f.patch.origin[d]) / h;
             let p: [f64; 3] = std::array::from_fn(at);
@@ -264,7 +314,9 @@ impl VoxelFlow {
                 let solid = f.solid(d, q / shape.m[0] % shape.m[1], q / shape.stride[2]);
                 if open > 0. { flow / open + solid } else { 0. }
             });
-            Some((f.p[q] * self.settings.density_kg_m3, speed))
+            let water = self.water.as_ref();
+            let pressure = water.map_or(f.p[q], |w| w.pressure(l, f, q));
+            Some((pressure * self.settings.density_kg_m3, speed))
         })
     }
 
@@ -288,7 +340,7 @@ impl VoxelFlow {
     pub fn fetch(&mut self) -> Result<(), FlowError> {
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
         if let Some(device) = self.device.as_mut().filter(|_| self.stale) {
-            let read = device.read(&mut self.levels);
+            let read = device.read(&mut self.levels, self.water.as_mut());
             read.map_err(|e| FlowError::Cuda(e.to_string()))?;
             for f in &mut self.levels {
                 f.set_flows();
@@ -327,13 +379,21 @@ impl VoxelFlow {
         let moved = self.step_cuda(longest)?;
         #[cfg(not(all(feature = "cuda", target_os = "linux", target_arch = "x86_64")))]
         let moved: Option<Moved> = None;
+        let on_host = moved.is_none();
         let (dt, iterations, rest, friction) = match moved {
             Some(moved) => moved,
             None => self.step_host(longest)?,
         };
         self.loads.fill(FlowLoad::default());
-        for ((body, f), friction) in self.bodies.iter().zip(&self.levels).zip(&friction) {
-            body.add_loads(f, friction, self.settings.density_kg_m3, &mut self.loads);
+        let density = self.settings.density_kg_m3;
+        let boxes = self.bodies.iter().zip(&self.levels).zip(&friction);
+        for (l, ((body, f), friction)) in boxes.enumerate() {
+            let pressure = |q: usize| match &self.water {
+                // The GPU adds the weight of the water itself.
+                Some(water) if on_host => water.pressure(l, f, q),
+                _ => f.p[q],
+            };
+            body.add_loads(f, friction, density, pressure, &mut self.loads);
         }
         let finite = |load: &FlowLoad| load.force_n().iter().all(|f| f.is_finite());
         if !self.loads.iter().all(finite) {
@@ -349,6 +409,9 @@ impl VoxelFlow {
     }
 
     fn step_host(&mut self, longest: f64) -> Result<Moved, FlowError> {
+        if self.water.is_some() {
+            return self.step_surface(longest);
+        }
         let set = self.settings;
         for f in &mut self.levels {
             for d in 0..3 {
@@ -367,7 +430,9 @@ impl VoxelFlow {
             let last = stage + 1 == STAGES.len();
             let nu = set.kinematic_viscosity_m2_s;
             let parts_of = self.bodies.iter().zip(&self.levels);
-            friction = parts_of.map(|(body, f)| body.friction(f, nu)).collect();
+            friction = parts_of
+                .map(|(body, f)| body.friction(f, |_| [nu, 1.]))
+                .collect();
             for l in (0..self.levels.len()).rev() {
                 let (a, b) = self.levels.split_at_mut(l);
                 let parent = b[0].patch.parent;
@@ -400,6 +465,14 @@ impl VoxelFlow {
 
     /// Set the values around the boxes and under finer boxes.
     fn exchange(&mut self) {
+        self.exchange_speeds();
+        for f in &mut self.levels {
+            f.set_flows();
+        }
+    }
+
+    /// The same without the flow through the faces.
+    fn exchange_speeds(&mut self) {
         for l in (1..self.levels.len()).rev() {
             let (a, b) = self.levels.split_at_mut(l);
             b[0].restrict(&mut a[b[0].patch.parent]);
@@ -411,7 +484,6 @@ impl VoxelFlow {
             }
             self.bodies[l].extend(&mut b[0]);
             b[0].outside(self.settings.speed_m_s);
-            b[0].set_flows();
         }
     }
 

@@ -13,6 +13,17 @@ pub struct FlowBox {
     pub high: [usize; 3],
 }
 
+/// What lies beyond one end of the tank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowEnd {
+    /// The stream enters. Only possible at the low end of X.
+    Inlet,
+    /// Fluid leaves or enters freely.
+    Outlet,
+    /// A wall without friction, or a mirror plane.
+    Slip,
+}
+
 /// A tank with boxes of smaller cubes inside of each other.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlowGrid {
@@ -22,7 +33,16 @@ pub struct FlowGrid {
     pub counts: [usize; 3],
     /// Boxes with the same parent keep two of its cells between them.
     pub boxes: Vec<FlowBox>,
+    /// Low and high end of each axis.
+    pub ends: [[FlowEnd; 2]; 3],
 }
+
+/// A stream along X between walls.
+const STREAM: [[FlowEnd; 2]; 3] = [
+    [FlowEnd::Inlet, FlowEnd::Outlet],
+    [FlowEnd::Slip; 2],
+    [FlowEnd::Slip; 2],
+];
 
 /// Cells of each box between its ends and the body or the next box.
 const MARGIN: f64 = 8.;
@@ -61,6 +81,7 @@ impl FlowGrid {
             spacing_m,
             counts: counts.map(|n| n as usize),
             boxes: Vec::new(),
+            ends: STREAM,
         };
         for parent in 0..boxes as usize {
             let margin = MARGIN * 0.5 * grid.patches()?[parent].h + EXTRA * finest_m;
@@ -112,14 +133,28 @@ impl FlowGrid {
     pub(super) fn patches(&self) -> Result<Vec<Patch>, FlowError> {
         let fits = |n: [usize; 3]| n.iter().all(|n| (1..=MAX_VOXEL_AXIS_CELLS).contains(n));
         let finite = self.origin_m.iter().all(|v| v.is_finite());
-        if !fits(self.counts) || !finite || !(self.spacing_m.is_normal() && self.spacing_m > 0.) {
+        let inlets = self.ends.as_flattened().iter().enumerate();
+        let inlets = inlets
+            .filter(|(k, e)| *k > 0 && **e == FlowEnd::Inlet)
+            .count();
+        if !fits(self.counts)
+            || inlets > 0
+            || !finite
+            || !(self.spacing_m.is_normal() && self.spacing_m > 0.)
+        {
             return Err(FlowError::InvalidGrid);
         }
         let mut patches = vec![Patch {
             shape: Shape::new(self.counts),
             h: self.spacing_m,
             origin: self.origin_m,
-            ends: [[End::Inlet, End::Outlet], [End::Slip; 2], [End::Slip; 2]],
+            ends: self.ends.map(|e| {
+                e.map(|e| match e {
+                    FlowEnd::Inlet => End::Inlet,
+                    FlowEnd::Outlet => End::Outlet,
+                    FlowEnd::Slip => End::Slip,
+                })
+            }),
             parent: 0,
             low: [0; 3],
             high: self.counts,

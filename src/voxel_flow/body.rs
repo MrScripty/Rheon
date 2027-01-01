@@ -22,6 +22,8 @@ const BATCH: usize = 512;
 /// All pieces of the surface in one cell on one side of the body.
 pub(super) struct Wall {
     body: usize,
+    /// Cell with the fluid next to the wall.
+    pub cell: usize,
     pub area: f64,
     pub normal: [f64; 3],
     center: [f64; 3],
@@ -160,6 +162,17 @@ impl Region {
         std::array::from_fn(|d| c[d] as isize - self.wide[d][0] as isize)
     }
 
+    /// Room for fluid in each cell, if the flow needs it.
+    fn set_volume(&self, f: &mut Fields) {
+        if f.volume.is_empty() {
+            return;
+        }
+        let (s, h) = (f.patch.shape, f.patch.h);
+        for (cell, volume) in self.cut.fluid_volumes().iter().enumerate() {
+            f.volume[s.at(self.cell(cell))] = volume / (h * h * h);
+        }
+    }
+
     fn set_open(&self, f: &mut Fields) {
         let (s, h) = (f.patch.shape, f.patch.h);
         for axis in Axis::ALL {
@@ -187,10 +200,12 @@ impl Body {
         let region = Region::new(&f.patch, finer, meshes, limit)?;
         if let Some(region) = &region {
             region.set_open(f);
+            region.set_volume(f);
             f.cut = true;
         }
         for finer in finer.iter().filter(|finer| finer.cut) {
             finer.restrict_open(f);
+            finer.restrict_volume(f);
             f.cut = true;
         }
         if !f.cut {
@@ -220,14 +235,17 @@ impl Body {
     }
 
     /// Friction of each wall at the present speeds.
-    pub fn friction(&self, f: &Fields, nu: f64) -> Friction {
-        if nu == 0. {
-            return Friction(vec![[0.; 3]; self.walls.len()]);
-        }
+    /// `fluid` gives the kinematic viscosity in a cell, and its density in
+    /// parts of that of the settings.
+    pub fn friction(&self, f: &Fields, fluid: impl Fn(usize) -> [f64; 2] + Sync) -> Friction {
         let each = map_costly(self.walls.len().div_ceil(BATCH), |part| {
             let end = self.walls.len().min(BATCH * (part + 1));
             let walls = self.walls[BATCH * part..end].iter();
-            walls.map(|w| w.friction(f, nu)).collect::<Vec<_>>()
+            let force = |w: &Wall| {
+                let [nu, density] = fluid(w.cell);
+                w.friction(f, nu).map(|v| v * density)
+            };
+            walls.map(force).collect::<Vec<_>>()
         });
         Friction(each.concat())
     }
@@ -246,7 +264,15 @@ impl Body {
         }
     }
 
-    pub fn add_loads(&self, f: &Fields, friction: &Friction, density: f64, out: &mut [FlowLoad]) {
+    /// `pressure` gives the pressure of a cell over the density.
+    pub fn add_loads(
+        &self,
+        f: &Fields,
+        friction: &Friction,
+        density: f64,
+        pressure: impl Fn(usize) -> f64,
+        out: &mut [FlowLoad],
+    ) {
         let side = f.patch.h * f.patch.h * density;
         let add = |force: [f64; 3], at: [f64; 3], sum: &mut [f64; 3], moment: &mut [f64; 3]| {
             for (d, (sum, moment)) in sum.iter_mut().zip(moment).enumerate() {
@@ -256,7 +282,7 @@ impl Body {
             }
         };
         for push in &self.pushes {
-            let force = push.part.map(|v| v * f.p[push.cell] * side);
+            let force = push.part.map(|v| v * pressure(push.cell) * side);
             let load = &mut out[push.body];
             add(
                 force,
@@ -393,6 +419,7 @@ fn collect_walls(f: &Fields, region: &Region, covered: &[&Patch]) -> (Vec<Wall>,
         });
         walls.push(Wall {
             moves,
+            cell: q,
             body: bodies.get(&cell).copied().unwrap_or(0),
             area: sum.size,
             normal,
@@ -481,7 +508,7 @@ impl Wall {
             std::array::from_fn(|d| u[d] - through * self.normal[d])
         });
         let speed = length(near);
-        if speed == 0. {
+        if speed == 0. || nu == 0. {
             return [0.; 3];
         }
         let stress = wall_stress(speed, self.reach, nu);

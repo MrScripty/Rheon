@@ -28,6 +28,50 @@ pub struct FlowWall {
     pub reach: f64,
     /// Speeds that the turning body would have at both points.
     pub moves: [[f64; 3]; 2],
+    /// Cell with the fluid at the wall.
+    pub cell: i32,
+}
+
+/// An eighth of a cell of the parent, with a bit for the high half of each
+/// axis.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FlowAround {
+    pub to: i32,
+    pub from: i32,
+    pub part: i32,
+}
+
+/// A cell beyond a wall takes the value of a cell, or a fixed one if `from` is
+/// negative.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FlowEdge {
+    pub to: i32,
+    pub from: i32,
+    pub value: f64,
+}
+
+/// Water and air in one box, with densities in parts of that of water.
+pub struct FlowWater<'a> {
+    pub air: f64,
+    pub air_viscosity: f64,
+    pub gravity: f64,
+    /// Height of the lowest cells above the level.
+    pub base: f64,
+    /// Whether all ends of the tank are walls.
+    pub closed: bool,
+    /// Ends of the box that touch the parent.
+    pub ends: [[bool; 2]; 3],
+    pub fraction: &'a [f64],
+    pub room: &'a [f64],
+    pub give: [&'a [f64]; 3],
+    pub light: [&'a [f64]; 3],
+    pub around: &'a [FlowAround],
+    /// Layers of closed cells, each with the open ones beside it as bits, or
+    /// 16 or 32 to follow the cell above or below.
+    pub covers: [&'a [[i32; 2]]; 3],
+    pub edges: &'a [FlowEdge],
 }
 
 /// A speed outside of the tank is `scale` times the one at `from` plus `add`.
@@ -84,6 +128,7 @@ pub struct FlowLevel<'a> {
     pub pushes: &'a [i32],
     pub copies: &'a [FlowCopy],
     pub axes: &'a [FlowAxis; 3],
+    pub water: Option<FlowWater<'a>>,
 }
 
 /// One grid of the multigrid cycle: first the boxes, then coarser tanks.
@@ -133,6 +178,16 @@ unsafe extern "C" {
         integers: *const *const i32,
         parts: *const *const f64,
     ) -> i32;
+    fn rheon_flow_water(
+        owner: *mut c_void,
+        numbers: *const f64,
+        counts: *const i32,
+        fields: *const *const f64,
+        around: *const FlowAround,
+        covers: *const *const i32,
+        edges: *const FlowEdge,
+    ) -> i32;
+    fn rheon_flow_read_water(owner: *mut c_void, level: i32, fractions: *mut f64) -> i32;
     fn rheon_flow_stage(owner: *mut c_void, integers: *const i32, fields: *const *const f32)
     -> i32;
     fn rheon_flow_ready(owner: *mut c_void) -> i32;
@@ -156,6 +211,7 @@ unsafe extern "C" {
 pub struct FlowDevice {
     native: NonNull<c_void>,
     sizes: Vec<usize>,
+    water: bool,
     /// Three force components for each wall, box by box.
     pub forces: Vec<f64>,
     /// One value for each pushed cell, box by box.
@@ -249,7 +305,25 @@ impl FlowLevel<'_> {
             && self
                 .walls
                 .iter()
-                .all(|w| all(w.faces.as_flattened().as_flattened(), len))
+                .all(|w| all(w.faces.as_flattened().as_flattened(), len) && all(&[w.cell], len))
+            && self.water.as_ref().is_none_or(|w| {
+                let fields = [w.fraction, w.room]
+                    .into_iter()
+                    .chain(w.give)
+                    .chain(w.light);
+                let covers = w.covers.iter().flat_map(|c| c.iter());
+                fields.into_iter().all(|v| v.len() == len)
+                    && (!before.is_empty() || w.around.is_empty())
+                    && w.around.iter().all(|c| {
+                        all(&[c.to], len) && all(&[c.from], outer) && (0..8).contains(&c.part)
+                    })
+                    && covers
+                        .into_iter()
+                        .all(|[q, from]| inner(&[*q]) && (1..=32).contains(from))
+                    && w.edges
+                        .iter()
+                        .all(|c| all(&[c.to], len) && (c.from < len as i32))
+            })
             && all(self.pushes, len)
             && self
                 .copies
@@ -279,7 +353,8 @@ impl FlowDevice {
                 check(s.low == [0; 3] && s.cells == fine.map(|n| n.div_ceil(2)))?;
             }
         }
-        check(levels[0].low == [0; 3])?;
+        let water = levels[0].water.is_some();
+        check(levels[0].low == [0; 3] && levels.iter().all(|a| a.water.is_some() == water))?;
         let mut out = std::ptr::null_mut();
         // SAFETY: Out is a live pointer for the synchronous call.
         status("flow allocation", unsafe {
@@ -288,6 +363,7 @@ impl FlowDevice {
         let device = Self {
             native: NonNull::new(out).ok_or(Error::InvalidInput)?,
             sizes: cells.iter().filter_map(|&n| size(n)).collect(),
+            water,
             forces: vec![0.; 3 * levels.iter().map(|a| a.walls.len()).sum::<usize>()],
             pressures: vec![0.; levels.iter().map(|a| a.pushes.len()).sum()],
         };
@@ -369,6 +445,35 @@ impl FlowDevice {
                 lists.as_flattened().as_ptr(),
                 parts.as_ptr(),
             )
+        })?;
+        a.water.as_ref().map_or(Ok(()), |w| self.add_water(w))
+    }
+
+    fn add_water(&self, w: &FlowWater) -> Result<(), Error> {
+        let numbers = [w.air, w.air_viscosity, w.gravity, w.base];
+        let covers = w.covers.map(<[_]>::len);
+        let counts = [&[w.around.len()][..], &covers, &[w.edges.len()]].concat();
+        let mut counts: Vec<i32> = counts.into_iter().map(|n| n as i32).collect();
+        counts.extend(w.ends.as_flattened().iter().map(|&end| i32::from(end)));
+        counts.push(i32::from(w.closed));
+        let fields = [w.fraction, w.room]
+            .into_iter()
+            .chain(w.give)
+            .chain(w.light);
+        let fields: Vec<_> = fields.map(<[f64]>::as_ptr).collect();
+        let covers = w.covers.map(|c| c.as_flattened().as_ptr());
+        // SAFETY: FlowLevel::valid fixed all lengths and indices. The call
+        // copies the arrays before it returns.
+        status("flow water", unsafe {
+            rheon_flow_water(
+                self.native.as_ptr(),
+                numbers.as_ptr(),
+                counts.as_ptr(),
+                fields.as_ptr(),
+                w.around.as_ptr(),
+                covers.as_ptr(),
+                w.edges.as_ptr(),
+            )
         })
     }
 
@@ -421,6 +526,18 @@ impl FlowDevice {
                 speeds.as_ptr(),
                 pressure.as_mut_ptr(),
             )
+        })
+    }
+}
+
+impl FlowDevice {
+    /// Copy the fractions of water of one box. Needs a flow with water.
+    pub fn read_water(&mut self, level: usize, fractions: &mut [f64]) -> Result<(), Error> {
+        let len = *self.sizes.get(level).ok_or(Error::InvalidInput)?;
+        check(self.water && fractions.len() == len)?;
+        // SAFETY: The array has the size of the box, which holds water.
+        status("flow water", unsafe {
+            rheon_flow_read_water(self.native.as_ptr(), level as i32, fractions.as_mut_ptr())
         })
     }
 }

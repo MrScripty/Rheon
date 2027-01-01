@@ -10,6 +10,7 @@
 //! computed times are shifted in the same way.
 use rheon::{
     GridGeometry, PressureSettings,
+    voxel_flow::{FlowEnd, FlowGrid, FlowSettings, FlowSurface, VoxelFlow},
     voxel_material::{
         GeometricTank, MaterialPair, NoSlipWalls, PressureBackend, VoxelMaterialConfig,
         VoxelMaterialPhysics, VoxelMaterialSimulation,
@@ -78,11 +79,15 @@ struct Sample {
 fn sample(tank: &GeometricTank, n: usize) -> Sample {
     let state = tank.state();
     let f = state.liquid_fraction();
-    let nx = LENGTH * n;
+    measure(state.time(), n, |i, j| f[i + j * LENGTH * n])
+}
+
+fn measure(time: f64, n: usize, f: impl Fn(usize, usize) -> f64) -> Sample {
     // Follow the connected layer from the wall to its 50% contour.
     let mut front = 0.;
     let mut last = 1.;
-    for (i, &value) in f[..nx].iter().enumerate() {
+    for i in 0..LENGTH * n {
+        let value = f(i, 0);
         if value < 0.5 {
             front = i as f64 - 0.5 + (last - 0.5) / (last - value);
             break;
@@ -90,9 +95,9 @@ fn sample(tank: &GeometricTank, n: usize) -> Sample {
         last = value;
         front = i as f64 + 1.;
     }
-    let height = (0..HEIGHT * n).map(|j| f[j * nx]).sum::<f64>();
+    let height = (0..HEIGHT * n).map(|j| f(0, j)).sum::<f64>();
     Sample {
-        time: state.time(),
+        time,
         front: front.max(0.) / n as f64,
         height: height / (2 * n) as f64,
     }
@@ -160,6 +165,46 @@ fn collapse(n: usize, floor: bool, backend: PressureBackend) -> Result<Run, Box<
     })
 }
 
+/// The same case in the solver for flows on nested boxes, with Z up.
+fn collapse_flow(n: usize, cuda: bool) -> Result<Run, Box<dyn Error>> {
+    let h = WIDTH / n as f64;
+    let grid = FlowGrid {
+        origin_m: [0.; 3],
+        spacing_m: h,
+        counts: [LENGTH * n, PLANES, HEIGHT * n],
+        boxes: Vec::new(),
+        ends: [[FlowEnd::Slip; 2]; 3],
+    };
+    let settings = FlowSettings {
+        surface: Some(FlowSurface::new(0.)),
+        ..FlowSettings::new((2. * GRAVITY * WIDTH).sqrt(), 1000., 1e-6)
+    };
+    let mut flow = VoxelFlow::new(&grid, &[], settings, 4 << 30)?;
+    flow.fill(|[x, _, z]| x <= WIDTH && z <= 2. * WIDTH)?;
+    if cuda {
+        flow.use_cuda()?;
+    }
+    let look = |flow: &VoxelFlow| {
+        let at = |v: usize| (v as f64 + 0.5) * h;
+        measure(flow.time_s(), n, |i, j| {
+            flow.water_at([at(i), at(0), at(j)]).unwrap_or(0.)
+        })
+    };
+    let volume = flow.water_m3();
+    let mut samples = vec![look(&flow)];
+    let mut volume_error = 0f64;
+    while samples.last().is_some_and(|s| s.front < 8.1) && flow.time_s() < 0.6 {
+        flow.step(1.)?;
+        flow.fetch()?;
+        samples.push(look(&flow));
+        volume_error = volume_error.max((flow.water_m3() / volume - 1.).abs());
+    }
+    Ok(Run {
+        samples,
+        volume_error,
+    })
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let (cells, rest) = args
@@ -169,16 +214,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !(8..=100).contains(&n) {
         return Err("choose 8 to 100 cells per column width".into());
     }
-    let (mut floor, mut backend) = (false, PressureBackend::Multigrid);
+    let (mut floor, mut boxes, mut cuda) = (false, false, false);
+    let mut backend = PressureBackend::Multigrid;
     for arg in rest {
         match arg.as_str() {
             "no-slip" => floor = true,
+            "flow" => boxes = true,
+            "flow-cuda" => (boxes, cuda) = (true, true),
             "cuda-mg" => backend = PressureBackend::CudaMultigrid,
-            _ => return Err("options are no-slip and cuda-mg".into()),
+            _ => return Err("options are flow, flow-cuda, no-slip and cuda-mg".into()),
         }
     }
     let start = Instant::now();
-    let run = collapse(n, floor, backend)?;
+    let run = if boxes {
+        collapse_flow(n, cuda)?
+    } else {
+        collapse(n, floor, backend)?
+    };
     let elapsed = start.elapsed().as_secs_f64();
     let scale = (GRAVITY / WIDTH).sqrt();
     let front = |z| crossing(&run.samples, z, |s| s.front).map(|t| t * scale * 2f64.sqrt());

@@ -34,6 +34,7 @@ struct Stage {
 }
 
 /// One cell of the parent next to four of a box, as in [Joint].
+#[derive(Clone)]
 struct Link {
     outer: usize,
     cells: [usize; 4],
@@ -142,19 +143,17 @@ fn flow_row<T: Real>(
 }
 
 impl Stage {
-    fn new(shape: Shape, c: &[Vec<f64>; 3], low: [usize; 3]) -> Self {
+    fn new(shape: Shape, low: [usize; 3]) -> Self {
         let zero = || vec![0.; shape.len()];
-        let mut stage = Self {
+        Self {
             shape,
-            c: c.each_ref().map(|c| c.iter().map(|&v| v as f32).collect()),
+            c: std::array::from_fn(|_| zero()),
             inverse: zero(),
             x: zero(),
             b: zero(),
             t: zero(),
             low,
-        };
-        stage.invert();
-        stage
+        }
     }
 
     fn invert(&mut self) {
@@ -232,82 +231,27 @@ impl Poisson {
     /// Boxes come after their parents.
     pub fn new(levels: &[Fields]) -> Self {
         let patches: Vec<&Patch> = levels.iter().map(|f| &f.patch).collect();
-        let mut c: Vec<[Vec<f64>; 3]> = Vec::new();
-        for f in levels {
-            c.push(f.ease().map(|c| c.iter().map(|v| v * f.patch.h).collect()));
-        }
         let mut covered = vec![Vec::new(); levels.len()];
-        for l in (1..levels.len()).rev() {
-            let p = patches[l];
+        for p in &patches[1..] {
             covered[p.parent].push([p.low, p.high]);
-            let (a, b) = c.split_at_mut(l);
-            merge(&mut a[p.parent], patches[p.parent].shape, &b[0], p.shape, p);
-            // Three quarters of a parent cell lie between the centers.
-            for (d, c) in b[0].iter_mut().enumerate() {
-                for side in [0, 1] {
-                    if p.ends[d][side] == End::Parent {
-                        levels[l].face_plane(d, side, |q| c[q] *= 2. / 3.);
-                    }
-                }
-            }
         }
         // One stage for each box, then ever coarser grids for the tank.
-        let mut stages: Vec<Stage> = patches
-            .iter()
-            .zip(&c)
-            .map(|(p, c)| Stage::new(p.shape, c, p.low))
-            .collect();
-        let mut shape = patches[0].shape;
-        let mut fine = c[0].clone();
-        while shape.cells() > 8 {
-            let n = shape.n.map(|n| n.div_ceil(2));
-            let s = Shape::new(n);
-            let mut c: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.; s.len()]);
-            let whole = Patch {
-                shape,
-                h: 0.,
-                origin: [0.; 3],
-                ends: [[End::Slip; 2]; 3],
-                parent: 0,
-                low: [0; 3],
-                high: n,
-            };
-            merge(&mut c, s, &fine, shape, &whole);
-            stages.push(Stage::new(s, &c, [0; 3]));
-            (shape, fine) = (s, c);
+        let mut stages: Vec<Stage> = patches.iter().map(|p| Stage::new(p.shape, p.low)).collect();
+        let mut n = patches[0].shape.n;
+        while n.iter().product::<usize>() > 8 {
+            n = n.map(|n| n.div_ceil(2));
+            stages.push(Stage::new(Shape::new(n), [0; 3]));
         }
-        for (l, f) in levels.iter().enumerate() {
-            let s = f.patch.shape;
-            for (d, c) in c[l].iter_mut().enumerate() {
-                for side in [0, 1] {
-                    if f.patch.ends[d][side] == End::Parent {
-                        f.face_plane(d, side, |q| c[q] = 0.);
-                    }
-                }
-            }
-            // Cells under a finer box take no part.
-            for &[low, high] in &covered[l] {
-                for k in low[2]..high[2] {
-                    for j in low[1]..high[1] {
-                        for q in s.cell([low[0], j, k])..s.cell([high[0], j, k]) {
-                            for (c, t) in c[l].iter_mut().zip(s.stride) {
-                                c[q] = 0.;
-                                c[q + t] = 0.;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let joints = levels.iter().map(|f| {
-            let joints = f.joints.iter();
-            joints.map(|j| Link::new(j, f.patch.h)).collect()
-        });
         let shapes: Vec<_> = patches.iter().map(|p| p.shape).collect();
         let zero = || shapes.iter().map(|s| vec![0.; s.len()]).collect::<Vec<_>>();
-        Self {
-            c,
-            joints: joints.collect(),
+        let sides = || {
+            shapes
+                .iter()
+                .map(|s| std::array::from_fn(|_| vec![0.; s.len()]))
+        };
+        let mut poisson = Self {
+            c: sides().collect(),
+            joints: vec![Vec::new(); levels.len()],
             parents: patches.iter().map(|p| p.parent).collect(),
             weights: patches.iter().map(|p| p.h.powi(-4)).collect(),
             stages,
@@ -317,6 +261,90 @@ impl Poisson {
             q: zero(),
             covered,
             shapes,
+        };
+        poisson.refresh(levels);
+        poisson
+    }
+
+    /// Take over the present conductances of the faces.
+    pub fn refresh(&mut self, levels: &[Fields]) {
+        for (l, f) in levels.iter().enumerate() {
+            let (s, h) = (f.patch.shape, f.patch.h);
+            for d in 0..3 {
+                let (open, give) = (&f.open[d], &f.give[d]);
+                for_each_row_of(&mut self.c[l][d], s.plane(), |k, plane| {
+                    let from = k * s.plane();
+                    let sides = open[from..].iter().zip(&give[from..]);
+                    for (c, (open, give)) in plane.iter_mut().zip(sides) {
+                        *c = open * give * h;
+                    }
+                });
+                let c = &self.c[l][d];
+                for_each_row_of(&mut self.stages[l].c[d], s.plane(), |k, plane| {
+                    for (to, c) in plane.iter_mut().zip(&c[k * s.plane()..]) {
+                        *to = *c as f32;
+                    }
+                });
+            }
+            let joints = f.joints.iter().map(|j| Link::new(j, h));
+            self.joints[l].clear();
+            self.joints[l].extend(joints);
+        }
+        for l in (1..levels.len()).rev() {
+            let p = &levels[l].patch;
+            let (a, b) = self.stages.split_at_mut(l);
+            merge(&mut a[p.parent], &b[0], p);
+            // Three quarters of a parent cell lie between the centers.
+            for (d, c) in b[0].c.iter_mut().enumerate() {
+                for side in [0, 1] {
+                    if p.ends[d][side] == End::Parent {
+                        levels[l].face_plane(d, side, |q| c[q] *= 2. / 3.);
+                    }
+                }
+            }
+        }
+        let chain: Vec<usize> = std::iter::once(0)
+            .chain(levels.len()..self.stages.len())
+            .collect();
+        for pair in chain.windows(2) {
+            let (a, b) = self.stages.split_at_mut(pair[1]);
+            let (fine, coarse) = (&a[pair[0]], &mut b[0]);
+            let whole = Patch {
+                shape: fine.shape,
+                h: 0.,
+                origin: [0.; 3],
+                ends: [[End::Slip; 2]; 3],
+                parent: 0,
+                low: [0; 3],
+                high: coarse.shape.n,
+            };
+            merge(coarse, fine, &whole);
+        }
+        for stage in &mut self.stages {
+            stage.invert();
+        }
+        for (l, f) in levels.iter().enumerate() {
+            let s = f.patch.shape;
+            for (d, c) in self.c[l].iter_mut().enumerate() {
+                for side in [0, 1] {
+                    if f.patch.ends[d][side] == End::Parent {
+                        f.face_plane(d, side, |q| c[q] = 0.);
+                    }
+                }
+            }
+            // Cells under a finer box take no part.
+            for &[low, high] in &self.covered[l] {
+                for k in low[2]..high[2] {
+                    for j in low[1]..high[1] {
+                        for q in s.cell([low[0], j, k])..s.cell([high[0], j, k]) {
+                            for (c, t) in self.c[l].iter_mut().zip(s.stride) {
+                                c[q] = 0.;
+                                c[q + t] = 0.;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -511,11 +539,18 @@ fn clear_outside(s: Shape, v: &mut [f32]) {
 }
 
 /// Conductances of the parent cells under a box, from those of the box.
-fn merge(out: &mut [Vec<f64>; 3], s: Shape, fine: &[Vec<f64>; 3], f: Shape, p: &Patch) {
+fn merge(coarse: &mut Stage, fine: &Stage, p: &Patch) {
+    let (s, f) = (coarse.shape, fine.shape);
     for d in 0..3 {
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let size: [usize; 3] = std::array::from_fn(|e| p.high[e] - p.low[e]);
-        for k in 0..size[2] + usize::from(d == 2) {
+        let fine = &fine.c[d];
+        for_each_row_of(&mut coarse.c[d], s.plane(), |plane, out| {
+            let from = PAD + p.low[2];
+            if !(from..from + size[2] + usize::from(d == 2)).contains(&plane) {
+                return;
+            }
+            let k = plane - from;
             for j in 0..size[1] + usize::from(d == 1) {
                 for i in 0..size[0] + usize::from(d == 0) {
                     let c = [i, j, k];
@@ -532,14 +567,14 @@ fn merge(out: &mut [Vec<f64>; 3], s: Shape, fine: &[Vec<f64>; 3], f: Shape, p: &
                         q[b] += t / 2;
                         if q[a] < f.n[a] && q[b] < f.n[b] {
                             q[d] = q[d].min(f.n[d]);
-                            sum += fine[d][f.cell(q)];
+                            sum += fine[f.cell(q)];
                         }
                     }
-                    let q = std::array::from_fn(|e| c[e] + p.low[e]);
-                    out[d][s.cell(q)] = 0.5 * sum;
+                    let q = s.cell(std::array::from_fn(|e| c[e] + p.low[e]));
+                    out[q - plane * s.plane()] = 0.5 * sum;
                 }
             }
-        }
+        });
     }
 }
 
