@@ -5,8 +5,9 @@
 //! the height of the surface there. Still water then stays at rest next to any
 //! body and across the ends of boxes.
 use super::{
-    Fields, FlowError, FlowLoad, FlowSettings, FlowSurface, Moved, VoxelFlow,
+    Fields, FlowError, FlowLoad, FlowPose, FlowSettings, FlowSurface, Moved, VoxelFlow,
     body::Body,
+    floating::Coupled,
     grid::{End, PAD},
     moving::Moving,
     surface::{Surface, density},
@@ -265,6 +266,63 @@ impl VoxelFlow {
         self.with_movers(|moving, levels, bodies| moving.advance(levels, bodies, dt, part));
     }
 
+    /// Give the free bodies the speeds that they have without the change of
+    /// the pressure in a step.
+    fn launch(
+        &mut self,
+        before: &[FlowPose],
+        dt: f64,
+        part: f64,
+    ) -> Result<Vec<Coupled>, FlowError> {
+        let (Some(moving), Some(water)) = (&mut self.moving, &self.water) else {
+            return Ok(Vec::new());
+        };
+        let density = self.settings.density_kg_m3;
+        let mut all = Vec::new();
+        for (body, before) in before.iter().enumerate() {
+            if moving.movers[body].free.is_none() {
+                continue;
+            }
+            let load = &moving.drag[moving.first + body];
+            let ([a, b, c], [d, e, f]) = (load.friction_n, load.friction_nm);
+            let drag = [a, b, c, d, e, f];
+            let mover = &mut moving.movers[body];
+            let gravity = water.set.gravity_m_s2;
+            let (mut speed, gain) = mover
+                .launch(before, drag, gravity, dt, part)
+                .ok_or(FlowError::InvalidSettings)?;
+            let coupled = Coupled {
+                body,
+                grips: moving.grips(&self.levels, body),
+                gain: gain.map(|row| row.map(|v| v * density)),
+            };
+            let push = coupled.gather_by(|l, q| water.pressure(l, &self.levels[l], q));
+            coupled.slow(&mut speed, push, dt);
+            moving.movers[body].settle(speed);
+            all.push(coupled);
+        }
+        if !all.is_empty() {
+            moving.follow(&mut self.levels);
+        }
+        Ok(all)
+    }
+
+    /// Give the free bodies their speeds at the end of a step.
+    fn land(&mut self, coupled: &mut [Coupled]) {
+        let Some(moving) = self.moving.as_mut().filter(|_| !coupled.is_empty()) else {
+            return;
+        };
+        for c in coupled {
+            let push = c.gather(&self.change);
+            let mover = &mut moving.movers[c.body];
+            if let Some(mut speed) = mover.free.as_ref().map(|free| free.speed) {
+                c.slow(&mut speed, push, 1.);
+                mover.settle(speed);
+            }
+        }
+        moving.follow(&mut self.levels);
+    }
+
     /// Change the openings, also those that the water uses.
     pub(super) fn with_movers(&mut self, change: impl FnOnce(&mut Moving, &mut [Fields], &[Body])) {
         let Some(moving) = &mut self.moving else {
@@ -387,11 +445,14 @@ impl VoxelFlow {
         }
         let closed = water.closed;
         self.water = Some(water);
+        let poses = self.moving.as_ref().map(|m| m.poses().to_vec());
         self.move_bodies(dt, dt / longest);
+        let mut coupled = self.launch(&poses.unwrap_or_default(), dt, dt / longest)?;
         self.load_water();
         self.push_water(dt);
         self.exchange();
-        let iterations = self.project(set.tolerance)?;
+        let iterations = self.project(set.tolerance, &coupled)?;
+        self.land(&mut coupled);
         for (f, change) in self.levels.iter_mut().zip(&self.change) {
             for (p, change) in f.p.iter_mut().zip(change) {
                 *p += change / dt;

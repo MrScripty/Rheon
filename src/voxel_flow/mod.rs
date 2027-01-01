@@ -10,6 +10,9 @@ mod cuda;
 #[cfg(all(test, feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
 mod cuda_tests;
 mod fields;
+mod floating;
+#[cfg(test)]
+mod floating_tests;
 mod grid;
 mod mixture;
 mod momentum;
@@ -28,6 +31,7 @@ mod tests;
 use crate::{CollisionMesh, CutCellError};
 use body::{Body, Friction};
 use fields::Fields;
+pub use floating::FlowMass;
 pub use grid::{FlowBox, FlowEnd, FlowGrid};
 use poisson::Poisson;
 use std::fmt;
@@ -276,7 +280,10 @@ impl VoxelFlow {
         settings: FlowSettings,
         limit: usize,
     ) -> Result<Self, FlowError> {
-        if !settings.valid() || !moving.is_empty() && settings.turn.is_some() {
+        if !settings.valid()
+            || !moving.is_empty() && settings.turn.is_some()
+            || moving.len() >= usize::from(u8::MAX)
+        {
             return Err(FlowError::InvalidSettings);
         }
         let patches = grid.patches()?;
@@ -331,7 +338,7 @@ impl VoxelFlow {
         flow.load_water();
         // Start with the flow that has no swirl.
         flow.exchange();
-        flow.project(1e-3 * settings.tolerance)?;
+        flow.project(1e-3 * settings.tolerance, &[])?;
         Ok(flow)
     }
 
@@ -362,8 +369,48 @@ impl VoxelFlow {
         self.poisson.refresh(&self.levels);
         self.load_water();
         self.exchange();
-        self.project(1e-3 * self.settings.tolerance)?;
+        self.project(1e-3 * self.settings.tolerance, &[])?;
         Ok(())
+    }
+
+    /// Let the water move a body from now on, also against gravity. This
+    /// needs [FlowSettings::surface]. Speeds of [Self::set_motion] only hold
+    /// where [FlowMass::free] says so.
+    pub fn release(&mut self, body: usize, mass: FlowMass) -> Result<(), FlowError> {
+        if self.water.is_none() {
+            return Err(FlowError::InvalidSettings);
+        }
+        self.mover(body)?.release(mass)
+    }
+
+    /// Push a free body with a force at its center and a moment, both along
+    /// the axes of the tank, until another call.
+    pub fn push(
+        &mut self,
+        body: usize,
+        force_n: [f64; 3],
+        moment_nm: [f64; 3],
+    ) -> Result<(), FlowError> {
+        let free = self.mover(body)?.free.as_mut();
+        let ([a, b, c], [d, e, f]) = (force_n, moment_nm);
+        if ![a, b, c, d, e, f].iter().all(|v| v.is_finite()) {
+            return Err(FlowError::InvalidSettings);
+        }
+        free.ok_or(FlowError::InvalidSettings)?.push = [a, b, c, d, e, f];
+        Ok(())
+    }
+
+    fn mover(&mut self, body: usize) -> Result<&mut moving::Mover, FlowError> {
+        let id = body.checked_sub(self.fixed_count());
+        let all = self.moving.as_mut().map(|m| &mut m.movers);
+        let mover = all.zip(id).and_then(|(all, id)| all.get_mut(id));
+        mover.ok_or(FlowError::InvalidSettings)
+    }
+
+    /// Speeds of a moving body, or nothing for a fixed one.
+    pub fn motion(&self, body: usize) -> Option<FlowMotion> {
+        let id = body.checked_sub(self.fixed_count())?;
+        Some(self.moving.as_ref()?.movers.get(id)?.motion)
     }
 
     /// Place of a moving body, or nothing for a fixed one.
@@ -468,6 +515,7 @@ impl VoxelFlow {
         self.stale = true;
         let whole = longest;
         let mut longest = longest;
+        let mut free = Vec::new();
         if let Some(moving) = &mut self.moving {
             let most = longest.min(moving.longest(&self.levels));
             let started = device.start(&self.settings, most);
@@ -475,11 +523,27 @@ impl VoxelFlow {
                 rheon_cuda::Error::Breakdown => FlowError::Unstable,
                 e => FlowError::Cuda(e.to_string()),
             })?;
-            let placed = device.place(moving, &self.levels, longest, longest / whole);
+            let before = moving.poses().to_vec();
+            let part = longest / whole;
+            let placed = device.place(moving, &self.levels, longest, part);
             placed.map_err(|e| FlowError::Cuda(e.to_string()))?;
+            if let Some(set) = &self.settings.surface {
+                let (density, gravity) = (self.settings.density_kg_m3, set.gravity_m_s2);
+                free = device.launch(moving, &before, density, gravity, [longest, part])?;
+            }
         }
-        let (report, friction) =
-            device.step(&self.settings, longest, &mut self.levels, &self.bodies);
+        let (report, friction) = device.step(
+            &self.settings,
+            longest,
+            &mut self.levels,
+            &self.bodies,
+            &mut free,
+        );
+        for body in free {
+            if let Some(moving) = &mut self.moving {
+                moving.movers[body.body].settle(body.motion.speed);
+            }
+        }
         let friction = friction.map_err(|e| match e {
             rheon_cuda::Error::Breakdown if report.dt > 0. && report.missed.is_finite() => {
                 FlowError::Pressure(report.missed)
@@ -607,7 +671,7 @@ impl VoxelFlow {
             } else {
                 10. * set.tolerance
             };
-            iterations[stage] = self.project(tolerance)?;
+            iterations[stage] = self.project(tolerance, &[])?;
             if let Some(moving) = &mut self.moving {
                 // The stages share what a moving wall pushes. Only their
                 // mean gives the momentum that the body loses in the step.
@@ -659,7 +723,11 @@ impl VoxelFlow {
     }
 
     /// Remove the net flow of each cell. Returns the number of iterations.
-    fn project(&mut self, tolerance: f64) -> Result<usize, FlowError> {
+    fn project(
+        &mut self,
+        tolerance: f64,
+        coupled: &[floating::Coupled],
+    ) -> Result<usize, FlowError> {
         for (l, (f, source)) in self.levels.iter().zip(&mut self.sources).enumerate() {
             f.net_flow(source);
             if let Some(moving) = &self.moving {
@@ -669,7 +737,7 @@ impl VoxelFlow {
         let target = tolerance * self.settings.speed_m_s;
         let iterations = self
             .poisson
-            .solve(&self.sources, &mut self.change, target)?;
+            .solve(&self.sources, &mut self.change, target, coupled)?;
         for (l, f) in self.levels.iter_mut().enumerate() {
             f.push(&self.change[l]);
             f.push_joints(&self.change[l], &self.change[f.patch.parent]);

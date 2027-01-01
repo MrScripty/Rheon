@@ -3,6 +3,7 @@
 use super::FlowError;
 use super::{
     fields::{Fields, Joint},
+    floating::Coupled,
     grid::{End, PAD, Patch, Shape},
 };
 use crate::parallel::for_each_row_of;
@@ -464,6 +465,7 @@ impl Poisson {
         b: &[Vec<f64>],
         x: &mut [Vec<f64>],
         target: f64,
+        coupled: &[Coupled],
     ) -> Result<usize, FlowError> {
         for l in 0..self.shapes.len() {
             x[l].fill(0.);
@@ -491,6 +493,9 @@ impl Poisson {
                 });
             }
             self.apply();
+            for body in coupled {
+                body.apply(&self.d, &mut self.q);
+            }
             let alpha = rz / self.dot(&self.d, &self.q);
             for (l, &s) in self.shapes.iter().enumerate() {
                 let (d, q) = (&self.d[l], &self.q[l]);

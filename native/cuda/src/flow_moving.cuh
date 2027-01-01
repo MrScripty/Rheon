@@ -167,13 +167,14 @@ struct Uncover {
         const int q = a.s.at(c[0], c[1], c[2]);
         a.open[d][q] = a.base_open[d][q];
         a.carry[d][q] = 0;
+        a.owner[d][q] = 0;
     }
 };
 
 struct CoverFaces {
     Level a;
     Mover m;
-    int d;
+    int id, d;
     Range r;
     __device__ void operator()(int i) const {
         int c[3];
@@ -186,19 +187,37 @@ struct CoverFaces {
             const double speed = m.speed(d, x);
             const bool tank = (a.slip[d][0] && c[d] <= 0) || (a.slip[d][1] && c[d] >= a.s.n[d]);
             const double rest = open - part;
-            // A closed side moves with the body as a whole. Then the motion of
-            // the body also suits closed pockets.
-            if (!tank) a.carry[d][q] += (rest < slit ? open : part) * speed;
+            // The body that covers most of a side moves all of it.
+            if (!tank && part > a.base_open[d][q] - open) a.owner[d][q] = (unsigned char)id;
             a.open[d][q] = rest < slit ? 0.0 : rest;
             if (rest < slit) a.u[d][q] = speed;
         }
     }
 };
 
-// Openings and carried flow of a box for its parent, in a part of the parent.
+// Flow that a body carries through the sides of a box. Closed sides move with
+// it as a whole. Then its motion also suits closed pockets.
+struct CarryFaces {
+    Level a;
+    Mover m;
+    int id, d;
+    Range r;
+    __device__ void operator()(int i) const {
+        int c[3];
+        r.place(i, c);
+        const int q = a.s.at(c[0], c[1], c[2]);
+        if (a.owner[d][q] != id) return;
+        double x[3];
+        for (int e = 0; e < 3; ++e) x[e] = a.origin[e] + a.h * (c[e] + (e == d ? 0.0 : 0.5));
+        a.carry[d][q] = (a.base_open[d][q] - a.open[d][q]) * m.speed(d, x);
+    }
+};
+
+// Openings or carried flow of a box for its parent, in a part of the parent.
 struct RestrictCover {
     Level a, outer;
     int d;
+    bool carried;
     Range r;
     __device__ void operator()(int i) const {
         int c[3];
@@ -206,9 +225,9 @@ struct RestrictCover {
         const int to = outer.s.at(c[0], c[1], c[2]);
         const int q = a.s.at(2 * (c[0] - a.low[0]), 2 * (c[1] - a.low[1]), 2 * (c[2] - a.low[2]));
         const int s = a.s.stride[(d + 1) % 3], t = a.s.stride[(d + 2) % 3];
-        const double *open = a.open[d] + q, *carry = a.carry[d] + q;
-        outer.open[d][to] = 0.25 * (open[0] + open[s] + open[t] + open[s + t]);
-        outer.carry[d][to] = 0.25 * (carry[0] + carry[s] + carry[t] + carry[s + t]);
+        const double* from = (carried ? a.carry : a.open)[d] + q;
+        (carried ? outer.carry : outer.open)[d][to] =
+            0.25 * (from[0] + from[s] + from[t] + from[s + t]);
     }
 };
 
@@ -233,7 +252,6 @@ struct CloseJoints {
                     others += a.open[e][cell + a.s.stride[e]];
             }
             if (others < open) {
-                a.carry[d][q] *= base / (base - open);
                 a.open[d][q] = 0;
             }
         }
@@ -585,8 +603,7 @@ struct SkinLoad {
         Skin w;
         if (!own(a, c) || !w.find(a, m, c)) return false;
         const int q = a.s.at(c[0], c[1], c[2]);
-        double p = a.p[q];
-        if (a.surface) p -= density(a, a.f[q]) * a.gravity * (a.base + (c[2] + 0.5) * a.h);
+        double p = a.surface ? whole_pressure(a, q) : a.p[q];
         p = pressed ? p * a.h * a.h : 0.0;
         double push[3], drag[3], middle[3];
         for (int d = 0; d < 3; ++d) {

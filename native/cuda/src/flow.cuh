@@ -133,6 +133,10 @@ struct Level {
     // a step, and where closed cells take their water from.
     double *volume, *first;
     unsigned char* source;
+    // Number of the moving body whose speed each side has, from one on, and
+    // the boxes inside of this one.
+    unsigned char* owner[3];
+    const Level* kids;
 
     // Speed of the turning grid at the faces of an axis, for the places along
     // Y and Z in the fields.
@@ -706,6 +710,8 @@ struct Largest {
 
 #include "flow_moving.cuh"
 
+#include "flow_floating.cuh"
+
 constexpr float steps[2] = {0.5695f, 1.733f};
 constexpr double stages[3][2] = {{0.0, 1.0}, {0.75, 0.25}, {1.0 / 3.0, 2.0 / 3.0}};
 constexpr int most = 200;
@@ -733,6 +739,16 @@ struct Owner {
     Twelve* loads = nullptr;
     size_t load_room = 0;
     std::vector<double> drag; // as the loads
+    std::vector<Coupled> free;
+    // Cells next to each free body in each box, with the room for them.
+    struct Grips {
+        Grip* grip = nullptr;
+        size_t room = 0;
+        int count = 0;
+    };
+    std::vector<std::vector<Grips>> grips;
+    int *row_count = nullptr, *row_start = nullptr;
+    size_t rows = 0;
 
     ~Owner() {
         for (void* p : memory) cudaFree(p);
@@ -856,20 +872,13 @@ struct Owner {
                 for (size_t b = 0; b < movers.size(); ++b) {
                     if (!at.parts[b].count()) continue;
                     const Range r = at.parts[b].wider(0, 1);
-                    for (int d = 0; d < 3; ++d) each(CoverFaces{a, movers[b], d, r}, r.count());
+                    for (int d = 0; d < 3; ++d)
+                        each(CoverFaces{a, movers[b], int(b) + 1, d, r}, r.count());
                 }
-                for (size_t k = l + 1; k < levels.size(); ++k) {
-                    const Level& f = levels[k];
-                    if (f.parent != int(l)) continue;
-                    for (int d = 0; d < 3; ++d) {
-                        int to[3];
-                        for (int e = 0; e < 3; ++e) to[e] = f.high[e] + (e == d);
-                        const Range r = wide.within(f.low, to);
-                        each(RestrictCover{f, a, d, r}, r.count());
-                    }
-                }
+                restrict_cover(l, wide, false);
                 each(CloseJoints{a}, a.joints);
                 each(MirrorOpen{a}, a.mirrors);
+                carry(l);
                 for (int d = 0; d < 3; ++d) {
                     const Range r = near(a, at.dirty, d);
                     each(WeighFaces{whole(a), d, r}, r.count());
@@ -891,6 +900,140 @@ struct Owner {
             coarsen();
         }
     }
+    void restrict_cover(size_t l, const Range& wide, bool carried) {
+        for (size_t k = l + 1; k < levels.size(); ++k) {
+            const Level& f = levels[k];
+            if (f.parent != int(l)) continue;
+            for (int d = 0; d < 3; ++d) {
+                int to[3];
+                for (int e = 0; e < 3; ++e) to[e] = f.high[e] + (e == d);
+                const Range r = wide.within(f.low, to);
+                each(RestrictCover{f, levels[l], d, carried, r}, r.count());
+            }
+        }
+    }
+    // Flow that the bodies carry at their present speeds.
+    void carry(size_t l) {
+        const Place& at = places[l];
+        for (size_t b = 0; b < movers.size(); ++b) {
+            if (!at.parts[b].count()) continue;
+            const Range r = at.parts[b].wider(0, 1);
+            for (int d = 0; d < 3; ++d)
+                each(CarryFaces{levels[l], movers[b], int(b) + 1, d, r}, r.count());
+        }
+        if (at.dirty.count()) restrict_cover(l, at.dirty.wider(0, 1), true);
+    }
+
+    // Find the cells next to the free bodies. The host adds up the counts of
+    // the rows, so that the lists always have the same order.
+    void find_grips() {
+        grips.resize(free.size());
+        std::vector<int> host;
+        for (size_t k = 0; k < free.size(); ++k) {
+            const Coupled& body = free[k];
+            grips[k].resize(levels.size());
+            for (size_t l = 0; l < levels.size(); ++l) {
+                const Level& a = levels[l];
+                Grips& list = grips[k][l];
+                list.count = 0;
+                const Range r = inside(a, places[l].parts[body.body], 0);
+                if (!r.count()) continue;
+                const int count = r.size[1] * r.size[2];
+                if (size_t(count) > rows) {
+                    rows = size_t(count) * 3 / 2;
+                    row_count = make<int>(rows);
+                    row_start = make<int>(rows);
+                }
+                FindGrips f{a, body.body + 1, {}, r, row_count, nullptr, nullptr};
+                std::copy(body.center, body.center + 3, f.center);
+                each(f, count);
+                host.resize(count);
+                if (!code)
+                    code = cudaMemcpyAsync(host.data(), row_count, count * sizeof(int),
+                                           cudaMemcpyDeviceToHost, stream);
+                if (!code) code = cudaStreamSynchronize(stream);
+                if (code) return;
+                int sum = 0;
+                for (int& v : host) {
+                    const int own = v;
+                    v = sum;
+                    sum += own;
+                }
+                if (sum == 0) continue;
+                if (size_t(sum) > list.room) {
+                    list.room = size_t(sum) * 3 / 2;
+                    list.grip = make<Grip>(list.room);
+                }
+                if (!code)
+                    code = cudaMemcpyAsync(row_start, host.data(), count * sizeof(int),
+                                           cudaMemcpyHostToDevice, stream);
+                // The host memory must stay as it is until the copy is done.
+                if (!code) code = cudaStreamSynchronize(stream);
+                f.starts = row_start;
+                f.out = list.grip;
+                each(f, count);
+                list.count = sum;
+            }
+        }
+    }
+    // Six sums over the cells next to a free body.
+    template <class Make>
+    void gather_grips(size_t k, Make make_part, double* out) {
+        std::fill(out, out + 6, 0.0);
+        std::vector<Twelve> host;
+        for (size_t l = 0; l < levels.size() && !code; ++l) {
+            const Grips& list = grips[k][l];
+            if (!list.count) continue;
+            const int parts = (list.count + block_size * batch - 1) / (block_size * batch);
+            if (size_t(parts) > load_room) {
+                load_room = parts * 3 / 2;
+                loads = make<Twelve>(load_room);
+            }
+            if (code) return;
+            gather_loads<<<parts, block_size, 0, stream>>>(make_part(levels[l], list.grip),
+                                                           list.count, loads);
+            code = cudaGetLastError();
+            host.resize(parts);
+            if (!code)
+                code = cudaMemcpyAsync(host.data(), loads, parts * sizeof(Twelve),
+                                       cudaMemcpyDeviceToHost, stream);
+            if (!code) code = cudaStreamSynchronize(stream);
+            for (const Twelve& part : host)
+                for (int n = 0; n < 6; ++n) out[n] += part.v[n];
+        }
+    }
+    // What the directions of the pressure do through the free bodies.
+    void apply_grips() {
+        for (size_t k = 0; k < free.size(); ++k) {
+            double push[6], speed[6];
+            const auto part = [](const Level& a, const Grip* g) { return GatherGrips{g, a.d}; };
+            gather_grips(k, part, push);
+            for (int a = 0; a < 6; ++a) {
+                speed[a] = 0;
+                for (int b = 0; b < 6; ++b) speed[a] += free[k].gain[6 * a + b] * push[b];
+            }
+            for (size_t l = 0; l < levels.size(); ++l) {
+                AddGrips f{grips[k][l].grip, levels[l].q, {}};
+                std::copy(speed, speed + 6, f.speed);
+                each(f, grips[k][l].count);
+            }
+        }
+    }
+    // Let the bodies take their new speeds.
+    void follow() {
+        if (free.empty()) return;
+        for (const Coupled& k : free) {
+            Mover& m = movers[k.body];
+            for (int d = 0; d < 3; ++d) {
+                const int e = (d + 1) % 3, f = (d + 2) % 3;
+                m.spin[d] = k.speed[3 + d];
+                m.velocity[d] = k.speed[d] + k.speed[3 + e] * (m.place[f] - k.center[f]) -
+                                k.speed[3 + f] * (m.place[e] - k.center[e]);
+            }
+        }
+        for (size_t l = levels.size(); l-- > 0;) carry(l);
+    }
+
     // A box with the factors for a fluid of the density of water.
     static Level whole(Level a) {
         for (int d = 0; a.surface && d < 3; ++d) {
@@ -1095,6 +1238,7 @@ struct Owner {
                     const int first = d ? a.joint_end[d - 1] : 0;
                     each(ApplyJoints{a, levels[a.parent], first}, a.joint_end[d] - first);
                 }
+            apply_grips();
             const double alpha = rz / over<Total>([](const Level& a) {
                 DirectionTimesFlow f;
                 f.a = a;
@@ -1177,6 +1321,14 @@ struct Owner {
         const double speed = set[0], dt = report[0];
         // Moving bodies have done this at their new places.
         if (movers.empty()) load_water();
+        find_grips();
+        for (size_t k = 0; k < free.size(); ++k) {
+            double push[6];
+            const auto part = [](const Level& a, const Grip* g) { return GatherWhole{a, g}; };
+            gather_grips(k, part, push);
+            free[k].slow(push, dt);
+        }
+        follow();
         for (Level& a : levels) {
             for (int d = 0; d < 3; ++d) each(PushWater{a, d, dt}, a.s.faces(d));
             each(PushWaterJoints{a, levels[a.parent], dt}, a.joints);
@@ -1185,6 +1337,13 @@ struct Owner {
         const int iterations = project(set[4], speed, report[5]);
         if (iterations < 0 && !code) return -1;
         report[1] = iterations;
+        for (size_t k = 0; k < free.size(); ++k) {
+            double push[6];
+            const auto part = [](const Level& a, const Grip* g) { return GatherGrips{g, a.phi}; };
+            gather_grips(k, part, push);
+            free[k].slow(push, 1.0);
+        }
+        follow();
         for (Level& a : levels) each(AddPressure{a, 1.0 / dt}, a.s.cells());
         if (closed) {
             // Only differences count, so keep the last corner at zero.
@@ -1458,6 +1617,7 @@ extern "C" int rheon_flow_movers(FlowOwner* owner, int count, const int* sizes,
                 a.end[d][k] = n[6 * d + 3 * k + 2] != 0;
             }
             a.carry[d] = owner->make<double>(size);
+            a.owner[d] = owner->make<unsigned char>(size);
             a.base_open[d] = owner->make<double>(size);
             a.base_light[d] = owner->make<double>(size);
             const auto copy = [&](double* to, const double* from) {
@@ -1487,6 +1647,14 @@ extern "C" int rheon_flow_movers(FlowOwner* owner, int count, const int* sizes,
             most = std::max(most, room);
         }
         owner->places.push_back(at);
+    }
+    for (size_t l = 0; l < owner->levels.size(); ++l) {
+        // Only the kids themselves are of use there, without their own ones.
+        std::vector<flow::Level> kids;
+        for (const flow::Level& a : owner->levels)
+            if (&a != &owner->levels[0] && a.parent == int(l)) kids.push_back(a);
+        owner->levels[l].kids = owner->make(kids.size(), kids.data());
+        if (!owner->code) owner->code = cudaStreamSynchronize(owner->stream);
     }
     for (int b = 0; b < count; ++b) {
         flow::Mover m{};
@@ -1540,23 +1708,42 @@ extern "C" int rheon_flow_place(FlowOwner* owner, const double* poses, const int
 
 // The first part of a step finds its length, so that the host can move the
 // bodies before the second part.
-extern "C" int rheon_flow_start(FlowOwner* owner, const double* settings, double* report) {
+// With water the friction has then acted. Its loads are as those of a step.
+extern "C" int rheon_flow_start(FlowOwner* owner, const double* settings, double* report,
+                                double* drag) {
     DeviceScope scope(0);
     if (scope.status) return scope.status;
     const int code = owner->start(settings, report), done = flow_done(owner);
+    std::copy(owner->drag.begin(), owner->drag.end(), drag);
     return code ? code : done;
 }
 
 // Forces hold three values for each wall, box by box, and pressures one for
 // each cell of the load. Loads hold twelve values for each moving body.
+// The water moves some of these bodies. Each of them has 45 values: its center,
+// its six speeds without the force of the pressure, and their change for this
+// force. The speeds at the end of the step replace the first ones.
 extern "C" int rheon_flow_step(FlowOwner* owner, const double* settings, double* report,
-                               double* forces, double* pressures, double* loads) {
+                               double* forces, double* pressures, double* loads, int count,
+                               const int* bodies, double* values) {
     DeviceScope scope(0);
     if (scope.status) return scope.status;
+    owner->free.clear();
+    for (int k = 0; k < count; ++k) {
+        flow::Coupled body{};
+        body.body = bodies[k];
+        const double* v = values + 45 * k;
+        std::copy(v, v + 3, body.center);
+        std::copy(v + 3, v + 9, body.speed);
+        std::copy(v + 9, v + 45, body.gain);
+        owner->free.push_back(body);
+    }
     // With moving bodies the report already holds the length of the step.
     const bool moving = !owner->movers.empty();
     int code = moving ? owner->finish(settings, report) : owner->step(settings, report);
     if (moving && !code) code = owner->skin_loads(loads);
+    for (int k = 0; k < count; ++k)
+        std::copy(owner->free[k].speed, owner->free[k].speed + 6, values + 45 * k + 3);
     for (const flow::Level& a : owner->levels) {
         if (code) break;
         if (a.surface)

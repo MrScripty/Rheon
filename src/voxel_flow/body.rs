@@ -21,12 +21,12 @@ const BATCH: usize = 512;
 
 /// All pieces of the surface in one cell on one side of the body.
 pub(super) struct Wall {
-    body: usize,
+    pub body: usize,
     /// Cell with the fluid next to the wall.
     pub cell: usize,
     pub area: f64,
     pub normal: [f64; 3],
-    center: [f64; 3],
+    pub center: [f64; 3],
     /// Distance to the first point.
     pub reach: f64,
     /// Faces around both points with their weights, for each component.

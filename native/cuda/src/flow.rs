@@ -174,6 +174,26 @@ pub struct FlowPlace {
     pub spin: [f64; 3],
 }
 
+/// A moving body that the water moves.
+#[derive(Clone, Copy, Debug)]
+pub struct FlowFree {
+    /// Number among the moving bodies.
+    pub body: usize,
+    pub motion: FlowFreeMotion,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FlowFreeMotion {
+    /// Center of its mass.
+    pub center: [f64; 3],
+    /// Velocity of the center and spin, at first without the force of the
+    /// pressure and after the step with it.
+    pub speed: [f64; 6],
+    /// Change of the speeds for a force of the pressure over the density.
+    pub gain: [[f64; 6]; 6],
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FlowParameters {
     pub speed: f64,
@@ -252,7 +272,12 @@ unsafe extern "C" {
         volumes: *const *const f64,
     ) -> i32;
     fn rheon_flow_place(owner: *mut c_void, poses: *const FlowPlace, ranges: *const i32) -> i32;
-    fn rheon_flow_start(owner: *mut c_void, settings: *const f64, report: *mut f64) -> i32;
+    fn rheon_flow_start(
+        owner: *mut c_void,
+        settings: *const f64,
+        report: *mut f64,
+        drag: *mut f64,
+    ) -> i32;
     fn rheon_flow_step(
         owner: *mut c_void,
         settings: *const f64,
@@ -260,6 +285,9 @@ unsafe extern "C" {
         forces: *mut f64,
         pressures: *mut f64,
         loads: *mut f64,
+        count: i32,
+        bodies: *const i32,
+        values: *mut f64,
     ) -> i32;
     fn rheon_flow_read(
         owner: *mut c_void,
@@ -633,15 +661,20 @@ impl FlowDevice {
         })
     }
 
-    /// Find the length of the next step of a flow with moving bodies.
+    /// Find the length of the next step of a flow with moving bodies. With
+    /// water the loads then hold the friction of this step.
     pub fn start(&mut self, p: FlowParameters) -> Result<f64, Error> {
         let mut out = [0.; 6];
-        // SAFETY: Both arrays have six values.
+        // SAFETY: Both arrays have six values, and the loads twelve per body.
         status("flow step", unsafe {
             rheon_flow_start(
                 self.native.as_ptr(),
                 p.settings().as_ptr(),
                 out.as_mut_ptr(),
+                self.loads
+                    .as_flattened_mut()
+                    .as_flattened_mut()
+                    .as_mut_ptr(),
             )
         })?;
         Ok(out[0])
@@ -650,11 +683,21 @@ impl FlowDevice {
     /// Advance all boxes. Fills the forces and pressures at the walls. The
     /// fields are of no use after an error. With moving bodies the longest
     /// step is the one to take, after [Self::start] and [Self::place].
-    pub fn step(&mut self, p: FlowParameters) -> (FlowReport, Result<(), Error>) {
+    pub fn step(
+        &mut self,
+        p: FlowParameters,
+        free: &mut [FlowFree],
+    ) -> (FlowReport, Result<(), Error>) {
+        let fits = free.iter().all(|f| f.body < self.loads.len());
+        if let Err(e) = check(fits && (free.is_empty() || self.water)) {
+            return (FlowReport::default(), Err(e));
+        }
+        let bodies: Vec<i32> = free.iter().map(|f| f.body as i32).collect();
+        let mut values: Vec<_> = free.iter().map(|f| f.motion).collect();
         let mut out = [0.; 6];
         out[0] = p.longest;
         // SAFETY: Forces, pressures and loads have room for the lists of all
-        // boxes and for all bodies.
+        // boxes and for all bodies. Each free body has 45 values.
         let code = unsafe {
             rheon_flow_step(
                 self.native.as_ptr(),
@@ -666,8 +709,14 @@ impl FlowDevice {
                     .as_flattened_mut()
                     .as_flattened_mut()
                     .as_mut_ptr(),
+                bodies.len() as i32,
+                bodies.as_ptr(),
+                values.as_mut_ptr().cast(),
             )
         };
+        for (free, motion) in free.iter_mut().zip(values) {
+            free.motion = motion;
+        }
         let report = FlowReport {
             dt: out[0],
             iterations: [out[1], out[2], out[3]].map(|n| n as usize),
