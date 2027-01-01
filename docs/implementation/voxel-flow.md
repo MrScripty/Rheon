@@ -442,12 +442,20 @@ in table 2 of [this paper](https://arxiv.org/abs/1611.01447).
 
 Bodies can move in and out of water. The water moves first, with the speeds of the last
 step. Then the bodies take their new places, and the pressure acts there. A cube that a body
-fills partly keeps that much less room for water. Cubes that a body uncovers take their
-water from those around them, and partly filled cubes lose what the body pushes out.
+fills partly keeps that much less room for water. When the room of a cube changes, the water
+or the air keeps its volume, whichever fills less of it, and the other one makes up for the
+change. Cubes that a body uncovers take their water from open ones next to them, so nothing
+passes through a wall. For this a moving wall needs a thickness of two cubes.
 
-- A sphere that dips halfway into a tank displaces water almost without loss: the volume
-  changes by less than 2 parts in 10,000. At rest it carries the weight of the displaced
-  water to 3% at 16 cubes per diameter, like a fixed sphere.
+These rules alone make a little water under thin films. A wall that closes a cube within a
+step pushes out more than was left there, and the next cube lacks it. In deep water both are
+wet and the errors cancel, but next to a film one of them is dry. In a washing machine this
+made 4.5% of water per turn. So each step sums up what its motion has made, and partly filled
+cubes near the bodies give it back.
+
+- A sphere that dips halfway into a tank and a cup that swings keep the volume of the water
+  to 1 part in 10 million. None of it comes through the walls of the cup. At rest the sphere
+  carries the weight of the displaced water to 3% at 16 cubes per diameter, like a fixed one.
 
 The [wave maker](../../examples/voxel_flow_wavemaker.rs) moves a piston at the end of a
 channel with water 1 m deep. Linear theory gives the height of the waves for each length of

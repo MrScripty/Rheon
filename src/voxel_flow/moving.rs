@@ -105,7 +105,19 @@ impl FlowMotion {
 /// Cells from the first to before the second number, also around the box.
 pub(super) type Region = [[isize; 2]; 3];
 
-fn join(a: Option<Region>, b: Option<Region>) -> Option<Region> {
+impl Patch {
+    /// All cells of the box.
+    pub fn whole(&self) -> Region {
+        self.shape.n.map(|n| [0, n as isize])
+    }
+
+    /// The part of a region that lies in the box.
+    pub fn within(&self, region: Region) -> Region {
+        std::array::from_fn(|d| region[d].map(|v| v.clamp(0, self.shape.n[d] as isize)))
+    }
+}
+
+pub(super) fn join(a: Option<Region>, b: Option<Region>) -> Option<Region> {
     let (Some(a), Some(b)) = (a, b) else {
         return a.or(b);
     };
@@ -303,7 +315,7 @@ impl Cover {
 }
 
 /// Visit the places of a region in parallel, as rows along X.
-fn each_row<T: Send>(
+pub(super) fn each_row<T: Send>(
     f: [usize; 3],
     r: Region,
     values: &mut [T],
@@ -742,9 +754,9 @@ impl Moving {
         }
     }
 
-    /// Part of a box that the last motion changed.
-    pub fn region(&self, l: usize) -> Option<Region> {
-        self.regions[l]
+    /// Parts of the boxes that the bodies may cut at their present places.
+    pub fn regions(&self) -> &[Option<Region>] {
+        &self.regions
     }
 
     /// Add the flow of the covered sides to that of each cell.

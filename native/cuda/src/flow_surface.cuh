@@ -175,13 +175,17 @@ struct WaterRate {
     __device__ double operator()(int i) const {
         const int q = a.s.cell(i);
         if (a.room[q] <= 0) return 0.0;
-        double sum = 0;
+        // A sliver may have sides much larger than its room. Little flows there,
+        // so it must not shorten all steps.
+        double sum = 0, sides = 0;
         for (int d = 0; d < 3; ++d) {
             const int t = a.s.stride[d];
             sum += fmax(fabs(a.u[d][q] * a.open[d][q]), fabs(a.u[d][q + t] * a.open[d][q + t]));
+            sides += a.open[d][q] + a.open[d][q + t];
         }
+        const double room = fmax(a.room[q], sides / 6.0);
         const double own =
-            (sum / a.room[q] + 6.0 * a.nu[q] / (a.h * density(a, a.f[q]))) / a.h;
+            (sum / room + 6.0 * a.nu[q] / (a.h * density(a, a.f[q]))) / a.h;
         const double rate = 0.5 * (own + sqrt(own * own + 4.0 * a.gravity / a.h));
         return isnan(rate) ? CUDART_INF : rate;
     }
@@ -194,7 +198,6 @@ struct KeepFlow {
     __device__ void operator()(int q) const {
         for (int d = 0; d < 3; ++d) a.old[d][q] = a.u[d][q] * a.open[d][q];
         a.full[q] = a.f[q] > 0.5 ? 1.0 : 0.0;
-        if (a.moving) a.first[q] = a.f[q];
     }
 };
 
@@ -391,8 +394,12 @@ struct Planes {
     }
 };
 
-__device__ double face_mass(const Level& a, const double* f, int q, int t) {
-    return 0.5 * (a.room[q - t] * density(a, f[q - t]) + a.room[q] * density(a, f[q]));
+// Mass of the fluid of a face in parts of a cell of water. The pressure moves
+// the same masses, or the two would not balance next to bodies.
+__device__ double face_mass(const Level& a, const double* f, int d, int q) {
+    const double whole = 0.5 * (density(a, f[q - a.s.stride[d]]) + density(a, f[q]));
+    const double light = a.water_light[d][q];
+    return light > 0 ? whole / light : whole;
 }
 // Mass along axis e through the low side of the fluid of a face of axis d.
 __device__ double through(const Level& a, int d, int e, int q) {
@@ -416,7 +423,7 @@ struct CarryFlux {
         const double flow = through(a, d, e, q);
         const double* u = a.u[d] + q;
         const bool up = flow > 0;
-        const double mass = fmax(face_mass(a, a.last, up ? q - t : q, a.s.stride[d]), 1e-12);
+        const double mass = face_mass(a, a.last, d, up ? q - t : q);
         const double part = fmin(fabs(flow) * dt / a.h / mass, 1.0), rest = 1.0 - part;
         const double far = up ? u[-2 * t] : u[t], own = up ? u[-t] : u[0];
         const double next = up ? u[0] : u[-t], back = own - far, ahead = next - own;
@@ -441,7 +448,7 @@ struct Carry {
         }
         const double mass = through(a, d, e, q) - through(a, d, e, q + t);
         const double gain = a.carried[q] - a.carried[q + t] - mass * u;
-        a.next[d][q] = u + dt / a.h * gain / face_mass(a, a.f, q, a.s.stride[d]);
+        a.next[d][q] = u + dt / a.h * gain / face_mass(a, a.f, d, q);
     }
 };
 

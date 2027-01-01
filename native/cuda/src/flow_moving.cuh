@@ -42,7 +42,7 @@ struct Mover {
 // Cells or faces of a part of a box, which may reach around it.
 struct Range {
     int low[3], size[3];
-    __host__ int count() const {
+    __host__ __device__ int count() const {
         for (int n : size)
             if (n <= 0) return 0;
         return size[0] * size[1] * size[2];
@@ -268,6 +268,30 @@ struct MirrorOpen {
 
 // Room for the water in the cells of a part of a box: first the volume
 // without the bodies, then less by each of them.
+// Keep the volume of the water or of the air, whichever fills less of a cell,
+// while its room changes. The other one makes up for the change.
+struct PackWater {
+    Level a;
+    Range r;
+    __device__ void operator()(int i) const {
+        int c[3];
+        r.place(i, c);
+        const int q = a.s.at(c[0], c[1], c[2]);
+        if (a.source[q] == 0) a.f[q] = (a.f[q] - a.full[q]) * a.room[q];
+    }
+};
+struct UnpackWater {
+    Level a;
+    Range r;
+    __device__ void operator()(int i) const {
+        int c[3];
+        r.place(i, c);
+        const int q = a.s.at(c[0], c[1], c[2]);
+        if (a.source[q] != 0) return;
+        const double change = a.room[q] > 0 ? a.f[q] / a.room[q] : 0.0;
+        a.f[q] = a.full[q] + fmin(fmax(change, -1.0), 1.0);
+    }
+};
 struct TakeVolume {
     Level a;
     Range r;
@@ -296,6 +320,7 @@ struct FillVolume {
         a.room[q] = fmax(a.room[q] - (1.0 - filled(v)), 0.0);
     }
 };
+// The open volume, and a little more in slivers only.
 struct FindRoom {
     Level a;
     Range r;
@@ -305,7 +330,7 @@ struct FindRoom {
         const int q = a.s.at(c[0], c[1], c[2]);
         double sides = 0;
         for (int d = 0; d < 3; ++d) sides += a.open[d][q] + a.open[d][q + a.s.stride[d]];
-        a.room[q] = fmax(a.room[q], sides / 6.0);
+        a.room[q] = fmax(a.room[q], sides / 24.0);
     }
 };
 struct RestrictRoom {
@@ -321,6 +346,98 @@ struct RestrictRoom {
         outer.room[outer.s.at(c[0], c[1], c[2])] = 0.125 * sum;
     }
 };
+// Give cells that a body has left the water of the open cells that they now
+// touch. What they held inside of a thin wall may come from its other side.
+struct Inherit {
+    Level a;
+    Range r;
+    __device__ double side(int q, int d, bool high, double* open) const {
+        const int t = a.s.stride[d], near = high ? q + t : q - t;
+        *open = a.source[near] == 0 ? a.open[d][high ? near : q] : 0.0;
+        return a.f[near];
+    }
+    __device__ void operator()(int i) const {
+        int c[3];
+        r.place(i, c);
+        const int q = a.s.at(c[0], c[1], c[2]);
+        if (a.source[q] == 0 || a.room[q] <= 0) return;
+        double sum = 0, all = 0, open;
+        for (int k = 0; k < 4; ++k) {
+            const double f = side(q, k / 2, k % 2, &open);
+            sum += open * f;
+            all += open;
+        }
+        if (all > 0) {
+            a.f[q] = sum / all;
+            return;
+        }
+        const double above = side(q, 2, true, &open);
+        if (open > 0) {
+            a.f[q] = above > pure ? 1.0 : 0.0;
+            return;
+        }
+        const double below = side(q, 2, false, &open);
+        if (open > 0) a.f[q] = below >= 1.0 - pure ? 1.0 : 0.0;
+    }
+};
+
+__device__ bool own(const Level& a, const int* c) {
+    for (int e = 0; e < 3; ++e)
+        if (c[e] < 0 || c[e] >= a.s.n[e]) return false;
+    for (int b = 0; b < a.unders; ++b) {
+        const int* under = a.under + 6 * b;
+        bool inside = true;
+        for (int e = 0; e < 3; ++e) inside = inside && c[e] >= under[e] && c[e] < under[3 + e];
+        if (inside) return false;
+    }
+    return true;
+}
+
+// Sums over the cells next to the bodies, without those under finer boxes.
+// Water in the cells, less what the last sweeps gave to full ones because a
+// body pushes into them. `scale` is the time over the size of a cell.
+struct HeldWater : Sum {
+    Level a;
+    Range r;
+    double scale;
+    __device__ double operator()(int i) const {
+        if (i >= r.count()) return 0.0;
+        int c[3];
+        r.place(i, c);
+        if (!own(a, c)) return 0.0;
+        const int q = a.s.at(c[0], c[1], c[2]);
+        double given = 0;
+        if (scale > 0)
+            for (int d = 0; d < 3; ++d) given += a.old[d][q + a.s.stride[d]] - a.old[d][q];
+        return (a.room[q] * a.f[q] - scale * a.full[q] * given) * (a.h * a.h * a.h);
+    }
+};
+// Measure of the water and air that can trade places in a cell.
+__device__ double loose(double f) { return fmax(f * (1.0 - f), 0.0); }
+struct LooseWater : Sum {
+    Level a;
+    Range r;
+    __device__ double operator()(int i) const {
+        if (i >= r.count()) return 0.0;
+        int c[3];
+        r.place(i, c);
+        const int q = a.s.at(c[0], c[1], c[2]);
+        return own(a, c) ? a.room[q] * loose(a.f[q]) * (a.h * a.h * a.h) : 0.0;
+    }
+};
+// Take a part of the water out of partly filled cells.
+struct EvenOut {
+    Level a;
+    Range r;
+    double part;
+    __device__ void operator()(int i) const {
+        int c[3];
+        r.place(i, c);
+        const int q = a.s.at(c[0], c[1], c[2]);
+        a.f[q] -= part * loose(a.f[q]);
+    }
+};
+
 // Where closed cells take their water from, for three layers. The low six
 // bits have the meaning of Cover, and the next ones number the layer. Zero is
 // an open cell, and 255 one farther inside.
@@ -355,24 +472,6 @@ struct CoverNear {
         r.place(i, c);
         const int q = a.s.at(c[0], c[1], c[2]), code = a.source[q];
         if (code != 255 && code >> 6 == layer && layer > 0) cover_cell(a, q, code & 63);
-    }
-};
-
-// Partly filled cells lose the water that a body pushes out of them. The
-// sweeps treat all cells as full or empty there.
-struct Settle {
-    Level a;
-    Range r;
-    double dt;
-    __device__ void operator()(int i) const {
-        int c[3];
-        r.place(i, c);
-        const int q = a.s.at(c[0], c[1], c[2]);
-        double pushed = 0;
-        for (int d = 0; d < 3; ++d) pushed += a.carry[d][q] - a.carry[d][q + a.s.stride[d]];
-        if (a.room[q] <= 0 || pushed == 0) return;
-        const double change = dt / a.h / a.room[q] * pushed;
-        a.f[q] = clamp01(a.f[q] + (a.first[q] - a.full[q]) * change);
     }
 };
 
@@ -454,18 +553,6 @@ struct Reconduct {
         a.c[d][q] = used ? c : 0.0;
     }
 };
-
-__device__ bool own(const Level& a, const int* c) {
-    for (int e = 0; e < 3; ++e)
-        if (c[e] < 0 || c[e] >= a.s.n[e]) return false;
-    for (int b = 0; b < a.unders; ++b) {
-        const int* under = a.under + 6 * b;
-        bool inside = true;
-        for (int e = 0; e < 3; ++e) inside = inside && c[e] >= under[e] && c[e] < under[3 + e];
-        if (inside) return false;
-    }
-    return true;
-}
 
 // Wall of a moving body in one cell.
 struct Skin {

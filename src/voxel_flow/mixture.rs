@@ -9,10 +9,10 @@ use super::{
     body::Body,
     floating::Coupled,
     grid::{End, PAD},
-    moving::Moving,
-    surface::{Surface, density},
+    moving::{Moving, Region, join},
+    surface::{Surface, density, loose},
 };
-use crate::parallel::for_each_row_of;
+use crate::parallel::{for_each_row_of, map_costly};
 
 pub(super) struct Water {
     pub set: FlowSurface,
@@ -25,6 +25,8 @@ pub(super) struct Water {
     pub light: Vec<[Vec<f64>; 3]>,
     /// Whether all ends of the tank are walls.
     pub closed: bool,
+    /// Water in m³ that the motion of bodies has made and that is still to go.
+    excess: f64,
 }
 
 /// Rooms of the cells under finer boxes.
@@ -55,6 +57,7 @@ impl Water {
             boxes,
             light: levels.iter().map(|f| f.light.clone()).collect(),
             closed: !ends.as_flattened().contains(&End::Outlet),
+            excess: 0.,
         };
         water.exchange(levels);
         water
@@ -82,13 +85,74 @@ impl Water {
         }
     }
 
-    /// Follow the bodies to new places.
-    pub fn reopen(&mut self, levels: &[Fields]) {
+    /// Sum over the cells of parts of the boxes, without those under finer
+    /// boxes, times the volume of a cell in m³.
+    fn sum(
+        &self,
+        levels: &[Fields],
+        regions: &[Option<Region>],
+        value: impl Fn(&Fields, &Surface, usize) -> f64 + Sync,
+    ) -> f64 {
+        let mut total = 0.;
+        for (l, ((f, w), region)) in levels.iter().zip(&self.boxes).zip(regions).enumerate() {
+            let Some([x, y, z]) = region.map(|r| f.patch.within(r)) else {
+                continue;
+            };
+            let finer = levels.iter().skip(l + 1).map(|g| &g.patch);
+            let under: Vec<_> = finer.filter(|p| p.parent == l).collect();
+            let planes = map_costly((z[1] - z[0]).max(0) as usize, |k| {
+                let mut sum = 0.;
+                for j in y[0]..y[1] {
+                    for i in x[0]..x[1] {
+                        let c = [i, j, z[0] + k as isize];
+                        if f.patch.own(&under, c) {
+                            sum += value(f, w, f.patch.shape.at(c));
+                        }
+                    }
+                }
+                sum
+            });
+            total += planes.into_iter().sum::<f64>() * f.patch.h.powi(3);
+        }
+        total
+    }
+
+    /// Volume of the water in m³.
+    fn volume(&self, levels: &[Fields]) -> f64 {
+        let all: Vec<_> = levels.iter().map(|f| Some(f.patch.whole())).collect();
+        self.sum(levels, &all, |_, w, q| w.room[q] * w.f[q])
+    }
+
+    /// Remove the water that the motion of bodies has made. A wall that closes
+    /// a cell within a step pushes out more than was left there, and the next
+    /// cell lacks it. In deep water both are wet, and nothing is made. Under a
+    /// thin film the next one is dry. Partly filled cells near the bodies give
+    /// or take the difference.
+    fn even_out(&mut self, levels: &[Fields], regions: &[Option<Region>]) {
+        let loose = self.sum(levels, regions, |_, w, q| w.room[q] * loose(w.f[q]));
+        if loose <= 0. {
+            return;
+        }
+        let part = (self.excess / loose).clamp(-0.5, 0.5);
+        for ((f, w), region) in levels.iter().zip(&mut self.boxes).zip(regions) {
+            if let Some(region) = region {
+                w.even_out(f, f.patch.within(*region), part);
+            }
+        }
+        self.excess -= part * loose;
+    }
+
+    /// Follow the bodies to new places, where they moved in a step or not.
+    pub fn reopen(&mut self, levels: &[Fields], moved: bool) {
+        let boxes = self.boxes.iter().filter(|_| moved);
+        let before: Vec<_> = boxes.map(|w| w.room.clone()).collect();
         for (f, w) in levels.iter().zip(&mut self.boxes) {
             w.reopen(f);
         }
         restrict_rooms(&mut self.boxes, levels);
-        self.exchange(levels);
+        for ((f, w), before) in levels.iter().zip(&mut self.boxes).zip(&before) {
+            w.keep(f, before);
+        }
     }
 
     /// Pressure over the density of water in a cell of a box.
@@ -139,7 +203,7 @@ impl Water {
     /// Steps per time that the speeds, the viscosity and waves allow.
     fn rate(&self, l: usize, f: &Fields) -> f64 {
         let (s, h, w) = (f.patch.shape, f.patch.h, &self.boxes[l]);
-        let planes = crate::parallel::map_costly(s.n[2], |k| {
+        let planes = map_costly(s.n[2], |k| {
             let mut most = 0f64;
             for j in 0..s.n[1] {
                 let q = s.cell([0, j, k]);
@@ -149,7 +213,11 @@ impl Water {
                     }
                     let speeds =
                         (0..3).map(|d| f.flow[d][q].abs().max(f.flow[d][q + s.stride[d]].abs()));
-                    let sum = speeds.sum::<f64>() / w.room[q];
+                    // A sliver may have sides much larger than its room. Little
+                    // flows there, so it must not shorten all steps.
+                    let sides = (0..3).map(|d| f.open[d][q] + f.open[d][q + s.stride[d]]);
+                    let room = w.room[q].max(sides.sum::<f64>() / 6.);
+                    let sum = speeds.sum::<f64>() / room;
                     let pull = 6. * f.nu[q] / (h * density(w.f[q], self.air));
                     // A speed that is not a number must not get lost.
                     let rate = sum + pull;
@@ -192,32 +260,8 @@ impl VoxelFlow {
 
     /// Volume of the water in m³.
     pub fn water_m3(&self) -> f64 {
-        let Some(water) = &self.water else {
-            return 0.;
-        };
-        let covered = |l: usize, c: [usize; 3]| {
-            self.levels.iter().skip(l + 1).any(|f| {
-                let p = &f.patch;
-                p.parent == l && (0..3).all(|d| (p.low[d]..p.high[d]).contains(&c[d]))
-            })
-        };
-        let each = self.levels.iter().zip(&water.boxes).enumerate();
-        each.map(|(l, (f, w))| {
-            let s = f.patch.shape;
-            let mut sum = 0.;
-            for k in 0..s.n[2] {
-                for j in 0..s.n[1] {
-                    for i in 0..s.n[0] {
-                        if !covered(l, [i, j, k]) {
-                            let q = s.cell([i, j, k]);
-                            sum += w.room[q] * w.f[q];
-                        }
-                    }
-                }
-            }
-            sum * f.patch.h.powi(3)
-        })
-        .sum()
+        let water = self.water.as_ref();
+        water.map_or(0., |water| water.volume(&self.levels))
     }
 
     /// Part of water in the smallest cell that holds a point, or nothing
@@ -263,7 +307,9 @@ impl VoxelFlow {
 
     /// Move the bodies over a step and find the openings at their new places.
     pub(super) fn move_bodies(&mut self, dt: f64, part: f64) {
-        self.with_movers(|moving, levels, bodies| moving.advance(levels, bodies, dt, part));
+        self.with_movers(dt, |moving, levels, bodies| {
+            moving.advance(levels, bodies, dt, part);
+        });
     }
 
     /// Give the free bodies the speeds that they have without the change of
@@ -323,18 +369,35 @@ impl VoxelFlow {
         moving.follow(&mut self.levels);
     }
 
-    /// Change the openings, also those that the water uses.
-    pub(super) fn with_movers(&mut self, change: impl FnOnce(&mut Moving, &mut [Fields], &[Body])) {
+    /// Change the openings, also those that the water uses. In a step of `dt` the
+    /// bodies have moved.
+    pub(super) fn with_movers(
+        &mut self,
+        dt: f64,
+        change: impl FnOnce(&mut Moving, &mut [Fields], &[Body]),
+    ) {
         let Some(moving) = &mut self.moving else {
             return;
         };
+        let (moved, old) = (dt > 0., moving.regions().to_vec());
         if let Some(water) = &mut self.water {
+            if moved {
+                let given = water.sum(&self.levels, &old, |f, w, q| w.given(f, q));
+                water.excess += dt * given - water.volume(&self.levels);
+            }
             water.trade(&mut self.levels);
         }
         change(moving, &mut self.levels, &self.bodies);
         if let Some(water) = &mut self.water {
             water.trade(&mut self.levels);
-            water.reopen(&self.levels);
+            water.reopen(&self.levels, moved);
+            if moved {
+                water.excess += water.volume(&self.levels);
+                let both = old.iter().zip(moving.regions());
+                let both: Vec<_> = both.map(|(a, b)| join(*a, *b)).collect();
+                water.even_out(&self.levels, &both);
+            }
+            water.exchange(&self.levels);
         }
     }
 
@@ -438,16 +501,10 @@ impl VoxelFlow {
             for (f, w) in self.levels.iter().zip(&mut water.boxes) {
                 w.sweep(f, e, dt);
             }
-            if let Some(moving) = self.moving.as_ref().filter(|_| e == order[2]) {
-                for (l, (f, w)) in self.levels.iter().zip(&mut water.boxes).enumerate() {
-                    if let Some(region) = moving.region(l) {
-                        w.settle(f, region, dt);
-                    }
-                }
-            }
             water.exchange(&self.levels);
-            for (f, w) in self.levels.iter_mut().zip(&mut water.boxes) {
-                w.carry(f, e, water.air, dt);
+            let boxes = self.levels.iter_mut().zip(&mut water.boxes);
+            for ((f, w), light) in boxes.zip(&water.light) {
+                w.carry(f, light, e, water.air, dt);
             }
             self.exchange_speeds();
         }

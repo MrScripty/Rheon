@@ -469,6 +469,22 @@ impl VoxelFlow {
         })
     }
 
+    /// Part of the smallest cell at a point that no body fills, or nothing
+    /// outside of the tank. Call [Self::fetch] first if the flow is on the GPU.
+    pub fn open_at(&self, point_m: [f64; 3]) -> Option<f64> {
+        self.levels.iter().enumerate().rev().find_map(|(l, f)| {
+            let at = |d: usize| (point_m[d] - f.patch.origin[d]) / f.patch.h;
+            let p: [f64; 3] = std::array::from_fn(at);
+            if !(0..3).all(|d| p[d] >= 0. && p[d] < f.patch.shape.n[d] as f64) {
+                return None;
+            }
+            let q = f.patch.shape.cell(p.map(|p| p as usize));
+            let sides = (0..3).map(|d| f.open[d][q] + f.open[d][q + f.patch.shape.stride[d]]);
+            let water = self.water.as_ref();
+            Some(water.map_or_else(|| sides.sum::<f64>() / 6., |w| w.boxes[l].room[q]))
+        })
+    }
+
     /// Move the flow to the first NVIDIA GPU, where all later steps run. The
     /// results differ from those of the CPU only by rounding and by what the
     /// pressure tolerance leaves. Needs the `cuda` feature.
@@ -477,14 +493,14 @@ impl VoxelFlow {
         {
             self.fetch()?;
             let failed = |e: rheon_cuda::Error| FlowError::Cuda(e.to_string());
-            self.with_movers(|moving, levels, _| moving.lift(levels));
+            self.with_movers(0., |moving, levels, _| moving.lift(levels));
             self.poisson.refresh(&self.levels);
             self.load_water();
             let mut device = cuda::Device::new(self).map_err(failed)?;
             if let Some(moving) = &mut self.moving {
                 device.add_moving(moving, &self.levels).map_err(failed)?;
             }
-            self.with_movers(|moving, levels, _| moving.restore(levels));
+            self.with_movers(0., |moving, levels, _| moving.restore(levels));
             self.device = Some(device);
             Ok(())
         }
@@ -497,7 +513,7 @@ impl VoxelFlow {
     pub fn fetch(&mut self) -> Result<(), FlowError> {
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
         if self.stale && self.device.is_some() {
-            self.with_movers(|moving, levels, _| moving.restore(levels));
+            self.with_movers(0., |moving, levels, _| moving.restore(levels));
         }
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
         if let Some(device) = self.device.as_mut().filter(|_| self.stale) {
