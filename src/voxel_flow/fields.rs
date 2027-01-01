@@ -1,0 +1,384 @@
+//! Speeds and pressures of one box, and how it exchanges them with others.
+use super::{
+    FlowSettings,
+    grid::{Blend, End, PAD, Patch, Shape},
+};
+use crate::parallel::for_each_row_of;
+
+/// Side of a cell of the parent at the end of a box, with the four cells and
+/// faces behind it. All of them share one pressure difference.
+pub(super) struct Joint {
+    pub outer: usize,
+    pub cells: [usize; 4],
+    pub faces: [usize; 4],
+    /// Sign of the direction from the parent into the box.
+    pub inward: f64,
+    /// Parts of the faces in the change of the flow through the side.
+    pub share: [f64; 4],
+    /// Sum of that change over the faces, in parts of one open face.
+    pub ease: f64,
+    pub axis: usize,
+}
+
+pub(super) struct Fields {
+    pub patch: Patch,
+    /// Open part of the low side of each cell.
+    pub open: [Vec<f64>; 3],
+    /// Change of speed per pressure difference, in parts of that in open
+    /// fluid. Zero where the speed is given.
+    pub give: [Vec<f64>; 3],
+    /// Inverse of the mass that moves with a face, in parts of a cell.
+    pub light: [Vec<f64>; 3],
+    pub u: [Vec<f64>; 3],
+    pub old: [Vec<f64>; 3],
+    pub next: [Vec<f64>; 3],
+    /// Volume flow per area of a full side.
+    pub flow: [Vec<f64>; 3],
+    /// Pressure over density.
+    pub p: Vec<f64>,
+    /// Kinematic viscosity with that of the eddies.
+    pub nu: Vec<f64>,
+    /// Whether some faces are covered or partly covered by a body.
+    pub cut: bool,
+    pub joints: Vec<Joint>,
+}
+
+impl Fields {
+    pub fn new(p: &Patch, settings: &FlowSettings) -> Self {
+        let len = p.shape.len();
+        let zero = || std::array::from_fn(|_| vec![0.; len]);
+        let one = || std::array::from_fn(|_| vec![1.; len]);
+        let mut f = Self {
+            patch: p.clone(),
+            open: one(),
+            give: one(),
+            light: one(),
+            u: zero(),
+            old: zero(),
+            next: zero(),
+            flow: zero(),
+            p: vec![0.; len],
+            nu: vec![0.; len],
+            cut: false,
+            joints: Vec::new(),
+        };
+        f.u[0].fill(settings.speed_m_s);
+        for d in 0..3 {
+            for side in [0, 1] {
+                if matches!(p.ends[d][side], End::Inlet | End::Slip) {
+                    let mut given = std::mem::take(&mut f.give[d]);
+                    f.face_plane(d, side, |q| given[q] = 0.);
+                    f.give[d] = given;
+                }
+            }
+        }
+        f
+    }
+
+    /// Change of the flow through each face per pressure difference, in parts
+    /// of that in open fluid.
+    pub fn ease(&self) -> [Vec<f64>; 3] {
+        std::array::from_fn(|d| {
+            let sides = self.open[d].iter().zip(&self.give[d]);
+            sides.map(|(a, g)| a * g).collect()
+        })
+    }
+
+    /// Find where the box touches its parent. The openings must be known.
+    pub fn join(&mut self, parent: Shape) {
+        let (p, s) = (&self.patch, self.patch.shape);
+        let mut joints = Vec::new();
+        for d in 0..3 {
+            let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+            for high in [false, true] {
+                if p.ends[d][usize::from(high)] != End::Parent {
+                    continue;
+                }
+                for v in p.low[b]..p.high[b] {
+                    for u in p.low[a]..p.high[a] {
+                        let mut c = [0; 3];
+                        (c[a], c[b]) = (u, v);
+                        c[d] = if high { p.high[d] } else { p.low[d] - 1 };
+                        let cells = std::array::from_fn(|t| {
+                            let mut q = [0; 3];
+                            q[a] = 2 * (u - p.low[a]) + t % 2;
+                            q[b] = 2 * (v - p.low[b]) + t / 2;
+                            q[d] = if high { s.n[d] - 1 } else { 0 };
+                            s.cell(q)
+                        });
+                        let faces = cells.map(|q| if high { q + s.stride[d] } else { q });
+                        let each = faces.map(|q| self.open[d][q] * self.give[d][q]);
+                        let ease: f64 = each.iter().sum();
+                        if ease > 0. {
+                            joints.push(Joint {
+                                outer: parent.cell(c),
+                                cells,
+                                faces,
+                                inward: if high { -1. } else { 1. },
+                                share: each.map(|v| v / ease),
+                                ease,
+                                axis: d,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.joints = joints;
+    }
+
+    /// Use the openings of this box for the parent's faces under it.
+    pub fn restrict_open(&self, parent: &mut Fields) {
+        let (p, s) = (&self.patch, self.patch.shape);
+        for d in 0..3 {
+            let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+            let size: [usize; 3] =
+                std::array::from_fn(|e| p.high[e] - p.low[e] + usize::from(e == d));
+            for k in 0..size[2] {
+                for j in 0..size[1] {
+                    for i in 0..size[0] {
+                        let c = [i, j, k];
+                        let q = s.cell(c.map(|c| 2 * c));
+                        let all = [0, s.stride[a], s.stride[b], s.stride[a] + s.stride[b]];
+                        let sum: f64 = all.iter().map(|t| self.open[d][q + t]).sum();
+                        let to = parent
+                            .patch
+                            .shape
+                            .cell(std::array::from_fn(|e| p.low[e] + c[e]));
+                        parent.open[d][to] = 0.25 * sum;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Faces on one end of the box.
+    pub fn face_plane(&self, d: usize, side: usize, mut change: impl FnMut(usize)) {
+        let s = self.patch.shape;
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        for v in 0..s.n[b] {
+            for u in 0..s.n[a] {
+                let mut q = [0; 3];
+                q[a] = u;
+                q[b] = v;
+                q[d] = side * s.n[d];
+                change(s.cell(q));
+            }
+        }
+    }
+
+    /// Mean speeds of the faces of the parent under this box.
+    pub fn restrict(&self, parent: &mut Fields) {
+        let (p, s, t) = (&self.patch, self.patch.shape, parent.patch.shape);
+        for d in 0..3 {
+            let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+            let (sa, sb) = (s.stride[a], s.stride[b]);
+            let (u, open) = (&self.u[d], &self.open[d]);
+            let size: [usize; 3] = std::array::from_fn(|e| p.high[e] - p.low[e]);
+            let whole = &parent.open[d];
+            for_each_row_of(&mut parent.u[d], t.plane(), |k, plane| {
+                let start = k * t.plane();
+                let Some(k) = k.checked_sub(PAD + p.low[2]) else {
+                    return;
+                };
+                if k >= size[2] + usize::from(d == 2) {
+                    return;
+                }
+                for j in 0..size[1] + usize::from(d == 1) {
+                    let to = t.m[0] * (PAD + p.low[1] + j) + PAD + p.low[0];
+                    let from = s.cell([0, 2 * j, 2 * k]);
+                    for i in 0..size[0] + usize::from(d == 0) {
+                        let q = from + 2 * i;
+                        let all = [q, q + sa, q + sb, q + sa + sb];
+                        let flow: f64 = all.iter().map(|&q| u[q] * open[q]).sum();
+                        let whole = whole[start + to + i];
+                        plane[to + i] = if whole > 0. { 0.25 * flow / whole } else { 0. };
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn restrict_pressure(&self, parent: &mut Fields) {
+        let (p, s, t) = (&self.patch, self.patch.shape, parent.patch.shape);
+        let size: [usize; 3] = std::array::from_fn(|e| p.high[e] - p.low[e]);
+        let fine = &self.p;
+        for_each_row_of(&mut parent.p, t.plane(), |k, plane| {
+            let Some(k) = k.checked_sub(PAD + p.low[2]).filter(|&k| k < size[2]) else {
+                return;
+            };
+            for j in 0..size[1] {
+                let to = t.m[0] * (PAD + p.low[1] + j) + PAD + p.low[0];
+                for i in 0..size[0] {
+                    let q = s.cell([2 * i, 2 * j, 2 * k]);
+                    let mut sum = 0.;
+                    for c in 0..8 {
+                        sum += fine[q + c % 2 + (c / 2 % 2) * s.stride[1] + c / 4 * s.stride[2]];
+                    }
+                    plane[to + i] = 0.125 * sum;
+                }
+            }
+        });
+    }
+
+    /// Speeds outside of the box where it ends inside of its parent.
+    pub fn surround(&mut self, parent: &Fields) {
+        let (p, s, t) = (self.patch.clone(), self.patch.shape, parent.patch.shape);
+        let pad = PAD as isize;
+        for d in 0..3 {
+            // Two values of the parent along each axis for every index.
+            let maps: [Vec<Blend>; 3] = std::array::from_fn(|e| {
+                (-pad..s.n[e] as isize + pad + isize::from(e == d))
+                    .map(|i| p.blend(e, i, e == d))
+                    .collect()
+            });
+            let (from, open) = (&parent.u[d], &parent.open[d]);
+            let get = |c: [isize; 3]| {
+                let [x, y, z] = std::array::from_fn(|e| maps[e][(c[e] + pad) as usize]);
+                let (mut sum, mut weight) = (0., 0.);
+                for (k, wz) in z {
+                    for (j, wy) in y {
+                        for (i, wx) in x {
+                            let q = t.at([i, j, k]);
+                            // Covered faces have no speed of their own.
+                            let w = if open[q] > 0. { wx * wy * wz } else { 0. };
+                            sum += w * from[q];
+                            weight += w;
+                        }
+                    }
+                }
+                // The weights of open fluid add up to one without rounding.
+                if weight > 0. { sum / weight } else { 0. }
+            };
+            let ends = p.ends;
+            for_each_row_of(&mut self.u[d], s.plane(), |k, plane| {
+                let k = k as isize - pad;
+                let extra = |e: usize| isize::from(e == d);
+                let out = |e: usize, i: isize| {
+                    (i < 0 && ends[e][0] == End::Parent)
+                        || (i >= s.n[e] as isize + extra(e) && ends[e][1] == End::Parent)
+                };
+                if k >= s.n[2] as isize + pad + extra(2) {
+                    return;
+                }
+                // Values beyond the walls of the tank come later.
+                let valid = |e: usize, i: isize| {
+                    (i >= 0 || ends[e][0] == End::Parent)
+                        && (i < s.n[e] as isize + extra(e) || ends[e][1] == End::Parent)
+                };
+                if !valid(2, k) {
+                    return;
+                }
+                for j in -pad..s.n[1] as isize + pad + extra(1) {
+                    if !valid(1, j) {
+                        continue;
+                    }
+                    let whole = out(2, k) || out(1, j);
+                    let end = s.n[0] as isize + extra(0);
+                    let row = s.m[0] as isize * (j + pad) + pad;
+                    let mut set = |i: isize| {
+                        if valid(0, i) {
+                            plane[(row + i) as usize] = get([i, j, k]);
+                        }
+                    };
+                    if whole {
+                        (-pad..(end + pad).min(s.m[0] as isize - pad)).for_each(set);
+                    } else {
+                        (-pad..0).for_each(&mut set);
+                        (end..(end + pad).min(s.m[0] as isize - pad)).for_each(set);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Openings beyond the walls of the tank.
+    pub fn mirror_open(&mut self) {
+        let s = self.patch.shape;
+        for e in 0..3 {
+            let (a, b) = ((e + 1) % 3, (e + 2) % 3);
+            let n = s.n[e] as isize;
+            for side in [0, 1] {
+                if self.patch.ends[e][side] != End::Slip {
+                    continue;
+                }
+                for d in 0..3 {
+                    for v in 0..s.m[b] {
+                        for u in 0..s.m[a] {
+                            let at = |i: isize| {
+                                let i = (i + PAD as isize) as usize;
+                                u * s.stride[a] + v * s.stride[b] + i * s.stride[e]
+                            };
+                            for i in 0..2 {
+                                let (to, from) = match (side, d == e) {
+                                    (0, true) => (-1 - i, (i + 1).min(n)),
+                                    (0, false) => (-1 - i, i.min(n - 1)),
+                                    (_, true) => (n + 1 + i, (n - 1 - i).max(0)),
+                                    (_, false) => (n + i, (n - 1 - i).max(0)),
+                                };
+                                self.open[d][at(to)] = self.open[d][at(from)];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Speeds beyond the walls of the tank.
+    pub fn outside(&mut self, speed: f64) {
+        let s = self.patch.shape;
+        for e in 0..3 {
+            let (a, b) = ((e + 1) % 3, (e + 2) % 3);
+            for side in [0, 1] {
+                let end = self.patch.ends[e][side];
+                if end == End::Parent {
+                    continue;
+                }
+                for d in 0..3 {
+                    let n = s.n[e] as isize;
+                    let normal = d == e;
+                    for v in 0..s.m[b] {
+                        for u in 0..s.m[a] {
+                            let at = |i: isize| {
+                                u * s.stride[a]
+                                    + v * s.stride[b]
+                                    + (i + PAD as isize) as usize * s.stride[e]
+                            };
+                            let f = &mut self.u[d];
+                            match (end, normal) {
+                                (End::Inlet, true) => (-2..=0).for_each(|i| f[at(i)] = speed),
+                                (End::Inlet, false) => (-2..0).for_each(|i| f[at(i)] = 0.),
+                                (End::Outlet, true) => {
+                                    (1..=2).for_each(|i| f[at(n + i)] = f[at(n)])
+                                }
+                                (End::Outlet, false) => {
+                                    (0..2).for_each(|i| f[at(n + i)] = f[at(n - 1)]);
+                                }
+                                (_, true) => {
+                                    let wall = if side == 0 { 0 } else { n };
+                                    let out = if side == 0 { -1 } else { 1 };
+                                    f[at(wall)] = 0.;
+                                    for i in 1..=2 {
+                                        let inner = (wall - out * i).clamp(0, n);
+                                        f[at(wall + out * i)] = -f[at(inner)];
+                                    }
+                                }
+                                (_, false) => {
+                                    for i in 0..2 {
+                                        let (to, from) = if side == 0 {
+                                            (-1 - i, i)
+                                        } else {
+                                            (n + i, n - 1 - i)
+                                        };
+                                        f[at(to)] = f[at(from.clamp(0, n - 1))];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
