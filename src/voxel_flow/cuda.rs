@@ -4,9 +4,12 @@ use super::{
     body::{Body, Friction},
     fields::Fields,
     grid::{End, PAD},
+    mixture::Water,
+    surface::{Edge, Near, Surface},
 };
 use rheon_cuda::{
-    FlowAxis, FlowCopy, FlowDevice, FlowJoint, FlowLevel, FlowParameters, FlowReport, FlowWall,
+    FlowAround, FlowAxis, FlowCopy, FlowDevice, FlowEdge, FlowJoint, FlowLevel, FlowParameters,
+    FlowReport, FlowWall, FlowWater,
 };
 use std::collections::BTreeMap;
 
@@ -74,14 +77,14 @@ fn copies(f: &Fields, speed: f64) -> Vec<FlowCopy> {
     .collect()
 }
 
-fn axis(f: &Fields, body: &Body, d: usize) -> FlowAxis {
+fn axis(f: &Fields, body: &Body, light: &[f64], d: usize) -> FlowAxis {
     let hidden = body.hidden[d].iter();
     let (hidden, hidden_ends, from) = pack(hidden.map(|(q, near)| (*q, near.clone())));
     let mut slowed: BTreeMap<usize, Vec<(usize, f64)>> = BTreeMap::new();
     for (id, w) in body.walls.iter().enumerate() {
         for (q, part) in w.takes[d] {
             if part > 0. && f.give[d][q] > 0. {
-                let part = part * f.light[d][q] / f.patch.h.powi(3);
+                let part = part * light[q] / f.patch.h.powi(3);
                 slowed.entry(q).or_default().push((id, part));
             }
         }
@@ -108,6 +111,7 @@ fn walls(body: &Body) -> Vec<FlowWall> {
             area: w.area,
             reach: w.reach,
             moves: w.moves,
+            cell: index(w.cell),
         };
         for (k, points) in w.points.iter().enumerate() {
             for (d, points) in points.iter().enumerate() {
@@ -135,6 +139,66 @@ fn joints(f: &Fields) -> Vec<FlowJoint> {
     each.collect()
 }
 
+/// Lists of cells that take their water from others.
+struct Wet {
+    around: Vec<FlowAround>,
+    covers: [Vec<[i32; 2]>; 3],
+    edges: Vec<FlowEdge>,
+}
+
+impl Wet {
+    fn new(w: &Surface) -> Self {
+        let around = w.around.iter().map(|c| FlowAround {
+            to: index(c.to),
+            from: index(c.from),
+            part: c.part as i32,
+        });
+        let covers = w.hidden.each_ref().map(|layer| {
+            let from = |from: Near| match from {
+                Near::Beside(cells) => cells as i32,
+                Near::Above => 16,
+                Near::Below => 32,
+            };
+            layer.iter().map(|c| [index(c.at), from(c.from)]).collect()
+        });
+        let edges = w.edges.iter().map(|&(to, from)| {
+            let (from, value) = match from {
+                Edge::Cell(q) => (index(q), 0.),
+                Edge::Value(v) => (-1, v),
+            };
+            FlowEdge {
+                to: index(to),
+                from,
+                value,
+            }
+        });
+        Self {
+            around: around.collect(),
+            covers,
+            edges: edges.collect(),
+        }
+    }
+
+    fn lend<'a>(&'a self, water: &'a Water, l: usize, f: &Fields) -> FlowWater<'a> {
+        let (set, w) = (&water.set, &water.boxes[l]);
+        FlowWater {
+            air: water.air,
+            air_viscosity: set.air_viscosity_m2_s,
+            gravity: set.gravity_m_s2,
+            base: f.patch.origin[2] - set.level_m,
+            closed: water.closed,
+            ends: f.patch.ends.map(|e| e.map(|e| e == End::Parent)),
+            fraction: &w.f,
+            room: &w.room,
+            give: w.give.each_ref().map(Vec::as_slice),
+            light: water.light[l].each_ref().map(Vec::as_slice),
+            around: &self.around,
+            covers: self.covers.each_ref().map(Vec::as_slice),
+            edges: &self.edges,
+        }
+    }
+}
+
 impl Device {
     pub fn new(flow: &VoxelFlow) -> Result<Self, rheon_cuda::Error> {
         struct Lists {
@@ -144,17 +208,22 @@ impl Device {
             pushes: Vec<i32>,
             copies: Vec<FlowCopy>,
             axes: [FlowAxis; 3],
+            wet: Option<Wet>,
         }
         let nu = flow.settings.kinematic_viscosity_m2_s;
-        let boxes = flow.levels.iter().zip(&flow.bodies);
+        let boxes = flow.levels.iter().zip(&flow.bodies).enumerate();
         let lists: Vec<Lists> = boxes
-            .map(|(f, body)| Lists {
+            .map(|(l, (f, body))| Lists {
                 viscosity: vec![nu; f.nu.len()],
                 joints: joints(f),
                 walls: walls(body),
                 pushes: body.pushes.iter().map(|p| index(p.cell)).collect(),
                 copies: copies(f, flow.settings.speed_m_s),
-                axes: std::array::from_fn(|d| axis(f, body, d)),
+                axes: std::array::from_fn(|d| {
+                    let light = flow.water.as_ref().map_or(&f.light[d], |w| &w.light[l][d]);
+                    axis(f, body, light, d)
+                }),
+                wet: flow.water.as_ref().map(|w| Wet::new(&w.boxes[l])),
             })
             .collect();
         let conductance = flow.poisson.conductances();
@@ -163,7 +232,8 @@ impl Device {
             .iter()
             .zip(&lists)
             .zip(conductance)
-            .map(|((f, a), c)| FlowLevel {
+            .enumerate()
+            .map(|(l, ((f, a), c))| FlowLevel {
                 cells: f.patch.shape.n,
                 parent: f.patch.parent,
                 low: f.patch.low,
@@ -182,6 +252,11 @@ impl Device {
                 pushes: &a.pushes,
                 copies: &a.copies,
                 axes: &a.axes,
+                water: flow
+                    .water
+                    .as_ref()
+                    .zip(a.wet.as_ref())
+                    .map(|(water, wet)| wet.lend(water, l, f)),
             })
             .collect();
         let stages: Vec<_> = flow.poisson.grids().collect();
@@ -223,10 +298,17 @@ impl Device {
     }
 
     /// Copy the speeds and pressures of all boxes to the host.
-    pub fn read(&mut self, levels: &mut [Fields]) -> Result<(), rheon_cuda::Error> {
+    pub fn read(
+        &mut self,
+        levels: &mut [Fields],
+        water: Option<&mut Water>,
+    ) -> Result<(), rheon_cuda::Error> {
         for (l, f) in levels.iter_mut().enumerate() {
             let speeds = f.u.each_mut().map(Vec::as_mut_slice);
             self.0.read(l, speeds, &mut f.p)?;
+        }
+        for (l, w) in water.into_iter().flat_map(|w| &mut w.boxes).enumerate() {
+            self.0.read_water(l, &mut w.f)?;
         }
         Ok(())
     }

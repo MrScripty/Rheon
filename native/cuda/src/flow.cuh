@@ -72,12 +72,23 @@ struct Wall {
     int face[2][3][8];
     double weight[2][3][8];
     double normal[3], area, reach, moves[2][3];
+    int cell;
 };
 
 // A value beyond a wall of the tank: scale * speed[from] + add.
 struct Copy {
     int axis, to, from;
     double scale, add;
+};
+
+// An eighth of a cell of the parent, with a bit for the high half of each axis.
+struct Around {
+    int to, from, part;
+};
+// A cell beyond a wall takes the value of a cell, or a fixed one.
+struct Edge {
+    int to, from;
+    double value;
 };
 
 struct Level {
@@ -99,6 +110,17 @@ struct Level {
     double* slowed_part[3];
     int* push;
     double* pushed;
+
+    // Water and air, only with a surface. Densities are in parts of that of
+    // water, and base is the height of the lowest cells above the level.
+    bool surface, end[3][2]; // ends that touch the parent
+    double air, air_nu, gravity, base;
+    double *f, *last, *full, *room, *plane, *carried;
+    double *normal[3], *wet[3], *jump[3], *water_give[3], *water_light[3];
+    int arounds, covers[3], edges;
+    Around* around;
+    int* cover[3];
+    Edge* edge;
 
     // Speed of the turning grid at the faces of an axis, for the places along
     // Y and Z in the fields.
@@ -177,9 +199,11 @@ struct Rate {
 
 struct Friction {
     Level a;
-    double nu;
+    double water;
     __device__ void operator()(int i) const {
         const Wall& w = a.wall[i];
+        const bool air = a.surface && !(a.f[w.cell] > 0.5);
+        const double nu = air ? a.air_nu : water, density = air ? a.air : 1.0;
         double slide[2][3];
         for (int k = 0; k < 2; ++k) {
             double through = 0;
@@ -196,16 +220,16 @@ struct Friction {
         const double speed = sqrt(near[0] * near[0] + near[1] * near[1] + near[2] * near[2]);
         double stress = 0, smooth = 0;
         if (speed > 0 && nu > 0) {
-            stress = spalding(speed, w.reach);
+            stress = spalding(speed, w.reach, nu);
             const double units = w.reach * sqrt(stress) / nu / 10.0;
             smooth = exp(-units * units) * nu / w.reach;
             stress /= speed;
         }
         for (int d = 0; d < 3; ++d)
             a.force[3 * i + d] =
-                -w.area * (near[d] * stress + smooth * (near[d] - 0.5 * slide[1][d]));
+                -density * w.area * (near[d] * stress + smooth * (near[d] - 0.5 * slide[1][d]));
     }
-    __device__ double spalding(double speed, double distance) const {
+    __device__ double spalding(double speed, double distance, double nu) const {
         const double k = 0.41, b = 5.2, product = speed * distance / nu;
         if (product < 1e-6) return speed * nu / distance;
         double up = fmin(sqrt(product), log(fmax(product, 1.0)) / k + b);
@@ -307,7 +331,10 @@ struct Slow {
         double sum = 0;
         for (int k = a.slowed_end[d][i]; k < a.slowed_end[d][i + 1]; ++k)
             sum += a.slowed_part[d][k] * a.force[3 * a.slowed_wall[d][k] + d];
-        a.u[d][a.slowed_face[d][i]] += dt * sum;
+        const int q = a.slowed_face[d][i];
+        // The parts hold for the density of water.
+        if (a.surface) sum *= a.light[d][q] / a.water_light[d][q];
+        a.u[d][q] += dt * sum;
     }
 };
 
@@ -650,6 +677,8 @@ struct Largest {
     __device__ static double join(double x, double y) { return fmax(x, y); }
 };
 
+#include "flow_surface.cuh"
+
 constexpr float steps[2] = {0.5695f, 1.733f};
 constexpr double stages[3][2] = {{0.0, 1.0}, {0.75, 0.25}, {1.0 / 3.0, 2.0 / 3.0}};
 constexpr int most = 200;
@@ -662,6 +691,7 @@ struct Owner {
     double* partial = nullptr;
     size_t partials = 0;
     int code = 0;
+    bool odd = false, closed = false;
 
     ~Owner() {
         for (void* p : memory) cudaFree(p);
@@ -720,6 +750,49 @@ struct Owner {
         size_t sum = 0;
         for (const Level& a : levels) sum += a.s.cells();
         return sum;
+    }
+
+    // Fractions of water of all boxes, and their planes.
+    void exchange_water() {
+        for (size_t l = levels.size(); l-- > 1;) {
+            const RestrictWater f{levels[l], levels[levels[l].parent]};
+            each(f, RestrictPressure{f.a, f.outer}.count());
+        }
+        for (Level& a : levels) {
+            each(AroundBox{a, levels[a.parent]}, a.arounds);
+            for (int k = 0; k < 3; ++k) each(Cover{a, k}, a.covers[k]);
+            each(Beyond{a}, a.edges);
+            const Planes f{a};
+            each(f, f.count());
+        }
+    }
+
+    // Let the densities of the present water act on the pressure.
+    void load_water() {
+        for (size_t l = 0; l < levels.size(); ++l) {
+            Level& a = levels[l];
+            for (int d = 0; d < 3; ++d) {
+                each(Weigh{a, d}, a.s.faces(d));
+                each(Conduct{a, chain[l], d}, a.s.faces(d));
+            }
+            each(Rejoin{a}, a.joints);
+        }
+        const auto merge = [&](const Stage& fine, const Stage& coarse, const Level* box) {
+            for (int d = 0; d < 3; ++d) {
+                Merge f{fine, coarse, d, {}, {}};
+                for (int e = 0; e < 3; ++e) f.size[e] = (fine.s.n[e] + 1) / 2 + (e == d);
+                for (int k = 0; k < 2; ++k) f.joined[k] = box && box->end[d][k];
+                each(f, f.count());
+            }
+        };
+        const size_t boxes = levels.size();
+        for (size_t l = boxes; l-- > 1;) {
+            merge(chain[l], chain[levels[l].parent], &levels[l]);
+            each(Stretch{levels[l], chain[l]}, levels[l].joints);
+        }
+        for (size_t k = boxes; k < chain.size(); ++k)
+            merge(chain[k == boxes ? 0 : k - 1], chain[k], nullptr);
+        for (Stage& k : chain) each(Invert{k}, k.s.cells());
     }
 
     void exchange() {
@@ -832,10 +905,81 @@ struct Owner {
         return iterations;
     }
 
+    // One step with water and air. Takes the same settings.
+    int step_water(const double* set, double* report) {
+        const double speed = set[0], nu = set[1];
+        for (Level& a : levels) {
+            each(Viscosity{a, 0.0, set[2]}, a.s.cells());
+            each(MixViscosity{a, nu}, int(a.s.values()));
+        }
+        const double fastest = over<Largest>([](const Level& a) { return WaterRate{a}; });
+        const double dt = std::min(set[5], 0.5 * set[3] / fastest);
+        report[0] = dt;
+        if (code || !(dt > 0)) return code ? code : -1;
+        for (Level& a : levels) {
+            each(KeepFlow{a}, int(a.s.values()));
+            each(Friction{a, nu}, a.walls);
+            for (int d = 0; d < 3; ++d) each(Rub{a, d, dt}, a.s.faces(d));
+            for (int d = 0; d < 3; ++d) {
+                std::swap(a.u[d], a.next[d]);
+                each(Slow{a, d, dt}, a.slowed[d]);
+            }
+        }
+        exchange();
+        odd = !odd;
+        for (int k = 0; k < 3; ++k) {
+            const int e = odd ? k : 2 - k;
+            for (Level& a : levels) {
+                const Wet f{a, e, dt};
+                each(f, f.count());
+            }
+            for (size_t l = levels.size(); l-- > 1;) {
+                const Level &a = levels[l], &outer = levels[a.parent];
+                each(RestrictWet{a, outer, e}, Restrict{a, outer, e}.count());
+            }
+            for (Level& a : levels) {
+                std::swap(a.f, a.last);
+                each(Sweep{a, e, dt}, a.s.cells());
+            }
+            exchange_water();
+            for (Level& a : levels)
+                for (int d = 0; d < 3; ++d) {
+                    const CarryFlux f{a, d, e, dt};
+                    each(f, f.count());
+                    each(Carry{a, d, e, dt}, a.s.faces(d));
+                }
+            for (Level& a : levels)
+                for (int d = 0; d < 3; ++d) std::swap(a.u[d], a.next[d]);
+            exchange();
+        }
+        load_water();
+        for (Level& a : levels) {
+            for (int d = 0; d < 3; ++d) each(PushWater{a, d, dt}, a.s.faces(d));
+            each(PushWaterJoints{a, levels[a.parent], dt}, a.joints);
+        }
+        exchange();
+        const int iterations = project(set[4], speed, report[5]);
+        if (iterations < 0 && !code) return -1;
+        report[1] = iterations;
+        for (Level& a : levels) each(AddPressure{a, 1.0 / dt}, a.s.cells());
+        if (closed) {
+            // Only differences count, so keep the last corner at zero.
+            each(TakeLast{levels[0], partial}, 1);
+            for (Level& a : levels) each(Lower{a, partial}, a.s.cells());
+        }
+        for (size_t l = levels.size(); l-- > 1;) {
+            const RestrictPressure f{levels[l], levels[levels[l].parent]};
+            each(f, f.count());
+        }
+        report[4] = over<Largest>([](const Level& a) { return LargestRest{a}; });
+        return code;
+    }
+
     // Settings are speed, viscosity, eddy constant, Courant number, tolerance
     // and the longest step. The report holds the step, the iterations, the
     // largest net flow and the rest of a pressure that did not converge.
     int step(const double* set, double* report) {
+        if (levels[0].surface) return step_water(set, report);
         const double speed = set[0], nu = set[1];
         for (Level& a : levels) {
             for (int d = 0; d < 3; ++d)
@@ -982,6 +1126,43 @@ extern "C" int rheon_flow_lists(FlowOwner* owner, const int* counts, const flow:
     return flow_done(owner);
 }
 
+// Water and air of the last box. Numbers are the density and the viscosity of
+// the air, gravity, and the height of the lowest cells. Counts are cells
+// around the box, three layers of closed cells, and cells beyond walls, then
+// whether each end touches the parent and whether the tank is closed. Fields
+// are the fractions, the room, and give and light by axis for water.
+extern "C" int rheon_flow_water(FlowOwner* owner, const double* numbers, const int* counts,
+                                const double* const* fields, const flow::Around* around,
+                                const int* const* covers, const flow::Edge* edges) {
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    flow::Level& a = owner->levels.back();
+    a.surface = true;
+    a.air = numbers[0];
+    a.air_nu = numbers[1];
+    a.gravity = numbers[2];
+    a.base = numbers[3];
+    const size_t size = a.s.values();
+    a.f = owner->make(size, fields[0]);
+    a.last = owner->make(size, fields[0]);
+    a.room = owner->make(size, fields[1]);
+    for (double** v : {&a.full, &a.plane, &a.carried}) *v = owner->make<double>(size);
+    for (int d = 0; d < 3; ++d) {
+        a.water_give[d] = owner->make(size, fields[2 + d]);
+        a.water_light[d] = owner->make(size, fields[5 + d]);
+        for (double** v : {&a.normal[d], &a.wet[d], &a.jump[d]}) *v = owner->make<double>(size);
+        a.covers[d] = counts[1 + d];
+        a.cover[d] = owner->make(2 * size_t(counts[1 + d]), covers[d]);
+        for (int k = 0; k < 2; ++k) a.end[d][k] = counts[5 + 2 * d + k] != 0;
+    }
+    a.arounds = counts[0];
+    a.edges = counts[4];
+    a.around = owner->make(a.arounds, around);
+    a.edge = owner->make(a.edges, edges);
+    owner->closed = counts[11] != 0;
+    return flow_done(owner);
+}
+
 extern "C" int rheon_flow_stage(FlowOwner* owner, const int* integers, const float* const* fields) {
     DeviceScope scope(0);
     if (scope.status) return scope.status;
@@ -1006,6 +1187,7 @@ extern "C" int rheon_flow_ready(FlowOwner* owner) {
     size_t size = 64;
     for (const flow::Level& a : owner->levels) size += 2 * (a.s.cells() / each + 1);
     owner->partial = owner->make<double>(size);
+    if (!owner->code && owner->levels[0].surface) owner->exchange_water();
     return flow_done(owner);
 }
 
@@ -1018,7 +1200,10 @@ extern "C" int rheon_flow_step(FlowOwner* owner, const double* settings, double*
     int code = owner->step(settings, report);
     for (const flow::Level& a : owner->levels) {
         if (code) break;
-        owner->each(flow::Pick{a}, a.pushes);
+        if (a.surface)
+            owner->each(flow::PickWhole{a}, a.pushes);
+        else
+            owner->each(flow::Pick{a}, a.pushes);
         code = owner->code;
         if (!code && a.walls)
             code = cudaMemcpyAsync(forces, a.force, 3 * size_t(a.walls) * sizeof(double),
@@ -1044,6 +1229,18 @@ extern "C" int rheon_flow_read(FlowOwner* owner, int level, double* const* speed
         code = cudaMemcpyAsync(speeds[d], a.u[d], bytes, cudaMemcpyDeviceToHost, owner->stream);
     if (!code)
         code = cudaMemcpyAsync(pressure, a.p, bytes, cudaMemcpyDeviceToHost, owner->stream);
+    const int done = flow_done(owner);
+    return code ? code : done;
+}
+
+extern "C" int rheon_flow_read_water(FlowOwner* owner, int level, double* fractions) {
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    const flow::Level& a = owner->levels[level];
+    int code = owner->code;
+    if (!code)
+        code = cudaMemcpyAsync(fractions, a.f, a.s.values() * sizeof(double),
+                               cudaMemcpyDeviceToHost, owner->stream);
     const int done = flow_done(owner);
     return code ? code : done;
 }

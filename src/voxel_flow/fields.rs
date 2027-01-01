@@ -24,6 +24,8 @@ pub(super) struct Fields {
     pub patch: Patch,
     /// Open part of the low side of each cell.
     pub open: [Vec<f64>; 3],
+    /// Fluid part of each cell. Only flows with a surface need it.
+    pub volume: Vec<f64>,
     /// Change of speed per pressure difference, in parts of that in open
     /// fluid. Zero where the speed is given.
     pub give: [Vec<f64>; 3],
@@ -48,13 +50,15 @@ pub(super) struct Fields {
 }
 
 impl Fields {
-    pub fn new(p: &Patch, settings: &FlowSettings) -> Self {
+    /// Without a `stream` the fluid starts at rest.
+    pub fn new(p: &Patch, settings: &FlowSettings, stream: bool) -> Self {
         let len = p.shape.len();
         let zero = || std::array::from_fn(|_| vec![0.; len]);
         let one = || std::array::from_fn(|_| vec![1.; len]);
         let mut f = Self {
             patch: p.clone(),
             open: one(),
+            volume: vec![1.; if settings.surface.is_some() { len } else { 0 }],
             give: one(),
             light: one(),
             u: zero(),
@@ -74,7 +78,9 @@ impl Fields {
                 p.origin[e + 1] + (0.5 - PAD as f64) * p.h - turn.center_m[e]
             });
         }
-        f.u[0].fill(settings.speed_m_s);
+        if stream {
+            f.u[0].fill(settings.speed_m_s);
+        }
         for d in 0..3 {
             for side in [0, 1] {
                 if matches!(p.ends[d][side], End::Inlet | End::Slip) {
@@ -96,15 +102,6 @@ impl Fields {
             2 => self.turn * (self.arm[0] + j as f64 * self.patch.h),
             _ => 0.,
         }
-    }
-
-    /// Change of the flow through each face per pressure difference, in parts
-    /// of that in open fluid.
-    pub fn ease(&self) -> [Vec<f64>; 3] {
-        std::array::from_fn(|d| {
-            let sides = self.open[d].iter().zip(&self.give[d]);
-            sides.map(|(a, g)| a * g).collect()
-        })
     }
 
     /// Find where the box touches its parent. The openings must be known.
@@ -170,6 +167,25 @@ impl Fields {
                             .cell(std::array::from_fn(|e| p.low[e] + c[e]));
                         parent.open[d][to] = 0.25 * sum;
                     }
+                }
+            }
+        }
+    }
+
+    pub fn restrict_volume(&self, parent: &mut Fields) {
+        if self.volume.is_empty() {
+            return;
+        }
+        let (p, s) = (&self.patch, self.patch.shape);
+        for k in p.low[2]..p.high[2] {
+            for j in p.low[1]..p.high[1] {
+                for i in p.low[0]..p.high[0] {
+                    let c = [i, j, k];
+                    let q = s.cell(std::array::from_fn(|d| 2 * (c[d] - p.low[d])));
+                    let all = (0..8).map(|k| {
+                        self.volume[q + k % 2 + k / 2 % 2 * s.stride[1] + k / 4 * s.stride[2]]
+                    });
+                    parent.volume[parent.patch.shape.cell(c)] = 0.125 * all.sum::<f64>();
                 }
             }
         }
@@ -407,7 +423,9 @@ impl Fields {
                             if d == e {
                                 match end {
                                     End::Inlet => (-2..=0).for_each(|i| set(i, i, 0., speed)),
-                                    End::Outlet => (1..=2).for_each(|i| set(n + i, n, 1., 0.)),
+                                    End::Outlet => {
+                                        (1..=2).for_each(|i| set(wall + out * i, wall, 1., 0.))
+                                    }
                                     _ => {
                                         set(wall, wall, 0., 0.);
                                         for i in 1..=2 {
@@ -430,7 +448,9 @@ impl Fields {
                                 match end {
                                     End::Inlet => set(to, to, 0., 0.),
                                     End::Slip if self.turn != 0. => set(to, to, 0., stream),
-                                    End::Outlet => set(to, n - 1, 1., 0.),
+                                    End::Outlet => {
+                                        set(to, if side == 0 { 0 } else { n - 1 }, 1., 0.)
+                                    }
                                     _ => set(to, inner.clamp(0, n - 1), 1., 0.),
                                 }
                             }

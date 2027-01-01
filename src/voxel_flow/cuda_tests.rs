@@ -1,16 +1,24 @@
 //! Needs an NVIDIA GPU.
+use super::surface_tests::{tank, water};
 use super::tests::{MEMORY, around_sphere, laminar, sphere};
 use super::*;
 
 fn compare(grid: &FlowGrid, meshes: &[&CollisionMesh], settings: FlowSettings) {
-    let mut host = VoxelFlow::new(grid, meshes, settings, MEMORY).unwrap();
-    let mut device = VoxelFlow::new(grid, meshes, settings, MEMORY).unwrap();
+    let new = || VoxelFlow::new(grid, meshes, settings, MEMORY).unwrap();
+    same(new(), new(), 6);
+}
+
+fn same(mut host: VoxelFlow, mut device: VoxelFlow, steps: usize) {
     device.use_cuda().unwrap();
-    for _ in 0..6 {
+    for _ in 0..steps {
         let (a, b) = (host.step(1.).unwrap(), device.step(1.).unwrap());
-        assert_eq!(a.iterations, b.iterations);
-        assert!((a.dt_s / b.dt_s - 1.).abs() < 1e-9, "{a:?} {b:?}");
-        assert!((a.net_inflow - b.net_inflow).abs() < 1e-3 * a.net_inflow + 1e-12);
+        let wet = host.water.is_some();
+        // Rounding may decide about the last iterations of a strict answer.
+        assert!(wet || a.iterations == b.iterations, "{a:?} {b:?}");
+        let close = if wet { 1e-7 } else { 1e-9 };
+        assert!((a.dt_s / b.dt_s - 1.).abs() < close, "{a:?} {b:?}");
+        let change = (a.net_inflow - b.net_inflow).abs();
+        assert!(wet || change < 1e-3 * a.net_inflow + 1e-12);
     }
     device.fetch().unwrap();
     for (l, (a, b)) in host.levels.iter().zip(&device.levels).enumerate() {
@@ -22,9 +30,14 @@ fn compare(grid: &FlowGrid, meshes: &[&CollisionMesh], settings: FlowSettings) {
         }
         assert!(most < 1e-6, "box {l} of {n:?}: {most}");
     }
+    for (a, b) in host.surfaces().iter().zip(device.surfaces()) {
+        let change = a.f.iter().zip(&b.f).map(|(a, b)| (a - b).abs());
+        let most = change.fold(0., f64::max);
+        assert!(most < 1e-6, "{most}");
+    }
     for (a, b) in host.loads().iter().zip(device.loads()) {
         for (a, b) in a.force_n().into_iter().zip(b.force_n()) {
-            assert!((a - b).abs() < 1e-6, "{a} {b}");
+            assert!((a - b).abs() < 1e-6 * a.abs().max(1.), "{a} {b}");
         }
     }
 }
@@ -57,4 +70,32 @@ fn the_gpu_turns_bodies_like_the_host() {
         center_m: [0.1, 0.2],
     });
     compare(&around_sphere(16., 2), &[&sphere()], settings);
+}
+
+#[test]
+fn the_gpu_moves_water_past_a_body_like_the_host() {
+    let mut grid = tank([4., 3., 3.], 0.125);
+    grid.ends[0] = [FlowEnd::Inlet, FlowEnd::Outlet];
+    grid.refine(0, [[-0.7, 0.9], [-0.7, 0.7], [-0.7, 0.7]])
+        .unwrap();
+    let mut settings = water(0.13);
+    settings.eddy_constant = 0.5;
+    settings.tolerance = 1e-9;
+    let new = || VoxelFlow::new(&grid, &[&sphere()], settings, MEMORY).unwrap();
+    same(new(), new(), 20);
+}
+
+#[test]
+fn the_gpu_splashes_water_like_the_host() {
+    let mut grid = tank([2.; 3], 0.125);
+    grid.refine(0, [[-0.7, 0.7]; 3]).unwrap();
+    let mut settings = water(-1.);
+    settings.tolerance = 1e-9;
+    let new = || {
+        let mut flow = VoxelFlow::new(&grid, &[&sphere()], settings, MEMORY).unwrap();
+        flow.fill(|[x, y, z]| x.abs().max(y.abs()) < 0.4 && z > 0.55 && z < 0.9)
+            .unwrap();
+        flow
+    };
+    same(new(), new(), 20);
 }

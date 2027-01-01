@@ -17,6 +17,8 @@ and slip walls. Water and air have their real densities and viscosities, and
 surface tension is zero. The solver uses the geometric interface with local
 momentum updates.
 
+Add `flow` or `flow-cuda` for the newer solver of [nested boxes](voxel-flow.md).
+
 ## Results
 
 `Z` is the front position over a, and `T = t √(2g/a)`. The experiment could
@@ -58,6 +60,21 @@ from the release and are not shifted.
   released the water, and the paper calls the start uncertain.
 - The volume of water changes by less than 1e-14 of its value.
 - The no-slip floor changed the front times by at most 0.6% at 16 voxels.
+
+The newer solver gives the same picture, with a shift of 0.26, 0.30 and 0.31:
+
+| | 16 voxels | 32 voxels | 48 voxels | Measured mean |
+| ---: | ---: | ---: | ---: | ---: |
+| T at Z = 2.33 | 2.04 | 2.05 | 2.05 | 1.98 |
+| T at Z = 3.00 | 2.56 | 2.56 | 2.56 | 2.51 |
+| T at Z = 5.00 | 3.86 | 3.87 | 3.87 | 4.02 |
+| T at Z = 8.00 | 5.58 | 5.57 | 5.56 | 5.69 |
+| τ at H = 0.89 | 0.75 | 0.74 | 0.73 | 0.77 |
+| τ at H = 0.50 | 1.99 | 1.99 | 1.99 | 2.00 |
+| τ at H = 0.28 | 3.08 | 3.08 | 3.08 | 3.06 |
+
+After the shift point all its front times stay within 4% of the measured mean. On the GPU
+it takes 4 s with 32 voxels and 13 s with 48.
 
 ```sh
 cargo test --release --features parallel --example voxel_dam_break -- --ignored
