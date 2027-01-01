@@ -137,3 +137,29 @@ fn a_pose_turns_about_its_origin() {
     assert!((x - 0.5).abs() < 1e-12 && (y - 2.).abs() < 1e-12 && z == 3.);
     assert!(pose.valid());
 }
+
+#[test]
+fn nearly_closed_cells_at_the_end_of_a_box_stay_calm() {
+    // The sphere passes the upper end of the box in small steps.
+    let mut grid = super::surface_tests::tank([3.; 3], 0.125);
+    grid.refine(0, [[-0.75, 0.75], [-0.75, 0.75], [-1., 1.]])
+        .unwrap();
+    let set = super::tests::laminar(100.);
+    let mut flow = VoxelFlow::with_moving(&grid, &[], &[&sphere()], set, MEMORY).unwrap();
+    let down = FlowMotion {
+        velocity_m_s: [0., 0., -1.],
+        ..FlowMotion::default()
+    };
+    for k in 0..30 {
+        let pose = FlowPose {
+            place_m: [0.01, 0.02, 0.6 - 0.002 * k as f64],
+            ..FlowPose::default()
+        };
+        flow.set_pose(0, pose).unwrap();
+        flow.set_motion(0, down).unwrap();
+        flow.step(1e-3).unwrap();
+        let all = flow.levels.iter().flat_map(|f| f.u.iter().flatten());
+        let most = all.fold(0f64, |m, v| m.max(v.abs()));
+        assert!(most < 1.05, "{k}: {most}");
+    }
+}

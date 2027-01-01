@@ -858,6 +858,7 @@ struct Owner {
                         each(RestrictCover{f, a, d, r}, r.count());
                     }
                 }
+                each(CloseJoints{a}, a.joints);
                 each(MirrorOpen{a}, a.mirrors);
                 for (int d = 0; d < 3; ++d) {
                     const Range r = near(a, at.dirty, d);

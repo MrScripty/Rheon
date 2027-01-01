@@ -142,8 +142,10 @@ struct CoverFaces {
             for (int e = 0; e < 3; ++e) x[e] = a.origin[e] + a.h * (c[e] + (e == d ? 0.0 : 0.5));
             const double speed = m.speed(d, x);
             const bool tank = (a.slip[d][0] && c[d] <= 0) || (a.slip[d][1] && c[d] >= a.s.n[d]);
-            if (!tank) a.carry[d][q] += fmin(part, open) * speed;
             const double rest = open - part;
+            // A closed side moves with the body as a whole. Then the motion of
+            // the body also suits closed pockets.
+            if (!tank) a.carry[d][q] += (rest < slit ? open : part) * speed;
             a.open[d][q] = rest < slit ? 0.0 : rest;
             if (rest < slit) a.u[d][q] = speed;
         }
@@ -164,6 +166,34 @@ struct RestrictCover {
         const double *open = a.open[d] + q, *carry = a.carry[d] + q;
         outer.open[d][to] = 0.25 * (open[0] + open[s] + open[t] + open[s + t]);
         outer.carry[d][to] = 0.25 * (carry[0] + carry[s] + carry[t] + carry[s + t]);
+    }
+};
+
+// Four faces towards the parent share one pressure difference. A cell with
+// hardly any other opening would force its flow on the other three, so its
+// face moves with the body.
+struct CloseJoints {
+    Level a;
+    __device__ void operator()(int i) const {
+        const Joint& j = a.joint[i];
+        const int d = j.axis;
+        for (int k = 0; k < 4; ++k) {
+            const int q = j.faces[k], cell = j.cells[k];
+            const double open = a.open[d][q], base = a.base_open[d][q];
+            if (open == 0 || open == base) continue;
+            const int c[3] = {cell % a.s.m[0] - pad, cell / a.s.m[0] % a.s.m[1] - pad,
+                              cell / a.s.stride[2] - pad};
+            double others = 0;
+            for (int e = 0; e < 3; ++e) {
+                if (!(a.end[e][0] && c[e] == 0)) others += a.open[e][cell];
+                if (!(a.end[e][1] && c[e] == a.s.n[e] - 1))
+                    others += a.open[e][cell + a.s.stride[e]];
+            }
+            if (others < open) {
+                a.carry[d][q] *= base / (base - open);
+                a.open[d][q] = 0;
+            }
+        }
     }
 };
 

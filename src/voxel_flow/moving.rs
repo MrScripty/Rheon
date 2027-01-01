@@ -446,8 +446,11 @@ impl Moving {
                 each_row(s.m, wide, &mut f.carry[d], |c, out| {
                     let (from, q) = (cover.at(c), s.at(c));
                     for (i, v) in out.iter_mut().enumerate() {
-                        let covered = part[from + i].min(open[q + i]);
-                        if covered > 0. {
+                        let (part, open) = (part[from + i], open[q + i]);
+                        // A closed side moves with the body as a whole. Then
+                        // the motion of the body also suits closed pockets.
+                        let covered = if open - part < SLIT { open } else { part };
+                        if part > 0. && covered > 0. {
                             let c = [c[0] + i as isize, c[1], c[2]];
                             // Nothing passes the sides of the tank.
                             if !(slip[0] && c[d] <= 0 || slip[1] && c[d] >= n) {
@@ -487,6 +490,9 @@ impl Moving {
             })
         };
         let (at_wall, at_parent) = (ends(End::Slip), ends(End::Parent));
+        if at_parent {
+            f.close_joints(&base.open);
+        }
         if at_wall {
             f.mirror_open();
         }
@@ -649,6 +655,40 @@ impl Moving {
 }
 
 impl Fields {
+    /// Four faces towards the parent share one pressure difference. A cell with
+    /// hardly any other opening would force its flow on the other three. So
+    /// its face moves with the body. `base` holds the openings without bodies.
+    fn close_joints(&mut self, base: &[Vec<f64>; 3]) {
+        let s = self.patch.shape;
+        let ends = self.patch.ends;
+        for j in &self.joints {
+            let d = j.axis;
+            for (&q, &cell) in j.faces.iter().zip(&j.cells) {
+                let open = self.open[d][q];
+                if open == 0. || open == base[d][q] {
+                    continue;
+                }
+                let c = [
+                    cell % s.m[0] - PAD,
+                    cell / s.m[0] % s.m[1] - PAD,
+                    cell / s.stride[2] - PAD,
+                ];
+                let mut others = 0.;
+                for e in 0..3 {
+                    for (end, at, edge) in [(0, cell, 0), (1, cell + s.stride[e], s.n[e] - 1)] {
+                        if c[e] != edge || ends[e][end] != End::Parent {
+                            others += self.open[e][at];
+                        }
+                    }
+                }
+                if others < open {
+                    self.carry[d][q] *= base[d][q] / (base[d][q] - open);
+                    self.open[d][q] = 0.;
+                }
+            }
+        }
+    }
+
     /// Openings and carried flow of this box for the parent's faces under it,
     /// as far as they lie in a region of the parent.
     fn restrict_cover(&self, parent: &mut Fields, region: Region) {
