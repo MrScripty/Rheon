@@ -320,6 +320,22 @@ impl Poisson {
         }
     }
 
+    #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+    pub fn conductances(&self) -> &[[Vec<f64>; 3]] {
+        &self.c
+    }
+
+    /// The boxes and then the coarser tanks of a cycle.
+    #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+    pub fn grids(&self) -> impl Iterator<Item = rheon_cuda::FlowStage<'_>> {
+        self.stages.iter().map(|k| rheon_cuda::FlowStage {
+            cells: k.shape.n,
+            low: k.low,
+            conductance: k.c.each_ref().map(Vec::as_slice),
+            inverse: &k.inverse,
+        })
+    }
+
     fn apply(&mut self) {
         for (l, &s) in self.shapes.iter().enumerate() {
             let (c, d) = (&self.c[l], &self.d[l]);

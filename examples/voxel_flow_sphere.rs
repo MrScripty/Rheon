@@ -42,8 +42,12 @@ fn sphere() -> Result<CollisionMesh, Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let [cells, reynolds, seconds] = args.as_slice() else {
-        return Err("expected cells per diameter, Reynolds number and seconds".into());
+    let (args, cuda) = match args.as_slice() {
+        [args @ .., last] if last == "cuda" => (args, true),
+        args => (args, false),
+    };
+    let [cells, reynolds, seconds] = args else {
+        return Err("expected cells per diameter, Reynolds number, seconds and [cuda]".into());
     };
     let cells = cells.parse::<u32>()?;
     let reynolds = reynolds.parse::<f64>()?;
@@ -62,6 +66,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     let settings = FlowSettings::new(1., 1., 1. / reynolds);
     let mut flow = VoxelFlow::new(&grid, &[&sphere()?], settings, 4 << 30)?;
+    if cuda {
+        flow.use_cuda()?;
+    }
     eprintln!("{} cells in {} boxes", flow.cell_count(), grid.boxes.len());
     println!("s,drag,pressure_part,friction_part");
     let (start, mut steps, mut next) = (Instant::now(), 0., 0.);
