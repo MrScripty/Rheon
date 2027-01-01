@@ -12,6 +12,8 @@ The arguments are voxels per ship length, the Froude number (speed divided by
 √(gravity · length)) and the way in ship lengths. Add `cuda` to iterate the pressure
 on the GPU.
 
+The [newer solver](voxel-flow.md#a-ship) computes the same case in minutes.
+
 ## Setup
 
 The Wigley hull is a common test for ship flow because a short formula describes it.
