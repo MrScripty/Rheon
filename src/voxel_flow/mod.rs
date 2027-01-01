@@ -1,5 +1,5 @@
-//! One fluid of constant density that flows past bodies at rest or in steady
-//! rotation, or water with air above it.
+//! One fluid of constant density that flows past bodies at rest or in motion,
+//! or water with air above it.
 //!
 //! The tank holds cubes of equal size. Boxes inside of each other, each with
 //! half the spacing of the one around it, put small cubes only near the
@@ -13,8 +13,12 @@ mod fields;
 mod grid;
 mod mixture;
 mod momentum;
+mod moving;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod moving_tests;
 mod plane;
 mod poisson;
+mod shape;
 mod sides;
 mod surface;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -183,6 +187,33 @@ impl FlowLoad {
     }
 }
 
+/// Place of a moving body. At the start the mesh keeps its own coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlowPose {
+    /// Where the origin of the mesh is.
+    pub place_m: [f64; 3],
+    /// Rows of the rotation from the axes of the mesh to those of the tank.
+    pub turn: [[f64; 3]; 3],
+}
+
+impl Default for FlowPose {
+    fn default() -> Self {
+        Self {
+            place_m: [0.; 3],
+            turn: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        }
+    }
+}
+
+/// Speeds of a moving body.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FlowMotion {
+    /// Velocity of the origin of the mesh.
+    pub velocity_m_s: [f64; 3],
+    /// Right-handed turning about that origin, along the axes of the tank.
+    pub spin_rad_s: [f64; 3],
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FlowStep {
     pub time_s: f64,
@@ -204,6 +235,7 @@ pub struct VoxelFlow {
     change: Vec<Vec<f64>>,
     loads: Vec<FlowLoad>,
     water: Option<mixture::Water>,
+    moving: Option<moving::Moving>,
     /// Order of the sweeps of the water.
     odd: bool,
     time: f64,
@@ -230,7 +262,22 @@ impl VoxelFlow {
         settings: FlowSettings,
         limit: usize,
     ) -> Result<Self, FlowError> {
-        if !settings.valid() {
+        Self::with_moving(grid, meshes, &[], settings, limit)
+    }
+
+    /// The same with bodies that move at the speeds of [Self::set_motion].
+    /// Their numbers follow those of the fixed ones. Parts of them that are
+    /// thinner than a cell may vanish. They cannot be combined with water or
+    /// a turning grid yet.
+    pub fn with_moving(
+        grid: &FlowGrid,
+        meshes: &[&CollisionMesh],
+        moving: &[&CollisionMesh],
+        settings: FlowSettings,
+        limit: usize,
+    ) -> Result<Self, FlowError> {
+        let still = settings.surface.is_none() && settings.turn.is_none();
+        if !settings.valid() || !moving.is_empty() && !still {
             return Err(FlowError::InvalidSettings);
         }
         let patches = grid.patches()?;
@@ -255,12 +302,14 @@ impl VoxelFlow {
             let sizes = levels.iter().map(|f| f.p.len());
             sizes.map(|n| vec![0.; n]).collect::<Vec<_>>()
         };
+        let finest = patches.iter().map(|p| p.h).fold(f64::MAX, f64::min);
         let mut flow = Self {
             poisson: Poisson::new(&levels),
             sources: zero(),
             change: zero(),
-            loads: vec![FlowLoad::default(); meshes.len()],
+            loads: vec![FlowLoad::default(); meshes.len() + moving.len()],
             water: None,
+            moving: None,
             odd: false,
             settings,
             bodies,
@@ -274,10 +323,57 @@ impl VoxelFlow {
             .surface
             .map(|set| mixture::Water::new(set, &settings, &flow.levels));
         flow.load_water();
+        if !moving.is_empty() {
+            let movers = moving.iter().map(|m| moving::Mover::new(m, finest));
+            let mut all = moving::Moving::new(&mut flow.levels, movers.collect(), meshes.len());
+            all.advance(&mut flow.levels, &flow.bodies, 0., 1.);
+            flow.poisson.refresh(&flow.levels);
+            flow.moving = Some(all);
+        }
         // Start with the flow that has no swirl.
         flow.exchange();
         flow.project(1e-3 * settings.tolerance)?;
         Ok(flow)
+    }
+
+    /// Set the speeds that a moving body has after the time given to the next
+    /// [Self::step]. They change evenly until then, also if the step turns
+    /// out shorter. The first speeds hold from the start.
+    pub fn set_motion(&mut self, body: usize, motion: FlowMotion) -> Result<(), FlowError> {
+        let fixed = self.fixed_count();
+        let moving = self.moving.as_mut().ok_or(FlowError::InvalidSettings)?;
+        moving.check(&motion)?;
+        let id = body.checked_sub(fixed).ok_or(FlowError::InvalidSettings)?;
+        let mover = moving.movers.get_mut(id);
+        mover.ok_or(FlowError::InvalidSettings)?.target = motion;
+        Ok(())
+    }
+
+    /// Put a moving body somewhere else. Call this before the first step.
+    pub fn set_pose(&mut self, body: usize, pose: FlowPose) -> Result<(), FlowError> {
+        let fixed = self.fixed_count();
+        let moving = self.moving.as_mut().ok_or(FlowError::InvalidSettings)?;
+        let id = body.checked_sub(fixed).ok_or(FlowError::InvalidSettings)?;
+        let mover = moving.movers.get_mut(id);
+        if !pose.valid() {
+            return Err(FlowError::InvalidSettings);
+        }
+        mover.ok_or(FlowError::InvalidSettings)?.pose = pose;
+        moving.advance(&mut self.levels, &self.bodies, 0., 1.);
+        self.poisson.refresh(&self.levels);
+        self.exchange();
+        self.project(1e-3 * self.settings.tolerance)?;
+        Ok(())
+    }
+
+    /// Place of a moving body, or nothing for a fixed one.
+    pub fn pose(&self, body: usize) -> Option<FlowPose> {
+        let id = body.checked_sub(self.fixed_count())?;
+        Some(self.moving.as_ref()?.movers.get(id)?.pose)
+    }
+
+    fn fixed_count(&self) -> usize {
+        self.loads.len() - self.moving.as_ref().map_or(0, |m| m.movers.len())
     }
 
     pub fn cell_count(&self) -> usize {
@@ -293,8 +389,8 @@ impl VoxelFlow {
         &self.loads
     }
 
-    /// Pressure in Pa, with the weight of the water, and velocity in m/s in the smallest cell that holds a
-    /// point, or nothing outside of the tank. Both are zero in solid cells.
+    /// Pressure in Pa, with the weight of the water, and velocity in m/s in
+    /// the smallest cell that holds a point, or nothing outside of the tank. Both are zero in solid cells.
     /// Turning bodies and points keep their places, and the velocity has the
     /// directions of the axes that turn with them.
     /// Call [Self::fetch] first if the flow is on the GPU.
@@ -327,8 +423,17 @@ impl VoxelFlow {
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
         {
             self.fetch()?;
-            let device = cuda::Device::new(self);
-            self.device = Some(device.map_err(|e| FlowError::Cuda(e.to_string()))?);
+            let failed = |e: rheon_cuda::Error| FlowError::Cuda(e.to_string());
+            if let Some(moving) = &mut self.moving {
+                moving.lift(&mut self.levels);
+                self.poisson.refresh(&self.levels);
+            }
+            let mut device = cuda::Device::new(self).map_err(failed)?;
+            if let Some(moving) = &mut self.moving {
+                device.add_moving(moving, &self.levels).map_err(failed)?;
+                moving.restore(&mut self.levels);
+            }
+            self.device = Some(device);
             Ok(())
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux", target_arch = "x86_64")))]
@@ -340,6 +445,9 @@ impl VoxelFlow {
     pub fn fetch(&mut self) -> Result<(), FlowError> {
         #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
         if let Some(device) = self.device.as_mut().filter(|_| self.stale) {
+            if let Some(moving) = &mut self.moving {
+                moving.restore(&mut self.levels);
+            }
             let read = device.read(&mut self.levels, self.water.as_mut());
             read.map_err(|e| FlowError::Cuda(e.to_string()))?;
             for f in &mut self.levels {
@@ -358,6 +466,18 @@ impl VoxelFlow {
             return Ok(None);
         };
         self.stale = true;
+        let whole = longest;
+        let mut longest = longest;
+        if let Some(moving) = &mut self.moving {
+            let most = longest.min(moving.longest(&self.levels));
+            let started = device.start(&self.settings, most);
+            longest = started.map_err(|e| match e {
+                rheon_cuda::Error::Breakdown => FlowError::Unstable,
+                e => FlowError::Cuda(e.to_string()),
+            })?;
+            let placed = device.place(moving, &self.levels, longest, longest / whole);
+            placed.map_err(|e| FlowError::Cuda(e.to_string()))?;
+        }
         let (report, friction) =
             device.step(&self.settings, longest, &mut self.levels, &self.bodies);
         let friction = friction.map_err(|e| match e {
@@ -395,6 +515,25 @@ impl VoxelFlow {
             };
             body.add_loads(f, friction, density, pressure, &mut self.loads);
         }
+        #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+        if let (false, true, Some(device)) = (on_host, self.moving.is_some(), &self.device) {
+            let fixed = self.fixed_count();
+            for (load, parts) in self.loads[fixed..].iter_mut().zip(device.loads()) {
+                let [push, push_moment, drag, drag_moment] = parts.map(|v| v.map(|v| v * density));
+                *load = FlowLoad {
+                    pressure_n: push,
+                    friction_n: drag,
+                    pressure_nm: push_moment,
+                    friction_nm: drag_moment,
+                };
+            }
+        }
+        if let Some(moving) = self.moving.as_ref().filter(|_| on_host) {
+            let boxes = moving.bodies.iter().zip(&self.levels);
+            for ((body, f), friction) in boxes.zip(&friction[self.levels.len()..]) {
+                body.add_loads(f, friction, density, |q| f.p[q], &mut self.loads);
+            }
+        }
         let finite = |load: &FlowLoad| load.force_n().iter().all(|f| f.is_finite());
         if !self.loads.iter().all(finite) {
             return Err(FlowError::Unstable);
@@ -420,24 +559,36 @@ impl VoxelFlow {
             f.viscosity(set.kinematic_viscosity_m2_s, set.eddy_constant);
         }
         let fastest = self.levels.iter().map(Fields::rate).fold(0., f64::max);
-        let dt = longest.min(set.courant / fastest);
+        let mut dt = longest.min(set.courant / fastest);
         if dt.is_nan() {
             return Err(FlowError::Unstable);
+        }
+        if let Some(moving) = &mut self.moving {
+            dt = dt.min(moving.longest(&self.levels));
+            moving.advance(&mut self.levels, &self.bodies, dt, dt / longest);
+            self.poisson.refresh(&self.levels);
         }
         let mut friction: Vec<Friction> = Vec::new();
         let mut iterations = [0; 3];
         for (stage, parts) in STAGES.into_iter().enumerate() {
             let last = stage + 1 == STAGES.len();
             let nu = set.kinematic_viscosity_m2_s;
-            let parts_of = self.bodies.iter().zip(&self.levels);
-            friction = parts_of
+            let moving = self.moving.iter().flat_map(|m| m.bodies.iter());
+            let all = self.bodies.iter().zip(&self.levels);
+            friction = all
+                .chain(moving.zip(&self.levels))
                 .map(|(body, f)| body.friction(f, |_| [nu, 1.]))
                 .collect();
-            for l in (0..self.levels.len()).rev() {
+            let count = self.levels.len();
+            for l in (0..count).rev() {
                 let (a, b) = self.levels.split_at_mut(l);
                 let parent = b[0].patch.parent;
                 b[0].advance(a.get(parent), dt, parts);
                 self.bodies[l].slow(&mut b[0], &friction[l], parts[1] * dt);
+                if let Some(moving) = &self.moving {
+                    let friction = &friction[count + l];
+                    moving.bodies[l].slow(&mut b[0], friction, parts[1] * dt);
+                }
             }
             self.exchange();
             // The next stage removes what the first two leave.
@@ -447,7 +598,14 @@ impl VoxelFlow {
                 10. * set.tolerance
             };
             iterations[stage] = self.project(tolerance)?;
-            if last {
+            if let Some(moving) = &mut self.moving {
+                // The stages share what a moving wall pushes. Only their
+                // mean gives the momentum that the body loses in the step.
+                moving.add_pressure(stage, &self.change, dt);
+                if last {
+                    moving.take_pressure(&mut self.levels);
+                }
+            } else if last {
                 // The correction is a pressure over density times a time.
                 for (f, change) in self.levels.iter_mut().zip(&self.change) {
                     for (p, change) in f.p.iter_mut().zip(change) {
@@ -483,14 +641,20 @@ impl VoxelFlow {
                 b[0].surround(parent);
             }
             self.bodies[l].extend(&mut b[0]);
+            if let Some(moving) = &self.moving {
+                moving.bodies[l].extend(&mut b[0]);
+            }
             b[0].outside(self.settings.speed_m_s);
         }
     }
 
     /// Remove the net flow of each cell. Returns the number of iterations.
     fn project(&mut self, tolerance: f64) -> Result<usize, FlowError> {
-        for (f, source) in self.levels.iter().zip(&mut self.sources) {
+        for (l, (f, source)) in self.levels.iter().zip(&mut self.sources).enumerate() {
             f.net_flow(source);
+            if let Some(moving) = &self.moving {
+                moving.net_flow(l, f, source);
+            }
         }
         let target = tolerance * self.settings.speed_m_s;
         let iterations = self

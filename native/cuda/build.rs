@@ -20,6 +20,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/sweep.cuh");
     println!("cargo:rerun-if-changed=src/flow.cuh");
     println!("cargo:rerun-if-changed=src/flow_surface.cuh");
+    println!("cargo:rerun-if-changed=src/flow_moving.cuh");
     println!("cargo:rerun-if-changed=src/cut_phase.cuh");
     println!("cargo:rerun-if-changed=src/cut_projection.cuh");
     for variable in ["RHEON_NVCC", "RHEON_CUDA_HOST_CXX", "RHEON_CUDA_LIB_DIR"] {

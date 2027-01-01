@@ -254,7 +254,7 @@ flow.fill(|[x, _, z]| x < 0.1 && z < 0.2)?;
 The volume of the water changes only by what the pressure leaves of the net flow. In the
 cases below this was about 1e-6 of it.
 
-There is no surface tension. Bodies keep still, and the grid cannot turn. At the inlet
+There is no surface tension. Bodies in water keep still, and the grid cannot turn. At the inlet
 the stream has a fixed level and speed.
 
 ### Checks
@@ -339,9 +339,65 @@ The hull travels 10 lengths, and 7.5 with 512 cubes.
   not always finer. This may hide a part of the change with resolution.
 - The older solver took 1.7 hours for 120 voxels per length.
 
+## Moving bodies
+
+`VoxelFlow::with_moving` takes bodies that move through the boxes, next to fixed ones.
+Their speeds may change from step to step:
+
+```rust
+let mut flow = VoxelFlow::with_moving(&grid, &[&housing], &[&rotor], settings, 4 << 30)?;
+flow.set_motion(1, FlowMotion { spin_rad_s: [30., 0., 0.], ..FlowMotion::default() })?;
+let step = flow.step(1e-3)?;
+let (load, place) = (flow.loads()[1], flow.pose(1));
+```
+
+- At the start each moving body gets a grid of distances from its surface, which moves with
+  it. Each step finds the open parts of all sides from these distances at the corners of the
+  cubes. The GPU does this itself.
+- The covered part of a side moves with the body. The flow through the open and the covered
+  parts of a cube adds up to zero, so motion alone neither makes nor removes fluid.
+- The speeds change evenly within a step and reach those of `set_motion` at the end of the
+  time given to `step`. No point of a body moves more than half a cube per step.
+- The pressure for the loads is the mean over the stages of a step. It holds all of the
+  momentum that the body gives to the fluid.
+
+### Checks of moving bodies
+
+- A sphere that speeds up in a fluid without viscosity needs the force of half of its volume
+  of fluid, as theory says, to about 1% at 32 cubes per diameter.
+- A sphere that moves through fluid at rest should have the drag of a fixed one in a stream.
+  At a Reynolds number of 100 and after one diameter it has 6.1%, 5.5% and 3.1% more with 16,
+  32 and 64 cubes per diameter. At 20 it has 1.5% and 0.8% more with 16 and 32.
+- The force changes a little as the body passes each cube. Without viscosity, where this is
+  largest, its root mean square is 9% of the dynamic pressure on the sphere at 16 cubes and
+  2% at 64.
+
+The [example](../../examples/voxel_flow_oscillation.rs) swings a cylinder to and fro in
+fluid at rest, at a Reynolds number of 100 and a Keulegan-Carpenter number of 5. Drag and
+mass coefficients follow from Morison's equation over the third period:
+
+```sh
+cargo run --release --features parallel,cuda --example voxel_flow_oscillation -- 32 3 cuda
+```
+
+| Cubes per diameter | Drag | Mass | Time on the GPU |
+| ---: | ---: | ---: | ---: |
+| 16 | 2.30 | 1.31 | 6 s |
+| 32 | 2.20 | 1.44 | 29 s |
+| 64 | 2.11 | 1.45 | 7 minutes |
+| Dütsch and others | 2.09 | 1.45 | |
+
+The last row is the finest grid of Dütsch and others (J. Fluid Mech. 360, 1998), as quoted
+in table 2 of [this paper](https://arxiv.org/abs/1611.01447).
+
 ## Limits
 
-- Bodies keep still or all turn together about one axis along the stream.
+
+- Moving bodies cannot be combined with water or a turning grid yet.
+- Parts of moving bodies that are thinner than a cube may vanish. Fixed bodies and those
+  that turn with the grid keep them.
+- Bodies that touch, or nearly touch, can enclose fluid that has no way out. The pressure
+  then has no solution and the step fails.
 - The ends of boxes conserve the volume of the fluid exactly but not its momentum.
 - Boxes next to each other need two cubes between them. No box may have more than
   1000 cubes along an axis.

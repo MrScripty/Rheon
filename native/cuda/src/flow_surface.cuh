@@ -482,7 +482,7 @@ struct Rejoin {
             sum += j.share[k];
         }
         j.ease = sum;
-        for (double& v : j.share) v /= sum;
+        for (double& v : j.share) v = sum > 0 ? v / sum : 0.25;
     }
 };
 

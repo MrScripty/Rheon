@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 /// cells. The second one is twice as far away.
 const REACH: f64 = 1.5;
 /// Smaller openings count as closed.
-const SLIT: f64 = 1e-4;
+pub(super) const SLIT: f64 = 1e-4;
 /// Walls per parallel task.
 const BATCH: usize = 512;
 
@@ -39,10 +39,10 @@ pub(super) struct Wall {
 
 /// What the pressure of a cell pushes on, as parts of a full side.
 pub(super) struct Push {
-    body: usize,
+    pub body: usize,
     pub cell: usize,
-    center: [f64; 3],
-    part: [f64; 3],
+    pub center: [f64; 3],
+    pub part: [f64; 3],
 }
 
 #[derive(Default)]
@@ -299,6 +299,47 @@ impl Body {
     }
 }
 
+/// Mass that moves with a face in parts of a cell, or nothing if the face is
+/// closed.
+pub(super) fn mass_of(all: &[Vec<f64>; 3], s: Shape, d: usize, q: usize) -> Option<f64> {
+    let open = all[d][q];
+    if open == 0. {
+        return None;
+    }
+    let mut near = s.stride.iter().flat_map(|t| [q - t, q + t]);
+    if open == 1. && near.all(|q| all[d][q] == 1.) {
+        return Some(1.);
+    }
+    // Openings around the fluid that moves with the face. Without this share
+    // a face with a thin opening would change too fast.
+    let mut around = 0.;
+    let back = q - s.stride[d];
+    for (e, (o, t)) in all.iter().zip(s.stride).enumerate() {
+        around += if e == d {
+            0.5 * (o[q - t] + o[q + t]) + open
+        } else {
+            0.5 * (o[q] + o[back] + o[q + t] + o[back + t])
+        };
+    }
+    Some(open.max(around / 6.).min(1.))
+}
+
+/// A covered face with the open ones around it, if there are any.
+pub(super) fn hide(
+    all: &[Vec<f64>; 3],
+    s: Shape,
+    d: usize,
+    q: usize,
+) -> Option<(usize, Vec<usize>)> {
+    let open = &all[d];
+    if open[q] > 0. {
+        return None;
+    }
+    let near = s.stride.iter().flat_map(|t| [q - t, q + t]);
+    let near: Vec<usize> = near.filter(|&q| open[q] > 0.).collect();
+    (!near.is_empty()).then_some((q, near))
+}
+
 /// Mass that moves with each face next to the body. Returns covered faces
 /// with the open ones around them.
 fn weigh_faces(f: &mut Fields, d: usize) -> Vec<(usize, Vec<usize>)> {
@@ -306,35 +347,11 @@ fn weigh_faces(f: &mut Fields, d: usize) -> Vec<(usize, Vec<usize>)> {
     let mut hidden = Vec::new();
     faces(s, d, INSIDE, |c| {
         let q = s.at(c);
-        let open = f.open[d][q];
-        let near = || (0..3).flat_map(|e| [q - s.stride[e], q + s.stride[e]]);
-        if open == 0. {
-            f.give[d][q] = 0.;
-            f.light[d][q] = 0.;
-            let near: Vec<usize> = near().filter(|&q| f.open[d][q] > 0.).collect();
-            if !near.is_empty() {
-                hidden.push((q, near));
-            }
-            return;
-        }
-        if open == 1. && near().all(|q| f.open[d][q] == 1.) {
-            return;
-        }
-        // Openings around the fluid that moves with the face. Without this
-        // share a face with a thin opening would change too fast.
-        let mut around = 0.;
-        for e in 0..3 {
-            let (o, t, back) = (&f.open[e], s.stride[e], q - s.stride[d]);
-            around += if e == d {
-                0.5 * (o[q - t] + o[q + t]) + open
-            } else {
-                0.5 * (o[q] + o[back] + o[q + t] + o[back + t])
-            };
-        }
-        let mass = open.max(around / 6.).min(1.);
-        f.light[d][q] = 1. / mass;
+        hidden.extend(hide(&f.open, s, d, q));
+        let light = mass_of(&f.open, s, d, q).map_or(0., |m| 1. / m);
+        f.light[d][q] = light;
         if f.give[d][q] > 0. {
-            f.give[d][q] = open / mass;
+            f.give[d][q] = f.open[d][q] * light;
         }
     });
     hidden
@@ -360,12 +377,7 @@ fn collect_walls(f: &Fields, region: &Region, covered: &[&Patch]) -> (Vec<Wall>,
     let (p, s, n) = (&f.patch, f.patch.shape, f.patch.shape.n);
     let (cut, sides) = (&region.cut, region.sides.as_ref());
     // Cells outside of the box or under a finer one belong to those.
-    let own = |c: [isize; 3]| {
-        let under = covered
-            .iter()
-            .any(|p| (0..3).all(|d| (p.low[d] as isize..p.high[d] as isize).contains(&c[d])));
-        !under && (0..3).all(|d| (0..n[d] as isize).contains(&c[d]))
-    };
+    let own = |c: [isize; 3]| p.own(covered, c);
     // By cell, and by whether the cell keeps this side.
     let mut sums: BTreeMap<(usize, bool), Sum> = BTreeMap::new();
     let mut bodies = BTreeMap::new();
@@ -391,11 +403,6 @@ fn collect_walls(f: &Fields, region: &Region, covered: &[&Patch]) -> (Vec<Wall>,
         }
         let normal = sum.vector.map(|v| v / size);
         let center = sum.moment.map(|v| v / sum.size);
-        let points = [REACH, 2. * REACH].map(|reach| {
-            let at = |d: usize| (center[d] - p.origin[d]) / p.h + reach * normal[d];
-            let x: [f64; 3] = std::array::from_fn(at);
-            std::array::from_fn(|d| stencil(f, d, x))
-        });
         if !kept {
             // The fluid next to this wall is in the cell on that side.
             let steep = |a: usize, b: usize| {
@@ -409,36 +416,8 @@ fn collect_walls(f: &Fields, region: &Region, covered: &[&Patch]) -> (Vec<Wall>,
             let step = if normal[d] > 0. { 1 } else { -1 };
             c[d] = (c[d] + step).clamp(0, n[d] as isize - 1);
         }
-        let q = s.at(c);
-        let moves = [REACH, 2. * REACH].map(|reach| {
-            let [y, z] = [1, 2].map(|e| {
-                let first = p.origin[e] + p.h * (0.5 - PAD as f64);
-                f.arm[e - 1] + center[e] + reach * p.h * normal[e] - first
-            });
-            [0., -f.turn * z, f.turn * y]
-        });
-        walls.push(Wall {
-            moves,
-            cell: q,
-            body: bodies.get(&cell).copied().unwrap_or(0),
-            area: sum.size,
-            normal,
-            center,
-            reach: REACH * p.h,
-            points,
-            takes: std::array::from_fn(|d| {
-                let pair = [0, 1].map(|side| {
-                    let mut next = c;
-                    next[d] += 2 * side - 1;
-                    let q = q + side as usize * s.stride[d];
-                    // A finer box moves the faces that it touches.
-                    let inner = (0..n[d] as isize).contains(&next[d]) && !own(next);
-                    (q, if inner { 0. } else { f.open[d][q] })
-                });
-                let whole = pair[0].1 + pair[1].1;
-                pair.map(|(q, a)| (q, if whole > 0. { a / whole } else { 0. }))
-            }),
-        });
+        let body = bodies.get(&cell).copied().unwrap_or(0);
+        walls.push(f.wall(body, c, sum.size, normal, center, [0.; 3], covered));
     }
     // Cells with closed sides are those with walls and their neighbors.
     let mut pushes: BTreeMap<usize, Push> = BTreeMap::new();
@@ -496,6 +475,68 @@ fn stencil(f: &Fields, d: usize, x: [f64; 3]) -> Vec<(usize, f64)> {
         *w /= sum;
     }
     all
+}
+
+impl Patch {
+    /// Whether a cell lies in the box and outside of the `covered` parts.
+    pub fn own(&self, covered: &[&Patch], c: [isize; 3]) -> bool {
+        let under =
+            |p: &&Patch| (0..3).all(|d| (p.low[d] as isize..p.high[d] as isize).contains(&c[d]));
+        !covered.iter().any(under) && (0..3).all(|d| (0..self.shape.n[d] as isize).contains(&c[d]))
+    }
+}
+
+impl Fields {
+    /// Wall with the fluid of cell `c` next to it. It moves at `speed`.
+    #[expect(clippy::too_many_arguments)]
+    pub fn wall(
+        &self,
+        body: usize,
+        c: [isize; 3],
+        area: f64,
+        normal: [f64; 3],
+        center: [f64; 3],
+        speed: [f64; 3],
+        covered: &[&Patch],
+    ) -> Wall {
+        let (p, s) = (&self.patch, self.patch.shape);
+        let q = s.at(c);
+        let points = [REACH, 2. * REACH].map(|reach| {
+            let at = |d: usize| (center[d] - p.origin[d]) / p.h + reach * normal[d];
+            let x: [f64; 3] = std::array::from_fn(at);
+            std::array::from_fn(|d| stencil(self, d, x))
+        });
+        let moves = [REACH, 2. * REACH].map(|reach| {
+            let [y, z] = [1, 2].map(|e| {
+                let first = p.origin[e] + p.h * (0.5 - PAD as f64);
+                self.arm[e - 1] + center[e] + reach * p.h * normal[e] - first
+            });
+            [speed[0], speed[1] - self.turn * z, speed[2] + self.turn * y]
+        });
+        Wall {
+            moves,
+            cell: q,
+            body,
+            area,
+            normal,
+            center,
+            reach: REACH * p.h,
+            points,
+            takes: std::array::from_fn(|d| {
+                let pair = [0, 1].map(|side| {
+                    let mut next = c;
+                    next[d] += 2 * side - 1;
+                    let q = q + side as usize * s.stride[d];
+                    // A finer box moves the faces that it touches.
+                    let inside = (0..s.n[d] as isize).contains(&next[d]);
+                    let inner = inside && !p.own(covered, next);
+                    (q, if inner { 0. } else { self.open[d][q] })
+                });
+                let whole = pair[0].1 + pair[1].1;
+                pair.map(|(q, a)| (q, if whole > 0. { a / whole } else { 0. }))
+            }),
+        }
+    }
 }
 
 impl Wall {
