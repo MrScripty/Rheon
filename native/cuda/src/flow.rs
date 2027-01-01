@@ -26,6 +26,8 @@ pub struct FlowWall {
     pub normal: [f64; 3],
     pub area: f64,
     pub reach: f64,
+    /// Speeds that the turning body would have at both points.
+    pub moves: [[f64; 3]; 2],
 }
 
 /// A speed outside of the tank is `scale` times the one at `from` plus `add`.
@@ -64,6 +66,9 @@ pub struct FlowLevel<'a> {
     pub low: [usize; 3],
     pub high: [usize; 3],
     pub spacing: f64,
+    /// Rate of turning about an axis along X, and distance in Y and Z of the
+    /// first values of the fields from the axis.
+    pub turn: [f64; 3],
     pub open: [&'a [f64]; 3],
     pub give: [&'a [f64]; 3],
     pub light: [&'a [f64]; 3],
@@ -115,6 +120,7 @@ unsafe extern "C" {
         owner: *mut c_void,
         integers: *const i32,
         h: f64,
+        turn: *const f64,
         fields: *const *const f64,
     ) -> i32;
     fn rheon_flow_lists(
@@ -316,7 +322,13 @@ impl FlowDevice {
         // SAFETY: FlowLevel::valid fixed all lengths. The call copies the
         // arrays before it returns.
         status("flow fields", unsafe {
-            rheon_flow_level(owner, integers.as_ptr(), a.spacing, fields.as_ptr())
+            rheon_flow_level(
+                owner,
+                integers.as_ptr(),
+                a.spacing,
+                a.turn.as_ptr(),
+                fields.as_ptr(),
+            )
         })?;
         let ends = [1, 2, 3].map(|d| a.joints.iter().filter(|j| j.axis < d).count());
         let mut counts = vec![a.joints.len()];

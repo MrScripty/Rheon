@@ -1,6 +1,7 @@
-# Flow past fixed bodies on nested boxes
+# Flow past bodies on nested boxes
 
-`rheon::voxel_flow` moves one fluid of constant density past fixed bodies. The
+`rheon::voxel_flow` moves one fluid of constant density past bodies that
+keep still or turn steadily. The
 tank holds cubes of equal size. Boxes inside of each other, each with half the
 spacing of the one around it, put small cubes only near the bodies. It is a
 separate and much smaller solver than
@@ -62,7 +63,7 @@ needs the `cuda` feature. All fields stay there. Each step only returns the fric
 of the walls and the pressures next to them. Call `flow.fetch()` before `sample`. The
 examples take `cuda` as their last argument.
 
-The kernels follow the CPU code line by line, with double precision for the flow
+The kernels follow the CPU code, with double precision for the flow
 and single precision for the multigrid cycle. Tests compare both after six steps:
 the iterations agree, and speeds, pressures and loads differ by less than 1e-6.
 
@@ -126,6 +127,7 @@ The section after 20 chords of travel, as means of the last tenth:
 | Angle | Cubes per chord | Lift | Pressure drag | Friction |
 | ---: | ---: | ---: | ---: | ---: |
 | 0° | 48 | 0 | 0.0079 | 0.0081 |
+| 0° | 96 | 0 | 0.0037 | 0.0091 |
 | 2° | 48 | 0.206 | 0.0081 | 0.0081 |
 | 2° | 96 | 0.214 | 0.0032 | 0.0091 |
 | 4° | 48 | 0.418 | 0.0118 | 0.0080 |
@@ -177,9 +179,55 @@ chords of travel, with 48 cubes per chord elsewhere:
 
 The example uses two boxes. Each one halves the step.
 
+## Turning bodies
+
+With `FlowSettings::turn` all bodies turn steadily about an axis along X, and the grid
+turns with them. The blades of a propeller then stay where they are in the grid, and
+their openings are found only once. The solver keeps the speeds of still axes, so that
+the stream far away stays uniform. The flow through a side is that past the turning
+grid. A further term turns the directions of Y and Z. Every step is as fast as with still
+bodies.
+
+The grid also turns past the side walls of the tank. They act as a stream far away, so
+they need some diameters of distance. Bodies that keep still next to a turning one,
+such as the housing of a pump, need the moving bodies of
+[`voxel_material`](../../src/voxel_material/README.md).
+
+Slow flow around a turning sphere has an exact torque. With 12 cubes per diameter the
+computed one is 3% low.
+
+### Propeller
+
+The [example](../../examples/voxel_flow_propeller.rs) holds the model propeller DTMB 4119
+with three blades in open water, at its design advance ratio of 0.833.
+
+```sh
+cargo run --release --features parallel,cuda --example voxel_flow_propeller -- 128 0.833 3 cuda
+```
+
+| Cubes per diameter | Cubes in total | Thrust | Torque | Time on the GPU |
+| ---: | ---: | ---: | ---: | --- |
+| 64 | 446,000 | 0.125 | 0.0309 | 3 turns in 14 s |
+| 128 | 1,742,000 | 0.133 | 0.0292 | 3 turns in 82 s |
+| 192 | 4,735,000 | 0.135 | 0.0289 | 2 turns in 314 s |
+| 256 | 9,483,000 | 0.135 | 0.0286 | 1.5 turns in 469 s |
+| Measured | | 0.146 and 0.150 | 0.0280 and 0.0285 | |
+
+The measured values are those of two experiments in Table 3 of
+[this paper](https://arxiv.org/pdf/2104.13363).
+
+- The torque comes within about 2% of both experiments. The thrust stays 7% to 10% too low on
+  the finest grid.
+- The thrust includes the hub, and the wall law treats the whole layer as turbulent. Together
+  friction takes 0.006 from the thrust. The computation in the paper finds 0.0005 for the
+  friction of the blades.
+- Thrust and torque at 128 cubes for other advance ratios: 0.266 and 0.0482 at 0.5, 0.186 and
+  0.0369 at 0.7, 0.022 and 0.0125 at 1.1.
+
 ## Limits
 
-- Bodies do not move, and there is no free surface.
+- Bodies keep still or all turn together about one axis along the stream. There is no
+  free surface.
 - The ends of boxes conserve the volume of the fluid exactly but not its momentum.
 - Boxes next to each other need two cubes between them. No box may have more than
   1000 cubes along an axis.

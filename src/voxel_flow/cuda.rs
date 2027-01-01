@@ -107,6 +107,7 @@ fn walls(body: &Body) -> Vec<FlowWall> {
             normal: w.normal,
             area: w.area,
             reach: w.reach,
+            moves: w.moves,
         };
         for (k, points) in w.points.iter().enumerate() {
             for (d, points) in points.iter().enumerate() {
@@ -168,6 +169,7 @@ impl Device {
                 low: f.patch.low,
                 high: f.patch.high,
                 spacing: f.patch.h,
+                turn: [f.turn, f.arm[0], f.arm[1]],
                 open: f.open.each_ref().map(Vec::as_slice),
                 give: f.give.each_ref().map(Vec::as_slice),
                 light: f.light.each_ref().map(Vec::as_slice),

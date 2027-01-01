@@ -26,14 +26,19 @@ impl Fields {
     pub(super) fn set_flows(&mut self) {
         let s = self.patch.shape;
         for d in 0..3 {
+            let mut flow = std::mem::take(&mut self.flow[d]);
             let (u, open) = (&self.u[d], &self.open[d]);
-            for_each_row_of(&mut self.flow[d], s.plane(), |k, plane| {
-                let at = k * s.plane();
-                let n = plane.len();
-                for ((v, u), a) in plane.iter_mut().zip(&u[at..at + n]).zip(&open[at..at + n]) {
-                    *v = u * a;
+            for_each_row_of(&mut flow, s.plane(), |k, plane| {
+                for (j, row) in plane.chunks_mut(s.m[0]).enumerate() {
+                    let at = k * s.plane() + j * s.m[0];
+                    let n = row.len();
+                    let solid = self.solid(d, j, k);
+                    for ((v, u), a) in row.iter_mut().zip(&u[at..at + n]).zip(&open[at..at + n]) {
+                        *v = (u - solid) * a;
+                    }
                 }
             });
+            self.flow[d] = flow;
         }
     }
 
@@ -142,6 +147,9 @@ impl Fields {
                     f.move_along(d, q, gain);
                     f.move_across(d, (d + 1) % 3, q, gain);
                     f.move_across(d, (d + 2) % 3, q, gain);
+                    if f.turn != 0. && d > 0 {
+                        f.turn_row(d, q, gain);
+                    }
                     let (u, old) = (&f.u[d][q..][..n], &f.old[d][q..][..n]);
                     let (light, give) = (&f.light[d][q..][..n], &f.give[d][q..][..n]);
                     let (low, high) = (&f.p[q - s.stride[d]..][..n], &f.p[q..][..n]);
@@ -164,6 +172,29 @@ impl Fields {
         }
         // The values around the box follow with the next exchange.
         std::mem::swap(&mut self.u, &mut self.next);
+    }
+
+    /// Change of the directions of Y and Z in the turning grid, from the other
+    /// of both speeds in the open faces around.
+    fn turn_row(&self, d: usize, q: usize, gain: &mut [f64]) {
+        let s = self.patch.shape;
+        let e = 3 - d;
+        let (u, open) = (&self.u[e], &self.open[e]);
+        let (back, ahead) = (s.stride[d], s.stride[e]);
+        let rate = if d == 1 { self.turn } else { -self.turn } * self.patch.h;
+        for (i, gain) in gain.iter_mut().enumerate() {
+            let q = q + i;
+            let (mut sum, mut all) = (0., 0.);
+            for q in [q - back, q, q - back + ahead, q + ahead] {
+                sum += u[q] * open[q];
+                all += open[q];
+            }
+            // The mass of the face cancels here.
+            let light = self.light[d][q];
+            if all > 0. && light > 0. {
+                *gain += rate * sum / (all * light);
+            }
+        }
     }
 
     /// Momentum that enters the fluid of each face of a row from both faces

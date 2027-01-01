@@ -71,7 +71,7 @@ struct Joint {
 struct Wall {
     int face[2][3][8];
     double weight[2][3][8];
-    double normal[3], area, reach;
+    double normal[3], area, reach, moves[2][3];
 };
 
 // A value beyond a wall of the tank: scale * speed[from] + add.
@@ -83,7 +83,7 @@ struct Copy {
 struct Level {
     Box s;
     int parent, low[3], high[3];
-    double h;
+    double h, turn, arm[2];
     double *u[3], *old[3], *next[3], *open[3], *give[3], *light[3], *c[3];
     double *p, *nu, *phi, *r, *d, *q;
     int joints, joint_end[3], ghosts[3], copies, walls, hidden[3], slowed[3], pushes;
@@ -99,6 +99,17 @@ struct Level {
     double* slowed_part[3];
     int* push;
     double* pushed;
+
+    // Speed of the turning grid at the faces of an axis, for the places along
+    // Y and Z in the fields.
+    __device__ double solid(int d, int y, int z) const {
+        if (d == 0 || turn == 0) return 0.0;
+        return d == 1 ? -turn * (arm[1] + z * h) : turn * (arm[0] + y * h);
+    }
+    __device__ double solid(int d, int q) const {
+        if (d == 0 || turn == 0) return 0.0;
+        return solid(d, q / s.m[0] % s.m[1], q / s.stride[2]);
+    }
 };
 
 __device__ double third(double flow, double l2, double l1, double r1, double r2) {
@@ -154,7 +165,9 @@ struct Rate {
         double sum = 6.0 * a.nu[q] / a.h;
         for (int d = 0; d < 3; ++d) {
             const int t = a.s.stride[d];
-            sum += fmax(fabs(a.u[d][q] * a.open[d][q]), fabs(a.u[d][q + t] * a.open[d][q + t]));
+            const double w = a.solid(d, q);
+            sum += fmax(fabs((a.u[d][q] - w) * a.open[d][q]),
+                        fabs((a.u[d][q + t] - w) * a.open[d][q + t]));
         }
         // A speed that is not a number must not get lost in the maximum.
         return isnan(sum) ? CUDART_INF : sum / a.h;
@@ -174,8 +187,8 @@ struct Friction {
                 double sum = 0;
                 for (int t = 0; t < 8; ++t)
                     if (w.weight[k][d][t] != 0) sum += w.weight[k][d][t] * a.u[d][w.face[k][d][t]];
-                slide[k][d] = sum;
-                through += sum * w.normal[d];
+                slide[k][d] = sum - w.moves[k][d];
+                through += slide[k][d] * w.normal[d];
             }
             for (int d = 0; d < 3; ++d) slide[k][d] -= through * w.normal[d];
         }
@@ -212,7 +225,9 @@ struct Advance {
     Level a;
     int d;
     double dt, start, moved;
-    __device__ double flow(int e, int q) const { return a.u[e][q] * a.open[e][q]; }
+    __device__ double flow(int e, int q, double w) const {
+        return (a.u[e][q] - w) * a.open[e][q];
+    }
     __device__ void operator()(int i) const {
         const int q = a.s.face(d, i), back = a.s.stride[d];
         const double* u = a.u[d] + q;
@@ -222,20 +237,23 @@ struct Advance {
             return;
         }
         const double* open = a.open[d] + q;
+        const int y = q / a.s.m[0] % a.s.m[1], z = q / a.s.stride[2];
         double gain = 0;
         for (int e = 0; e < 3; ++e) {
             const int t = a.s.stride[e];
+            const double w0 = a.solid(e, y, z);
             double low, high, pull_low, pull_high;
             if (e == d) {
-                const double middle = flow(d, q);
-                low = 0.5 * (flow(d, q - t) + middle);
-                high = 0.5 * (middle + flow(d, q + t));
+                const double middle = flow(d, q, w0);
+                low = 0.5 * (flow(d, q - t, w0) + middle);
+                high = 0.5 * (middle + flow(d, q + t, w0));
                 pull_low = 2.0 * both(open[-t], open[0]) * a.nu[q - t] * (u[0] - u[-t]);
                 pull_high = 2.0 * both(open[0], open[t]) * a.nu[q] * (u[t] - u[0]);
             } else {
                 const double *w = a.u[e] + q, *side = a.open[e] + q, *nu = a.nu + q;
-                low = 0.5 * (flow(e, q - back) + flow(e, q));
-                high = 0.5 * (flow(e, q - back + t) + flow(e, q + t));
+                const double w1 = a.solid(e, y - (d == 1), z - (d == 2));
+                low = 0.5 * (flow(e, q - back, w1) + flow(e, q, w0));
+                high = 0.5 * (flow(e, q - back + t, w1) + flow(e, q + t, w0));
                 const double middle = nu[-back] + nu[0];
                 const double nu_low = 0.25 * (nu[-back - t] + nu[-t] + middle);
                 const double nu_high = 0.25 * (nu[t - back] + nu[t] + middle);
@@ -248,8 +266,20 @@ struct Advance {
             gain -= high * (third(high, u[-t], u[0], u[t], u[2 * t]) - u[0]);
             gain += (pull_high - pull_low) / a.h;
         }
+        // Change of the directions of Y and Z in the turning grid, from the
+        // other speed in the open faces around.
+        double turned = 0;
+        if (a.turn != 0 && d > 0) {
+            const int e = 3 - d, t = a.s.stride[e];
+            double sum = 0, all = 0;
+            for (int p : {q - back, q, q - back + t, q + t}) {
+                sum += a.u[e][p] * a.open[e][p];
+                all += a.open[e][p];
+            }
+            if (all > 0) turned = (d == 1 ? a.turn : -a.turn) * a.h * sum / all;
+        }
         const double push = give * (a.p[q - back] - a.p[q]);
-        const double now = u[0] + dt / a.h * (a.light[d][q] * gain + push);
+        const double now = u[0] + dt / a.h * (a.light[d][q] * gain + turned + push);
         a.next[d][q] = start * a.old[d][q] + moved * now;
     }
 };
@@ -292,11 +322,11 @@ struct Restrict {
         const int q = a.s.at(2 * x, 2 * y, 2 * z);
         const int s = a.s.stride[(d + 1) % 3], t = a.s.stride[(d + 2) % 3];
         const double *u = a.u[d] + q, *open = a.open[d] + q;
-        const double sum =
-            u[0] * open[0] + u[s] * open[s] + u[t] * open[t] + u[s + t] * open[s + t];
+        double sum = 0;
+        for (int p : {0, s, t, s + t}) sum += (u[p] - a.solid(d, q + p)) * open[p];
         const int to = outer.s.at(a.low[0] + x, a.low[1] + y, a.low[2] + z);
         const double whole = outer.open[d][to];
-        outer.u[d][to] = whole > 0 ? 0.25 * sum / whole : 0.0;
+        outer.u[d][to] = whole > 0 ? outer.solid(d, to) + 0.25 * sum / whole : 0.0;
     }
     __host__ int count() const {
         int all = 1;
@@ -385,7 +415,8 @@ struct NetFlow {
         double sum = 0;
         for (int d = 0; d < 3; ++d) {
             const int t = a.s.stride[d];
-            sum += a.u[d][q] * a.open[d][q] - a.u[d][q + t] * a.open[d][q + t];
+            const double w = a.solid(d, q);
+            sum += (a.u[d][q] - w) * a.open[d][q] - (a.u[d][q + t] - w) * a.open[d][q + t];
         }
         a.r[q] = a.h * a.h * sum;
         a.phi[q] = 0;
@@ -879,13 +910,16 @@ extern "C" int rheon_flow_create(int levels, FlowOwner** out) {
 // Integers are the cells, the parent, and the low and high ends in it. Fields
 // are openings, give, light, speeds and conductances by axis, then pressure.
 extern "C" int rheon_flow_level(FlowOwner* owner, const int* integers, double h,
-                                const double* const* fields) {
+                                const double* turn, const double* const* fields) {
     DeviceScope scope(0);
     if (scope.status) return scope.status;
     flow::Level a{};
     a.s.set(integers);
     a.parent = integers[3];
     a.h = h;
+    a.turn = turn[0];
+    a.arm[0] = turn[1];
+    a.arm[1] = turn[2];
     const size_t size = a.s.values();
     for (int d = 0; d < 3; ++d) {
         a.low[d] = integers[4 + d];

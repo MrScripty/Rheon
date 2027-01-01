@@ -31,6 +31,8 @@ pub(super) struct Wall {
     pub points: [[Vec<(usize, f64)>; 3]; 2],
     /// Faces that take up the friction, with their parts.
     pub takes: [[(usize, f64); 2]; 3],
+    /// Speeds that the turning body would have at both points.
+    pub moves: [[f64; 3]; 2],
 }
 
 /// What the pressure of a cell pushes on, as parts of a full side.
@@ -382,7 +384,15 @@ fn collect_walls(f: &Fields, region: &Region, covered: &[&Patch]) -> (Vec<Wall>,
             c[d] = (c[d] + step).clamp(0, n[d] as isize - 1);
         }
         let q = s.at(c);
+        let moves = [REACH, 2. * REACH].map(|reach| {
+            let [y, z] = [1, 2].map(|e| {
+                let first = p.origin[e] + p.h * (0.5 - PAD as f64);
+                f.arm[e - 1] + center[e] + reach * p.h * normal[e] - first
+            });
+            [0., -f.turn * z, f.turn * y]
+        });
         walls.push(Wall {
+            moves,
             body: bodies.get(&cell).copied().unwrap_or(0),
             area: sum.size,
             normal,
@@ -463,9 +473,10 @@ fn stencil(f: &Fields, d: usize, x: [f64; 3]) -> Vec<(usize, f64)> {
 
 impl Wall {
     fn friction(&self, f: &Fields, nu: f64) -> [f64; 3] {
-        let [near, far] = self.points.each_ref().map(|points| {
-            let speed = |d: usize| points[d].iter().map(|&(q, w)| w * f.u[d][q]).sum();
-            let u: [f64; 3] = std::array::from_fn(speed);
+        let [near, far] = [0, 1].map(|k| {
+            let points = &self.points[k];
+            let speed = |d: usize| points[d].iter().map(|&(q, w)| w * f.u[d][q]).sum::<f64>();
+            let u: [f64; 3] = std::array::from_fn(|d| speed(d) - self.moves[k][d]);
             let through = dot(u, self.normal);
             std::array::from_fn(|d| u[d] - through * self.normal[d])
         });
