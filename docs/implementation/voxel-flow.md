@@ -290,12 +290,54 @@ The last two columns are read from Figure 9 of
 - The waves are 2.0 chords long, as measured and as linear theory gives.
 - From the first trough to the first crest the surface rises 25% less than measured and 15%
   less than in the computation of the paper. Later waves are 20% to 35% lower than measured.
-  Finer cubes do not change this, so the cause is not the grid. It is not known yet.
+  Finer cubes do not change this, so the cause is not the grid.
+- Wall friction is a part of the cause. The wall law treats the whole layer as turbulent,
+  although at this Reynolds number of 145,000 some of it is probably laminar. Without
+  viscosity the lift is 11% higher, and the heights are -0.053, 0.027, -0.029, 0.035 and
+  -0.029. That is close to the computation of the paper.
+- The making of waves itself is right. A section at 0°, 1.5 chords deep at a Froude number
+  of 0.816, leaves waves of 0.022 to 0.027 chords, and linear theory gives 0.027. Their
+  length is 4.2 chords in both.
 - All crests and troughs lie 0.9 chords closer to the nose than in the figure, although the
   paper puts the origin at the nose. Its picture of the grid shows the first crest where it
   is here. The table therefore compares heights only.
 
 The coarser case has 94,000 cubes and takes 27 s on the GPU and 16 minutes on four cores.
+
+### A ship
+
+The [example](../../examples/voxel_flow_ship.rs) repeats the [ship of the older
+solver](voxel-ship.md), where the hull and the measurements are described. Nested boxes
+surround half of the hull. The largest cubes are an eighth of its length.
+
+```sh
+cargo run --release --features parallel,cuda --example voxel_flow_ship -- 256 0.316 10 cuda
+```
+
+Drag divided by dynamic pressure and the wetted surface at rest, times 1000, as a mean over
+the last period of the waves that the start leaves:
+
+| Froude number | Cubes per length | Total | Friction | Pressure | Cubes | Time on the GPU |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.316 | 64 | 4.36 | 2.78 | 1.58 | 35,000 | 14 s |
+| | 128 | 4.90 | 3.09 | 1.80 | 84,000 | 65 s |
+| | 256 | 4.71 | 3.20 | 1.51 | 281,000 | 171 s |
+| | 512 | 4.62 | 3.12 | 1.50 | 1,836,000 | 12 minutes |
+| | Fitted grid | 4.81 | 3.16 | 1.65 | | |
+| | Measured | 4.80 | | | | |
+| 0.25 | 128 | 4.26 | 3.23 | 1.03 | 84,000 | 46 s |
+| | 256 | 4.13 | 3.37 | 0.76 | 281,000 | 162 s |
+| | Measured | 4.20 | | | | |
+
+The hull travels 10 lengths, and 7.5 with 512 cubes.
+
+- With 256 cubes the total is 2% below the measurement at both speeds.
+- With 512 cubes it is 4% below. The friction is then within 1.5% of the solution on a
+  fitted grid, but the pressure drag is 9% too low. So the good totals with fewer cubes
+  owe something to chance. The cause is not known yet.
+- The boxes are smaller with finer cubes, so the cubes at a given distance from the hull are
+  not always finer. This may hide a part of the change with resolution.
+- The older solver took 1.7 hours for 120 voxels per length.
 
 ## Limits
 
