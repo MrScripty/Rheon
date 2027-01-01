@@ -36,6 +36,9 @@ pub(super) struct Fields {
     pub next: [Vec<f64>; 3],
     /// Volume flow per area of a full side.
     pub flow: [Vec<f64>; 3],
+    /// The same through the parts that moving bodies cover. Empty without
+    /// such bodies.
+    pub carry: [Vec<f64>; 3],
     /// Pressure over density.
     pub p: Vec<f64>,
     /// Kinematic viscosity with that of the eddies.
@@ -65,6 +68,7 @@ impl Fields {
             old: zero(),
             next: zero(),
             flow: zero(),
+            carry: std::array::from_fn(|_| Vec::new()),
             p: vec![0.; len],
             nu: vec![0.; len],
             cut: false,
@@ -129,13 +133,15 @@ impl Fields {
                         let faces = cells.map(|q| if high { q + s.stride[d] } else { q });
                         let each = faces.map(|q| self.open[d][q] * self.give[d][q]);
                         let ease: f64 = each.iter().sum();
-                        if ease > 0. {
+                        // A moving body may open closed sides later.
+                        let may_open = !self.carry[d].is_empty();
+                        if ease > 0. || may_open {
                             joints.push(Joint {
                                 outer: parent.cell(c),
                                 cells,
                                 faces,
                                 inward: if high { -1. } else { 1. },
-                                share: each.map(|v| v / ease),
+                                share: each.map(|v| if ease > 0. { v / ease } else { 0.25 }),
                                 ease,
                                 axis: d,
                             });
@@ -350,6 +356,14 @@ impl Fields {
 
     /// Openings beyond the walls of the tank.
     pub fn mirror_open(&mut self) {
+        let mut open = std::mem::take(&mut self.open);
+        self.mirrored(|d, to, from| open[d][to] = open[d][from]);
+        self.open = open;
+    }
+
+    /// Visit the axis and the place of each face beyond the walls of the tank,
+    /// with the face that it mirrors. Later ones may mirror earlier ones.
+    pub fn mirrored(&self, mut put: impl FnMut(usize, usize, usize)) {
         let s = self.patch.shape;
         for e in 0..3 {
             let (a, b) = ((e + 1) % 3, (e + 2) % 3);
@@ -372,7 +386,7 @@ impl Fields {
                                     (_, true) => (n + 1 + i, (n - 1 - i).max(0)),
                                     (_, false) => (n + i, (n - 1 - i).max(0)),
                                 };
-                                self.open[d][at(to)] = self.open[d][at(from)];
+                                put(d, at(to), at(from));
                             }
                         }
                     }

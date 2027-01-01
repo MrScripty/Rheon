@@ -5,11 +5,12 @@ use super::{
     fields::Fields,
     grid::{End, PAD},
     mixture::Water,
+    moving::{Moving, Region},
     surface::{Edge, Near, Surface},
 };
 use rheon_cuda::{
     FlowAround, FlowAxis, FlowCopy, FlowDevice, FlowEdge, FlowJoint, FlowLevel, FlowParameters,
-    FlowReport, FlowWall, FlowWater,
+    FlowPlace, FlowReport, FlowRoom, FlowShape, FlowWall, FlowWater,
 };
 use std::collections::BTreeMap;
 
@@ -199,7 +200,129 @@ impl Wet {
     }
 }
 
+fn parameters(set: &FlowSettings, longest: f64) -> FlowParameters {
+    FlowParameters {
+        speed: set.speed_m_s,
+        viscosity: set.kinematic_viscosity_m2_s,
+        eddy_constant: set.eddy_constant,
+        courant: set.courant,
+        tolerance: set.tolerance,
+        longest,
+    }
+}
+
+/// First cell and cells per axis, or nothing.
+fn range(region: Option<Region>) -> [i32; 6] {
+    region.map_or([0; 6], |r| {
+        let [x, y, z] = r.map(|[a, b]| [a as i32, (b - a) as i32]);
+        [x[0], y[0], z[0], x[1], y[1], z[1]]
+    })
+}
+
+/// Faces beyond the walls of the tank, each with one inside that it mirrors.
+fn mirrors(f: &Fields) -> Vec<[i32; 3]> {
+    let mut all: [BTreeMap<usize, usize>; 3] = Default::default();
+    f.mirrored(|d, to, from| {
+        let from = all[d].get(&from).copied().unwrap_or(from);
+        all[d].insert(to, from);
+    });
+    let each = all.into_iter().enumerate();
+    each.flat_map(|(d, all)| {
+        all.into_iter()
+            .map(move |(to, from)| [d as i32, index(to), index(from)])
+    })
+    .collect()
+}
+
 impl Device {
+    /// Let the bodies move. The fields on the device must not hold them yet.
+    pub fn add_moving(
+        &mut self,
+        moving: &mut Moving,
+        levels: &[Fields],
+    ) -> Result<(), rheon_cuda::Error> {
+        let shapes = moving.movers.iter().map(|m| FlowShape {
+            counts: m.shape.n,
+            low: m.shape.low,
+            spacing: m.shape.h,
+            values: &m.shape.values,
+        });
+        let shapes: Vec<_> = shapes.collect();
+        let lists = levels.iter().enumerate().map(|(l, f)| {
+            let under = levels.iter().skip(l + 1).filter(|g| g.patch.parent == l);
+            let under = under.map(|g| {
+                let [a, b, c] = g.patch.low.map(|v| v as i32);
+                let [x, y, z] = g.patch.high.map(|v| v as i32);
+                [a, b, c, x, y, z]
+            });
+            let bodies = 0..moving.movers.len();
+            let cells = bodies.map(|b| index(moving.room(b, f)));
+            (mirrors(f), under.collect(), cells.collect())
+        });
+        let lists: Vec<(Vec<_>, Vec<_>, Vec<_>)> = lists.collect();
+        let rooms =
+            levels
+                .iter()
+                .zip(&lists)
+                .enumerate()
+                .map(|(l, (f, (mirror, under, cells)))| {
+                    let end = |e: End| {
+                        [
+                            e == End::Slip,
+                            matches!(e, End::Slip | End::Inlet),
+                            e == End::Parent,
+                        ]
+                    };
+                    FlowRoom {
+                        origin: f.patch.origin,
+                        ends: f.patch.ends.map(|e| e.map(end)),
+                        mirror,
+                        under,
+                        cells,
+                        volume: moving.volumes(l),
+                    }
+                });
+        let rooms: Vec<_> = rooms.collect();
+        self.0.add_movers(&shapes, &rooms)?;
+        self.place(moving, levels, 0., 1.)
+    }
+
+    /// Place the bodies for a step, a part of its longest time, and move them
+    /// to its end.
+    pub fn place(
+        &mut self,
+        moving: &mut Moving,
+        levels: &[Fields],
+        dt: f64,
+        part: f64,
+    ) -> Result<(), rheon_cuda::Error> {
+        let parts = moving.walk(levels, dt, part);
+        let ranges: Vec<_> = parts
+            .into_iter()
+            .flat_map(|(dirty, all)| std::iter::once(dirty).chain(all).map(range))
+            .collect();
+        let bodies = moving.movers.iter().zip(moving.poses());
+        let bodies: Vec<_> = bodies
+            .map(|(m, pose)| FlowPlace {
+                turn: pose.turn,
+                place: pose.place_m,
+                velocity: m.motion.velocity_m_s,
+                spin: m.motion.spin_rad_s,
+            })
+            .collect();
+        self.0.place(&bodies, &ranges)
+    }
+
+    /// Find the length of a step with moving bodies.
+    pub fn start(&mut self, set: &FlowSettings, longest: f64) -> Result<f64, rheon_cuda::Error> {
+        self.0.start(parameters(set, longest))
+    }
+
+    /// Loads on the moving bodies in the last step, over the density.
+    pub fn loads(&self) -> &[[[f64; 3]; 4]] {
+        &self.0.loads
+    }
+
     pub fn new(flow: &VoxelFlow) -> Result<Self, rheon_cuda::Error> {
         struct Lists {
             viscosity: Vec<f64>,
@@ -271,14 +394,7 @@ impl Device {
         levels: &mut [Fields],
         bodies: &[Body],
     ) -> (FlowReport, Result<Vec<Friction>, rheon_cuda::Error>) {
-        let (report, done) = self.0.step(FlowParameters {
-            speed: set.speed_m_s,
-            viscosity: set.kinematic_viscosity_m2_s,
-            eddy_constant: set.eddy_constant,
-            courant: set.courant,
-            tolerance: set.tolerance,
-            longest,
-        });
+        let (report, done) = self.0.step(parameters(set, longest));
         if let Err(e) = done {
             return (report, Err(e));
         }

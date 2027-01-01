@@ -122,6 +122,18 @@ struct Level {
     int* cover[3];
     Edge* edge;
 
+    // Only with moving bodies: openings and inverse masses without them, flow
+    // through the covered parts, mean pressure of a step, faces beyond walls
+    // with the ones they mirror, and the cells under finer boxes.
+    bool moving, slip[3][2], shut[3][2];
+    double origin[3];
+    double *base_open[3], *base_light[3], *carry[3], *mean;
+    int mirrors, unders, *mirror, *under;
+    // The same with water: room without the bodies, fractions at the start of
+    // a step, and where closed cells take their water from.
+    double *volume, *first;
+    unsigned char* source;
+
     // Speed of the turning grid at the faces of an axis, for the places along
     // Y and Z in the fields.
     __device__ double solid(int d, int y, int z) const {
@@ -197,6 +209,37 @@ struct Rate {
     __device__ static double join(double x, double y) { return fmax(x, y); }
 };
 
+// Stress over density at a smooth wall, from Spalding's law.
+__device__ double spalding(double speed, double distance, double nu) {
+    const double k = 0.41, b = 5.2, product = speed * distance / nu;
+    if (product < 1e-6) return speed * nu / distance;
+    double up = fmin(sqrt(product), log(fmax(product, 1.0)) / k + b);
+    const double small = exp(-k * b);
+    for (int n = 0; n < 40; ++n) {
+        const double x = k * up, rest = exp(x) - 1.0 - x - 0.5 * x * x;
+        const double y = up + small * (rest - x * x * x / 6.0);
+        const double step = (up * y - product) / (y + up * (1.0 + small * k * rest));
+        up -= step;
+        if (fabs(step) < 1e-12 * up) break;
+    }
+    return (speed / up) * (speed / up);
+}
+// Force on the fluid from its speeds along the wall at two distances.
+__device__ void wall_force(const double slide[2][3], double nu, double reach, double area,
+                           double* out) {
+    const double* near = slide[0];
+    const double speed = sqrt(near[0] * near[0] + near[1] * near[1] + near[2] * near[2]);
+    double stress = 0, smooth = 0;
+    if (speed > 0 && nu > 0) {
+        stress = spalding(speed, reach, nu);
+        const double units = reach * sqrt(stress) / nu / 10.0;
+        smooth = exp(-units * units) * nu / reach;
+        stress /= speed;
+    }
+    for (int d = 0; d < 3; ++d)
+        out[d] = -area * (near[d] * stress + smooth * (near[d] - 0.5 * slide[1][d]));
+}
+
 struct Friction {
     Level a;
     double water;
@@ -216,32 +259,7 @@ struct Friction {
             }
             for (int d = 0; d < 3; ++d) slide[k][d] -= through * w.normal[d];
         }
-        const double* near = slide[0];
-        const double speed = sqrt(near[0] * near[0] + near[1] * near[1] + near[2] * near[2]);
-        double stress = 0, smooth = 0;
-        if (speed > 0 && nu > 0) {
-            stress = spalding(speed, w.reach, nu);
-            const double units = w.reach * sqrt(stress) / nu / 10.0;
-            smooth = exp(-units * units) * nu / w.reach;
-            stress /= speed;
-        }
-        for (int d = 0; d < 3; ++d)
-            a.force[3 * i + d] =
-                -density * w.area * (near[d] * stress + smooth * (near[d] - 0.5 * slide[1][d]));
-    }
-    __device__ double spalding(double speed, double distance, double nu) const {
-        const double k = 0.41, b = 5.2, product = speed * distance / nu;
-        if (product < 1e-6) return speed * nu / distance;
-        double up = fmin(sqrt(product), log(fmax(product, 1.0)) / k + b);
-        const double small = exp(-k * b);
-        for (int n = 0; n < 40; ++n) {
-            const double x = k * up, rest = exp(x) - 1.0 - x - 0.5 * x * x;
-            const double y = up + small * (rest - x * x * x / 6.0);
-            const double step = (up * y - product) / (y + up * (1.0 + small * k * rest));
-            up -= step;
-            if (fabs(step) < 1e-12 * up) break;
-        }
-        return (speed / up) * (speed / up);
+        wall_force(slide, nu, w.reach, density * w.area, a.force + 3 * i);
     }
 };
 
@@ -332,8 +350,9 @@ struct Slow {
         for (int k = a.slowed_end[d][i]; k < a.slowed_end[d][i + 1]; ++k)
             sum += a.slowed_part[d][k] * a.force[3 * a.slowed_wall[d][k] + d];
         const int q = a.slowed_face[d][i];
-        // The parts hold for the density of water.
-        if (a.surface) sum *= a.light[d][q] / a.water_light[d][q];
+        // The parts hold for the density of water and without moving bodies.
+        const double* whole = a.moving ? a.base_light[d] : a.surface ? a.water_light[d] : nullptr;
+        if (whole) sum *= a.light[d][q] / whole[q];
         a.u[d][q] += dt * sum;
     }
 };
@@ -439,12 +458,18 @@ struct NetFlow {
     Level a;
     __device__ void operator()(int i) const {
         const int q = a.s.cell(i);
-        double sum = 0;
+        double sum = 0, carried = 0, open = 0;
         for (int d = 0; d < 3; ++d) {
             const int t = a.s.stride[d];
             const double w = a.solid(d, q);
             sum += (a.u[d][q] - w) * a.open[d][q] - (a.u[d][q + t] - w) * a.open[d][q + t];
+            if (a.moving) {
+                carried += a.carry[d][q] - a.carry[d][q + t];
+                open += a.open[d][q] + a.open[d][q + t];
+            }
         }
+        // Bodies that overlap may leave a flow in a closed cell.
+        if (a.moving) sum = open > 0 ? sum + carried : 0.0;
         a.r[q] = a.h * a.h * sum;
         a.phi[q] = 0;
     }
@@ -679,6 +704,8 @@ struct Largest {
 
 #include "flow_surface.cuh"
 
+#include "flow_moving.cuh"
+
 constexpr float steps[2] = {0.5695f, 1.733f};
 constexpr double stages[3][2] = {{0.0, 1.0}, {0.75, 0.25}, {1.0 / 3.0, 2.0 / 3.0}};
 constexpr int most = 200;
@@ -692,6 +719,20 @@ struct Owner {
     size_t partials = 0;
     int code = 0;
     bool odd = false, closed = false;
+    std::vector<Mover> movers;
+    // For each box: the changed part, then the part and the friction of the
+    // walls of each moving body.
+    struct Place {
+        Range dirty;
+        std::vector<Range> parts;
+        std::vector<double*> force;
+        std::vector<size_t> room;
+        bool known = false; // whether all closed cells have their sources
+    };
+    std::vector<Place> places;
+    Twelve* loads = nullptr;
+    size_t load_room = 0;
+    std::vector<double> drag; // as the loads
 
     ~Owner() {
         for (void* p : memory) cudaFree(p);
@@ -761,6 +802,10 @@ struct Owner {
         for (Level& a : levels) {
             each(AroundBox{a, levels[a.parent]}, a.arounds);
             for (int k = 0; k < 3; ++k) each(Cover{a, k}, a.covers[k]);
+            if (!places.empty()) {
+                const Range r = inside(a, places[&a - levels.data()].dirty, 4);
+                for (int k = 1; k <= 3; ++k) each(CoverNear{a, r, k}, r.count());
+            }
             each(Beyond{a}, a.edges);
             const Planes f{a};
             each(f, f.count());
@@ -777,6 +822,11 @@ struct Owner {
             }
             each(Rejoin{a}, a.joints);
         }
+        coarsen();
+    }
+
+    // Coefficients of the coarser grids from those of the boxes.
+    void coarsen() {
         const auto merge = [&](const Stage& fine, const Stage& coarse, const Level* box) {
             for (int d = 0; d < 3; ++d) {
                 Merge f{fine, coarse, d, {}, {}};
@@ -795,6 +845,161 @@ struct Owner {
         for (Stage& k : chain) each(Invert{k}, k.s.cells());
     }
 
+    // Put the moving bodies into the boxes.
+    void place() {
+        for (size_t l = levels.size(); l-- > 0;) {
+            Level& a = levels[l];
+            const Place& at = places[l];
+            if (at.dirty.count()) {
+                const Range wide = at.dirty.wider(0, 1);
+                for (int d = 0; d < 3; ++d) each(Uncover{a, d, wide}, wide.count());
+                for (size_t b = 0; b < movers.size(); ++b) {
+                    if (!at.parts[b].count()) continue;
+                    const Range r = at.parts[b].wider(0, 1);
+                    for (int d = 0; d < 3; ++d) each(CoverFaces{a, movers[b], d, r}, r.count());
+                }
+                for (size_t k = l + 1; k < levels.size(); ++k) {
+                    const Level& f = levels[k];
+                    if (f.parent != int(l)) continue;
+                    for (int d = 0; d < 3; ++d) {
+                        int to[3];
+                        for (int e = 0; e < 3; ++e) to[e] = f.high[e] + (e == d);
+                        const Range r = wide.within(f.low, to);
+                        each(RestrictCover{f, a, d, r}, r.count());
+                    }
+                }
+                each(CloseJoints{a}, a.joints);
+                each(MirrorOpen{a}, a.mirrors);
+                for (int d = 0; d < 3; ++d) {
+                    const Range r = near(a, at.dirty, d);
+                    each(WeighFaces{whole(a), d, r}, r.count());
+                }
+                if (a.surface) make_room(l);
+            }
+            for (int d = 0; d < 3; ++d) each(Extend{a, d}, a.hidden[d]);
+            extend(a, at);
+        }
+        for (size_t l = 0; l < levels.size(); ++l) {
+            for (int d = 0; d < 3; ++d)
+                each(Reconduct{whole(levels[l]), chain[l], d}, levels[l].s.faces(d));
+            each(Rejoin{levels[l]}, levels[l].joints);
+        }
+        if (levels[0].surface) {
+            exchange_water();
+            load_water();
+        } else {
+            coarsen();
+        }
+    }
+    // A box with the factors for a fluid of the density of water.
+    static Level whole(Level a) {
+        for (int d = 0; a.surface && d < 3; ++d) {
+            a.give[d] = a.water_give[d];
+            a.light[d] = a.water_light[d];
+        }
+        return a;
+    }
+    // A part of a box and some cells around it, without those outside.
+    static Range inside(const Level& a, const Range& part, int more) {
+        const int from[3] = {0, 0, 0};
+        if (!part.count()) return Range{};
+        return part.wider(more, more).within(from, a.s.n);
+    }
+    // Room for the water next to the bodies, and the sources of closed cells.
+    void make_room(size_t l) {
+        Level& a = levels[l];
+        Place& at = places[l];
+        const Range r = inside(a, at.dirty, 1);
+        each(TakeVolume{a, r}, r.count());
+        for (size_t b = 0; b < movers.size(); ++b) {
+            const Range part = inside(a, at.parts[b], 0);
+            each(FillVolume{a, movers[b], part}, part.count());
+        }
+        each(FindRoom{a, r}, r.count());
+        for (size_t k = l + 1; k < levels.size(); ++k) {
+            const Level& f = levels[k];
+            if (f.parent != int(l)) continue;
+            const Range under = r.within(f.low, f.high);
+            each(RestrictRoom{f, a, under}, under.count());
+        }
+        const int first[3] = {0, 0, 0};
+        Range near = inside(a, at.dirty, 4);
+        if (!at.known)
+            for (int d = 0; d < 3; ++d) {
+                near.low[d] = first[d];
+                near.size[d] = a.s.n[d];
+            }
+        at.known = true;
+        for (int k = 0; k <= 3; ++k) each(FindHidden{a, near, k}, near.count());
+    }
+    // Faces whose mass or speed the bodies change.
+    static Range near(const Level& a, const Range& dirty, int d) {
+        const int from[3] = {0, 0, 0};
+        int to[3];
+        for (int e = 0; e < 3; ++e) to[e] = a.s.n[e] + (e == d);
+        return dirty.wider(1, 2).within(from, to);
+    }
+    void extend(const Level& a, const Place& at) {
+        if (!at.dirty.count()) return;
+        for (int d = 0; d < 3; ++d) {
+            const Range r = near(a, at.dirty, d);
+            each(ExtendNear{a, d, r}, r.count());
+        }
+    }
+    void skin_friction(double nu) {
+        for (size_t l = 0; l < places.size(); ++l)
+            for (size_t b = 0; b < movers.size(); ++b) {
+                const Range& r = places[l].parts[b];
+                each(SkinFriction{levels[l], movers[b], r, nu, places[l].force[b]}, r.count());
+            }
+    }
+    void skin_slow(size_t l, double dt) {
+        if (places.empty()) return;
+        Level& a = levels[l];
+        for (size_t b = 0; b < movers.size(); ++b) {
+            const Range& cells = places[l].parts[b];
+            for (int d = 0; d < 3; ++d) {
+                const int from[3] = {0, 0, 0};
+                int to[3];
+                for (int e = 0; e < 3; ++e) to[e] = a.s.n[e] + (e == d);
+                const Range r = cells.wider(0, 1).within(from, to);
+                each(SkinSlow{a, d, cells, r, dt, places[l].force[b]}, r.count());
+            }
+        }
+    }
+    // Twelve values for each moving body. Water adds the friction of the start.
+    int skin_loads(double* out) {
+        const bool water = levels[0].surface;
+        gather_skin(out, !water, true);
+        if (water)
+            for (size_t k = 0; k < drag.size(); ++k) out[k] += drag[k];
+        return code;
+    }
+    void gather_skin(double* out, bool rubbed, bool pressed) {
+        std::vector<Twelve> host;
+        for (size_t b = 0; b < movers.size(); ++b) {
+            std::fill(out + 12 * b, out + 12 * (b + 1), 0.0);
+            for (size_t l = 0; l < levels.size() && !code; ++l) {
+                const Range& r = places[l].parts[b];
+                const int count = r.count();
+                if (!count) continue;
+                const int parts = (count + block_size * batch - 1) / (block_size * batch);
+                gather_loads<<<parts, block_size, 0, stream>>>(
+                    SkinLoad{levels[l], movers[b], r, rubbed ? places[l].force[b] : nullptr,
+                             pressed},
+                    count, loads);
+                code = cudaGetLastError();
+                host.resize(parts);
+                if (!code)
+                    code = cudaMemcpyAsync(host.data(), loads, parts * sizeof(Twelve),
+                                           cudaMemcpyDeviceToHost, stream);
+                if (!code) code = cudaStreamSynchronize(stream);
+                for (const Twelve& part : host)
+                    for (int k = 0; k < 12; ++k) out[12 * b + k] += part.v[k];
+            }
+        }
+    }
+
     void exchange() {
         for (size_t l = levels.size(); l-- > 1;)
             for (int d = 0; d < 3; ++d) {
@@ -806,6 +1011,7 @@ struct Owner {
                 each(Surround{a, levels[a.parent], d}, a.ghosts[d]);
                 each(Extend{a, d}, a.hidden[d]);
             }
+            if (!places.empty()) extend(a, places[&a - levels.data()]);
             each(Outside{a}, a.copies);
         }
     }
@@ -905,9 +1111,10 @@ struct Owner {
         return iterations;
     }
 
-    // One step with water and air. Takes the same settings.
-    int step_water(const double* set, double* report) {
-        const double speed = set[0], nu = set[1];
+    // One step with water and air. Takes the same settings. Bodies move
+    // between its two parts.
+    int start_water(const double* set, double* report) {
+        const double nu = set[1];
         for (Level& a : levels) {
             each(Viscosity{a, 0.0, set[2]}, a.s.cells());
             each(MixViscosity{a, nu}, int(a.s.values()));
@@ -919,11 +1126,19 @@ struct Owner {
         for (Level& a : levels) {
             each(KeepFlow{a}, int(a.s.values()));
             each(Friction{a, nu}, a.walls);
+        }
+        skin_friction(nu);
+        if (!movers.empty()) {
+            drag.resize(12 * movers.size());
+            gather_skin(drag.data(), true, false);
+        }
+        for (Level& a : levels) {
             for (int d = 0; d < 3; ++d) each(Rub{a, d, dt}, a.s.faces(d));
             for (int d = 0; d < 3; ++d) {
                 std::swap(a.u[d], a.next[d]);
                 each(Slow{a, d, dt}, a.slowed[d]);
             }
+            skin_slow(&a - levels.data(), dt);
         }
         exchange();
         odd = !odd;
@@ -940,6 +1155,10 @@ struct Owner {
             for (Level& a : levels) {
                 std::swap(a.f, a.last);
                 each(Sweep{a, e, dt}, a.s.cells());
+                if (k == 2 && !places.empty()) {
+                    const Range r = inside(a, places[&a - levels.data()].dirty, 0);
+                    each(Settle{a, r, dt}, r.count());
+                }
             }
             exchange_water();
             for (Level& a : levels)
@@ -952,7 +1171,12 @@ struct Owner {
                 for (int d = 0; d < 3; ++d) std::swap(a.u[d], a.next[d]);
             exchange();
         }
-        load_water();
+        return code;
+    }
+    int finish_water(const double* set, double* report) {
+        const double speed = set[0], dt = report[0];
+        // Moving bodies have done this at their new places.
+        if (movers.empty()) load_water();
         for (Level& a : levels) {
             for (int d = 0; d < 3; ++d) each(PushWater{a, d, dt}, a.s.faces(d));
             each(PushWaterJoints{a, levels[a.parent], dt}, a.joints);
@@ -979,8 +1203,13 @@ struct Owner {
     // and the longest step. The report holds the step, the iterations, the
     // largest net flow and the rest of a pressure that did not converge.
     int step(const double* set, double* report) {
-        if (levels[0].surface) return step_water(set, report);
-        const double speed = set[0], nu = set[1];
+        if (int failed = start(set, report)) return failed;
+        return finish(set, report);
+    }
+    // Find the length of a step.
+    int start(const double* set, double* report) {
+        if (levels[0].surface) return start_water(set, report);
+        const double nu = set[1];
         for (Level& a : levels) {
             for (int d = 0; d < 3; ++d)
                 if (!code)
@@ -991,10 +1220,15 @@ struct Owner {
         const double fastest = over<Largest>([](const Level& a) { return Rate{a}; });
         const double dt = std::min(set[5], set[3] / fastest);
         report[0] = dt;
-        if (code || !(dt > 0)) return code ? code : -1;
+        return code || dt > 0 ? code : -1;
+    }
+    int finish(const double* set, double* report) {
+        if (levels[0].surface) return finish_water(set, report);
+        const double speed = set[0], nu = set[1], dt = report[0];
         for (int stage = 0; stage < 3; ++stage) {
             const double start = stages[stage][0], moved = stages[stage][1];
             for (Level& a : levels) each(Friction{a, nu}, a.walls);
+            skin_friction(nu);
             for (Level& a : levels) {
                 for (int d = 0; d < 3; ++d) each(Advance{a, d, dt, start, moved}, a.s.faces(d));
                 each(JoinPressure{a, levels[a.parent], moved * dt}, a.joints);
@@ -1004,14 +1238,22 @@ struct Owner {
                     std::swap(a.u[d], a.next[d]);
                     each(Slow{a, d, moved * dt}, a.slowed[d]);
                 }
+                skin_slow(&a - levels.data(), moved * dt);
             }
             exchange();
             const int iterations =
                 project(stage == 2 ? set[4] : 10.0 * set[4], speed, report[5]);
             if (iterations < 0 && !code) return -1;
             report[1 + stage] = iterations;
-            if (stage == 2)
+            if (!movers.empty()) {
+                const double part[3] = {1.0 / 6.0, 2.0 / 3.0, 1.0};
+                for (Level& a : levels) {
+                    each(AddStage{a, part[stage] / dt, stage == 0}, a.s.cells());
+                    if (stage == 2) each(TakeMean{a}, a.s.cells());
+                }
+            } else if (stage == 2) {
                 for (Level& a : levels) each(AddPressure{a, 1.0 / (moved * dt)}, a.s.cells());
+            }
         }
         for (size_t l = levels.size(); l-- > 1;) {
             const RestrictPressure f{levels[l], levels[levels[l].parent]};
@@ -1191,13 +1433,130 @@ extern "C" int rheon_flow_ready(FlowOwner* owner) {
     return flow_done(owner);
 }
 
-// Forces hold three values for each wall, box by box, and pressures one for
-// each cell of the load.
-extern "C" int rheon_flow_step(FlowOwner* owner, const double* settings, double* report,
-                               double* forces, double* pressures) {
+// Let bodies move through the boxes. Integers of each box are, for both ends
+// of each axis, whether it is a wall that lets the fluid slip, has given
+// speeds or touches the parent, then the numbers of its mirrored faces and of
+// the boxes inside of it. Each body has room for its walls in each box.
+extern "C" int rheon_flow_movers(FlowOwner* owner, int count, const int* sizes,
+                                 const double* frames, const float* const* values,
+                                 const double* origins, const int* integers,
+                                 const int* const* lists, const int* rooms,
+                                 const double* const* volumes) {
     DeviceScope scope(0);
     if (scope.status) return scope.status;
-    int code = owner->step(settings, report);
+    size_t most = 0;
+    for (size_t l = 0; l < owner->levels.size(); ++l) {
+        flow::Level& a = owner->levels[l];
+        const int* n = integers + 20 * l;
+        const size_t size = a.s.values();
+        a.moving = true;
+        for (int d = 0; d < 3; ++d) {
+            a.origin[d] = origins[3 * l + d];
+            for (int k = 0; k < 2; ++k) {
+                a.slip[d][k] = n[6 * d + 3 * k] != 0;
+                a.shut[d][k] = n[6 * d + 3 * k + 1] != 0;
+                a.end[d][k] = n[6 * d + 3 * k + 2] != 0;
+            }
+            a.carry[d] = owner->make<double>(size);
+            a.base_open[d] = owner->make<double>(size);
+            a.base_light[d] = owner->make<double>(size);
+            const auto copy = [&](double* to, const double* from) {
+                if (!owner->code)
+                    owner->code = cudaMemcpyAsync(to, from, size * sizeof(double),
+                                                  cudaMemcpyDeviceToDevice, owner->stream);
+            };
+            copy(a.base_open[d], a.open[d]);
+            copy(a.base_light[d], a.surface ? a.water_light[d] : a.light[d]);
+        }
+        if (a.surface) {
+            a.volume = owner->make(size, volumes[l]);
+            a.first = owner->make<double>(size);
+            a.source = owner->make<unsigned char>(size);
+        }
+        a.mean = owner->make<double>(size);
+        a.mirrors = n[18];
+        a.unders = n[19];
+        a.mirror = owner->make(3 * size_t(a.mirrors), lists[2 * l]);
+        a.under = owner->make(6 * size_t(a.unders), lists[2 * l + 1]);
+        FlowOwner::Place at{};
+        for (int b = 0; b < count; ++b) {
+            const size_t room = rooms[l * count + b];
+            at.parts.push_back({});
+            at.room.push_back(room);
+            at.force.push_back(owner->make<double>(3 * room));
+            most = std::max(most, room);
+        }
+        owner->places.push_back(at);
+    }
+    for (int b = 0; b < count; ++b) {
+        flow::Mover m{};
+        for (int d = 0; d < 3; ++d) {
+            m.n[d] = sizes[3 * b + d];
+            m.low[d] = frames[4 * b + d];
+        }
+        m.h = frames[4 * b + 3];
+        m.values = owner->make(size_t(m.n[0]) * m.n[1] * m.n[2], values[b]);
+        owner->movers.push_back(m);
+    }
+    owner->load_room = most / (block_size * flow::batch) + 1;
+    owner->loads = owner->make<flow::Twelve>(owner->load_room);
+    return flow_done(owner);
+}
+
+// Put the bodies at new places. Each body has its rotation, place, velocity
+// and spin. Each box has the first cells and the sizes of the changed part
+// and of the part of each body.
+extern "C" int rheon_flow_place(FlowOwner* owner, const double* poses, const int* ranges) {
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    for (flow::Mover& m : owner->movers) {
+        std::copy(poses, poses + 9, m.turn);
+        for (int d = 0; d < 3; ++d) {
+            m.place[d] = poses[9 + d];
+            m.velocity[d] = poses[12 + d];
+            m.spin[d] = poses[15 + d];
+        }
+        poses += 18;
+    }
+    const auto next = [&] {
+        flow::Range r;
+        for (int d = 0; d < 3; ++d) {
+            r.low[d] = ranges[d];
+            r.size[d] = ranges[3 + d];
+        }
+        ranges += 6;
+        return r;
+    };
+    for (FlowOwner::Place& at : owner->places) {
+        at.dirty = next();
+        for (size_t b = 0; b < at.parts.size(); ++b) {
+            at.parts[b] = next();
+            if (size_t(at.parts[b].count()) > at.room[b]) return -4;
+        }
+    }
+    owner->place();
+    return flow_done(owner);
+}
+
+// The first part of a step finds its length, so that the host can move the
+// bodies before the second part.
+extern "C" int rheon_flow_start(FlowOwner* owner, const double* settings, double* report) {
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    const int code = owner->start(settings, report), done = flow_done(owner);
+    return code ? code : done;
+}
+
+// Forces hold three values for each wall, box by box, and pressures one for
+// each cell of the load. Loads hold twelve values for each moving body.
+extern "C" int rheon_flow_step(FlowOwner* owner, const double* settings, double* report,
+                               double* forces, double* pressures, double* loads) {
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    // With moving bodies the report already holds the length of the step.
+    const bool moving = !owner->movers.empty();
+    int code = moving ? owner->finish(settings, report) : owner->step(settings, report);
+    if (moving && !code) code = owner->skin_loads(loads);
     for (const flow::Level& a : owner->levels) {
         if (code) break;
         if (a.surface)

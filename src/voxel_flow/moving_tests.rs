@@ -1,0 +1,213 @@
+use super::{tests::sphere, *};
+use std::f64::consts::PI;
+
+const MEMORY: usize = 1 << 30;
+
+/// Closed tank with boxes of ever smaller cubes along the way of the body.
+fn tank(way: f64) -> FlowGrid {
+    let side = 16;
+    let mut grid = FlowGrid {
+        origin_m: [-4. - way, -4., -4.],
+        spacing_m: 0.5,
+        counts: [side + (2. * way) as usize, side, side],
+        boxes: Vec::new(),
+        ends: [[FlowEnd::Slip; 2]; 3],
+    };
+    let mut parent = 0;
+    for m in [2., 1.25, 0.8] {
+        let region = [[-m - way, m], [-m, m], [-m, m]];
+        parent = grid.refine(parent, region).unwrap();
+    }
+    grid
+}
+
+/// Time, force along X and moment about X through the middle of the sphere.
+/// `motion` gets the time after each step.
+fn run(grid: &FlowGrid, nu: f64, end: f64, motion: impl Fn(f64) -> FlowMotion) -> Vec<[f64; 3]> {
+    let settings = FlowSettings::new(1., 1., nu);
+    let mut flow = VoxelFlow::with_moving(grid, &[], &[&sphere()], settings, MEMORY).unwrap();
+    let mut all = Vec::new();
+    while flow.time_s() < end - 1e-9 {
+        let longest = (end - flow.time_s()).min(1. / 32.);
+        let time = flow.time_s() + longest;
+        flow.set_motion(0, motion(time)).unwrap();
+        let step = flow.step(longest).unwrap();
+        assert!(step.net_inflow < 1e-3, "{step:?}");
+        let load = flow.loads()[0];
+        let moment = load.moment_nm(flow.pose(0).unwrap().place_m);
+        let [x, y, z] = load.force_n();
+        assert!(y.abs().max(z.abs()) < 0.02, "{y} {z}");
+        all.push([step.time_s, x, moment[0]]);
+    }
+    all
+}
+
+/// Mean after a time and the largest distance from it.
+fn mean(all: &[[f64; 3]], from: f64) -> (f64, f64) {
+    let late: Vec<f64> = all.iter().filter(|s| s[0] > from).map(|s| s[1]).collect();
+    let mean = late.iter().sum::<f64>() / late.len() as f64;
+    let most = late.iter().map(|v| (v - mean).abs()).fold(0., f64::max);
+    (mean, most)
+}
+
+fn along(speed: f64) -> FlowMotion {
+    FlowMotion {
+        velocity_m_s: [-speed, 0., 0.],
+        ..FlowMotion::default()
+    }
+}
+
+/// Force on a sphere that keeps still in a stream.
+fn held(nu: f64, end: f64, moving: bool) -> f64 {
+    let mut grid = tank(1.);
+    grid.ends[0] = [FlowEnd::Inlet, FlowEnd::Outlet];
+    let settings = FlowSettings::new(1., 1., nu);
+    let (mesh, body) = (sphere(), sphere());
+    let (fixed, free): (&[_], &[_]) = if moving {
+        (&[], &[&mesh])
+    } else {
+        (&[&body], &[])
+    };
+    let mut flow = VoxelFlow::with_moving(&grid, fixed, free, settings, MEMORY).unwrap();
+    while flow.time_s() < end {
+        flow.step(end - flow.time_s()).unwrap();
+    }
+    flow.loads()[0].force_n()[0]
+}
+
+#[test]
+fn a_moving_sphere_has_the_drag_of_one_in_a_stream() {
+    let (nu, end) = (0.05, 1.);
+    let [fixed, resting] = [false, true].map(|moving| held(nu, end, moving));
+    assert!((resting / fixed - 1.).abs() < 0.01, "{resting} {fixed}");
+    let (moved, most) = mean(&run(&tank(1.), nu, end, |_| along(1.)), 0.9);
+    assert!((moved / fixed - 1.).abs() < 0.03, "{moved} for {fixed}");
+    assert!(most < 0.03 * fixed, "{most}");
+}
+
+#[test]
+fn a_sphere_that_speeds_up_takes_half_of_its_volume_of_fluid_along() {
+    let (mean, most) = mean(&run(&tank(1.), 0., 0.5, along), 0.);
+    let half = PI / 12.;
+    assert!((mean / half - 1.).abs() < 0.03, "{mean} for {half}");
+    assert!(most < 0.1 * half, "{most}");
+}
+
+#[test]
+fn a_moving_sphere_passes_the_end_of_a_box() {
+    let whole = tank(1.);
+    let mut part = whole.clone();
+    // The smallest cubes end in the middle of the way.
+    part.boxes[2].low[0] += 8;
+    assert!(part.cell_count() < whole.cell_count());
+    let [(a, _), (b, most)] =
+        [&whole, &part].map(|grid| mean(&run(grid, 0.05, 1., |_| along(1.)), 0.6));
+    // Larger cubes find less drag.
+    assert!((0.88..1.).contains(&(b / a)), "{b} for {a}");
+    assert!(most < 0.15 * a, "{most}");
+}
+
+#[test]
+fn a_spinning_sphere_needs_the_moment_of_slow_flow() {
+    let spin = |_| FlowMotion {
+        spin_rad_s: [1., 0., 0.],
+        ..FlowMotion::default()
+    };
+    // The Reynolds number with the radius is 1, and the time is long enough
+    // for most of the steady moment. The wall law looks up to three cubes
+    // away, where the speed has already curved. So the moment is low.
+    let all = run(&tank(0.), 0.25, 0.5, spin);
+    let moment = all[all.len() - 1][2];
+    let (radius, grown) = (0.5f64, 1.09);
+    let slow = -8. * PI * 0.25 * radius.powi(3) * grown;
+    assert!((0.82..1.).contains(&(moment / slow)), "{moment} for {slow}");
+}
+
+#[test]
+fn a_pose_turns_about_its_origin() {
+    let motion = FlowMotion {
+        velocity_m_s: [1., 0., 0.],
+        spin_rad_s: [0., 0., PI],
+    };
+    let mut pose = FlowPose::default();
+    for _ in 0..50 {
+        pose = pose.after(&motion, 0.01);
+    }
+    let [x, y, z] = pose.place_of([2., 0., 3.]);
+    assert!((x - 0.5).abs() < 1e-12 && (y - 2.).abs() < 1e-12 && z == 3.);
+    assert!(pose.valid());
+}
+
+/// A tank with water up to zero and a box around its middle.
+fn pool() -> FlowGrid {
+    let mut grid = super::surface_tests::tank([3.; 3], 0.125);
+    grid.refine(0, [[-0.75, 0.75], [-0.75, 0.75], [-1., 1.]])
+        .unwrap();
+    grid
+}
+
+#[test]
+fn a_sphere_dips_into_water_without_loss() {
+    let settings = super::surface_tests::water(0.);
+    let mut flow = VoxelFlow::with_moving(&pool(), &[], &[&sphere()], settings, MEMORY).unwrap();
+    let pose = FlowPose {
+        place_m: [0.01, 0.02, 0.6],
+        ..FlowPose::default()
+    };
+    flow.set_pose(0, pose).unwrap();
+    let before = flow.water_m3();
+    let (way, end) = (0.6, 1.5);
+    while flow.time_s() < end {
+        let longest = (end - flow.time_s()).min(0.02);
+        let phase = PI * (flow.time_s() + longest) / end;
+        let down = -0.5 * way * PI / end * phase.sin();
+        let motion = FlowMotion {
+            velocity_m_s: [0., 0., down],
+            ..FlowMotion::default()
+        };
+        flow.set_motion(0, motion).unwrap();
+        flow.step(longest).unwrap();
+    }
+    let lost = flow.water_m3() / before - 1.;
+    assert!(lost.abs() < 3e-4, "{lost}");
+    // Afterwards it rests. The mean force carries the water that it displaces,
+    // which has raised the level.
+    flow.set_motion(0, FlowMotion::default()).unwrap();
+    flow.step(1e-3).unwrap();
+    let (start, mut sum) = (flow.time_s(), 0.);
+    while flow.time_s() < start + 4. {
+        let step = flow.step(0.02).unwrap();
+        sum += step.dt_s * flow.loads()[0].force_n()[2];
+    }
+    let mean = sum / (flow.time_s() - start);
+    // Half of the sphere and the raised level, which solve
+    // 9 rise = volume(rise) for a tank of 9 m².
+    let expected = 1000. * 9.81 * 0.2868;
+    assert!((mean / expected - 1.).abs() < 0.04, "{mean} for {expected}");
+}
+
+#[test]
+fn nearly_closed_cells_at_the_end_of_a_box_stay_calm() {
+    // The sphere passes the upper end of the box in small steps.
+    let mut grid = super::surface_tests::tank([3.; 3], 0.125);
+    grid.refine(0, [[-0.75, 0.75], [-0.75, 0.75], [-1., 1.]])
+        .unwrap();
+    let set = super::tests::laminar(100.);
+    let mut flow = VoxelFlow::with_moving(&grid, &[], &[&sphere()], set, MEMORY).unwrap();
+    let down = FlowMotion {
+        velocity_m_s: [0., 0., -1.],
+        ..FlowMotion::default()
+    };
+    for k in 0..30 {
+        let pose = FlowPose {
+            place_m: [0.01, 0.02, 0.6 - 0.002 * k as f64],
+            ..FlowPose::default()
+        };
+        flow.set_pose(0, pose).unwrap();
+        flow.set_motion(0, down).unwrap();
+        flow.step(1e-3).unwrap();
+        let all = flow.levels.iter().flat_map(|f| f.u.iter().flatten());
+        let most = all.fold(0f64, |m, v| m.max(v.abs()));
+        assert!(most < 1.05, "{k}: {most}");
+    }
+}

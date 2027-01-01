@@ -193,6 +193,7 @@ struct KeepFlow {
     __device__ void operator()(int q) const {
         for (int d = 0; d < 3; ++d) a.old[d][q] = a.u[d][q] * a.open[d][q];
         a.full[q] = a.f[q] > 0.5 ? 1.0 : 0.0;
+        if (a.moving) a.first[q] = a.f[q];
     }
 };
 
@@ -323,28 +324,30 @@ struct AroundBox {
 
 // Bits below 16 are the open cells beside a closed one. Else the fraction
 // comes from above or from below.
+__device__ void cover_cell(const Level& a, int q, int from) {
+    const int sy = a.s.stride[1], sz = a.s.stride[2];
+    double value;
+    if (from == 16) {
+        value = a.f[q + sz] > pure ? 1.0 : 0.0;
+    } else if (from == 32) {
+        value = a.f[q - sz] >= 1.0 - pure ? 1.0 : 0.0;
+    } else {
+        double sum = 0, count = 0;
+        const int near[4] = {q - 1, q + 1, q - sy, q + sy};
+        for (int k = 0; k < 4; ++k)
+            if (from >> k & 1) {
+                sum += a.f[near[k]];
+                count += 1;
+            }
+        value = sum / count;
+    }
+    a.f[q] = value;
+}
 struct Cover {
     Level a;
     int layer;
     __device__ void operator()(int i) const {
-        const int q = a.cover[layer][2 * i], from = a.cover[layer][2 * i + 1];
-        const int sy = a.s.stride[1], sz = a.s.stride[2];
-        double value;
-        if (from == 16) {
-            value = a.f[q + sz] > pure ? 1.0 : 0.0;
-        } else if (from == 32) {
-            value = a.f[q - sz] >= 1.0 - pure ? 1.0 : 0.0;
-        } else {
-            double sum = 0, count = 0;
-            const int near[4] = {q - 1, q + 1, q - sy, q + sy};
-            for (int k = 0; k < 4; ++k)
-                if (from >> k & 1) {
-                    sum += a.f[near[k]];
-                    count += 1;
-                }
-            value = sum / count;
-        }
-        a.f[q] = value;
+        cover_cell(a, a.cover[layer][2 * i], a.cover[layer][2 * i + 1]);
     }
 };
 
@@ -482,7 +485,7 @@ struct Rejoin {
             sum += j.share[k];
         }
         j.ease = sum;
-        for (double& v : j.share) v /= sum;
+        for (double& v : j.share) v = sum > 0 ? v / sum : 0.25;
     }
 };
 

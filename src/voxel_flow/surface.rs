@@ -6,7 +6,7 @@ use super::{
     grid::{End, PAD, Shape},
     plane::{PURE, Plane, normal},
 };
-use crate::parallel::for_each_row_of;
+use crate::parallel::{for_each_row_of, map_costly};
 use std::collections::BTreeMap;
 
 /// Fractions of water and what follows from them. Densities are in parts of
@@ -16,6 +16,8 @@ pub(super) struct Surface {
     pub f: Vec<f64>,
     /// The same before the last sweep.
     pub last: Vec<f64>,
+    /// The same at the start of a step.
+    first: Vec<f64>,
     /// One where water fills more than half of a cell at the start of a step.
     full: Vec<f64>,
     /// Room for fluid in each cell, at least the mean opening of its sides.
@@ -186,14 +188,11 @@ fn cells_beyond(f: &Fields, set: &FlowSurface) -> Vec<(usize, Edge)> {
 fn hidden_cells(s: Shape, room: &[f64]) -> [Vec<Hidden>; 3] {
     let mut known: Vec<bool> = room.iter().map(|&v| v > 0.).collect();
     std::array::from_fn(|_| {
-        let mut hidden = Vec::new();
-        for k in 0..s.n[2] {
+        let planes = map_costly(s.n[2], |k| {
+            let mut hidden = Vec::new();
             for j in 0..s.n[1] {
-                for i in 0..s.n[0] {
-                    let q = s.cell([i, j, k]);
-                    if known[q] {
-                        continue;
-                    }
+                let start = s.cell([0, j, k]);
+                for q in (start..start + s.n[0]).filter(|&q| !known[q]) {
                     let [x, y, z] = s.stride;
                     let near = [q - x, q + x, q - y, q + y];
                     let bits = near.iter().enumerate();
@@ -210,7 +209,9 @@ fn hidden_cells(s: Shape, room: &[f64]) -> [Vec<Hidden>; 3] {
                     hidden.push(Hidden { at: q, from });
                 }
             }
-        }
+            hidden
+        });
+        let hidden: Vec<Hidden> = planes.into_iter().flatten().collect();
         for cell in &hidden {
             known[cell.at] = true;
         }
@@ -218,19 +219,26 @@ fn hidden_cells(s: Shape, room: &[f64]) -> [Vec<Hidden>; 3] {
     })
 }
 
+/// Room for fluid in each cell, at least the mean opening of its sides.
+fn find_room(f: &Fields, room: &mut [f64]) {
+    let s = f.patch.shape;
+    each(s, room, cells(s, 0), |_, q| {
+        let sides = (0..3).map(|d| f.open[d][q] + f.open[d][q + s.stride[d]]);
+        f.volume[q].max(sides.sum::<f64>() / 6.)
+    });
+}
+
 impl Surface {
     pub fn new(f: &Fields, parent: Option<Shape>, set: &FlowSurface) -> Self {
         let s = f.patch.shape;
         let zero = || vec![0.; s.len()];
         let mut room = vec![1.; s.len()];
-        each(s, &mut room, cells(s, 0), |_, q| {
-            let sides = (0..3).map(|d| f.open[d][q] + f.open[d][q + s.stride[d]]);
-            f.volume[q].max(sides.sum::<f64>() / 6.)
-        });
+        find_room(f, &mut room);
         let hidden = hidden_cells(s, &room);
         let mut surface = Self {
             f: zero(),
             last: zero(),
+            first: zero(),
             full: zero(),
             room,
             planes: vec![Plane::default(); s.len()],
@@ -244,6 +252,33 @@ impl Surface {
         };
         surface.fill(f, |p| p[2] <= set.level_m);
         surface
+    }
+
+    /// Take over the openings after bodies have moved. The fractions in closed
+    /// cells continue those around them, so that cells may open.
+    pub fn reopen(&mut self, f: &Fields) {
+        find_room(f, &mut self.room);
+        self.hidden = hidden_cells(f.patch.shape, &self.room);
+    }
+
+    /// Let partly filled cells lose the water that a moving body pushes out
+    /// of them. The sweeps treat all cells as full or empty there.
+    pub fn settle(&mut self, f: &Fields, region: [[isize; 2]; 3], dt: f64) {
+        let s = f.patch.shape;
+        let scale = dt / f.patch.h;
+        let range = std::array::from_fn(|d| region[d].map(|v| v.clamp(0, s.n[d] as isize)));
+        let (start, full, room) = (&self.first, &self.full, &self.room);
+        let now = self.f.clone();
+        each(s, &mut self.f, range, |_, q| {
+            // What the body carries into a cell leaves through the open parts.
+            let pushed = (0..3).map(|d| f.carry[d][q] - f.carry[d][q + s.stride[d]]);
+            let pushed: f64 = pushed.sum();
+            if room[q] <= 0. || pushed == 0. {
+                return now[q];
+            }
+            let change = scale / room[q] * pushed;
+            (now[q] + (start[q] - full[q]) * change).clamp(0., 1.)
+        });
     }
 
     /// Put water where a rule says so.
@@ -364,6 +399,7 @@ impl Surface {
 
     /// Note which cells are full, before the sweeps of a step.
     pub fn start(&mut self) {
+        self.first.copy_from_slice(&self.f);
         for (full, f) in self.full.iter_mut().zip(&self.f) {
             *full = f64::from(*f > 0.5);
         }

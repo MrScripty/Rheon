@@ -5,8 +5,10 @@
 //! the height of the surface there. Still water then stays at rest next to any
 //! body and across the ends of boxes.
 use super::{
-    Fields, FlowError, FlowSettings, FlowSurface, Moved, VoxelFlow,
+    Fields, FlowError, FlowLoad, FlowSettings, FlowSurface, Moved, VoxelFlow,
+    body::Body,
     grid::{End, PAD},
+    moving::Moving,
     surface::{Surface, density},
 };
 use crate::parallel::for_each_row_of;
@@ -24,6 +26,15 @@ pub(super) struct Water {
     pub closed: bool,
 }
 
+/// Rooms of the cells under finer boxes.
+fn restrict_rooms(boxes: &mut [Surface], levels: &[Fields]) {
+    for l in (1..levels.len()).rev() {
+        let (a, b) = boxes.split_at_mut(l);
+        let parent = levels[l].patch.parent;
+        b[0].restrict_room(&levels[l], &mut a[parent], levels[parent].patch.shape);
+    }
+}
+
 impl Water {
     pub fn new(set: FlowSurface, settings: &FlowSettings, levels: &[Fields]) -> Self {
         let mut boxes: Vec<_> = levels
@@ -34,11 +45,7 @@ impl Water {
                 Surface::new(f, parent, &set)
             })
             .collect();
-        for l in (1..levels.len()).rev() {
-            let (a, b) = boxes.split_at_mut(l);
-            let parent = levels[l].patch.parent;
-            b[0].restrict_room(&levels[l], &mut a[parent], levels[parent].patch.shape);
-        }
+        restrict_rooms(&mut boxes, levels);
         let ends = levels[0].patch.ends;
         let mut water = Self {
             set,
@@ -64,6 +71,23 @@ impl Water {
             let parent = a.get(f.patch.parent);
             b[0].complete(f, parent);
         }
+    }
+
+    /// Take the densities out of the levels, or put them back.
+    pub fn trade(&mut self, levels: &mut [Fields]) {
+        for ((f, w), light) in levels.iter_mut().zip(&mut self.boxes).zip(&mut self.light) {
+            std::mem::swap(&mut f.give, &mut w.give);
+            std::mem::swap(&mut f.light, light);
+        }
+    }
+
+    /// Follow the bodies to new places.
+    pub fn reopen(&mut self, levels: &[Fields]) {
+        for (f, w) in levels.iter().zip(&mut self.boxes) {
+            w.reopen(f);
+        }
+        restrict_rooms(&mut self.boxes, levels);
+        self.exchange(levels);
     }
 
     /// Pressure over the density of water in a cell of a box.
@@ -236,6 +260,26 @@ impl VoxelFlow {
         self.poisson.refresh(&self.levels);
     }
 
+    /// Move the bodies over a step and find the openings at their new places.
+    pub(super) fn move_bodies(&mut self, dt: f64, part: f64) {
+        self.with_movers(|moving, levels, bodies| moving.advance(levels, bodies, dt, part));
+    }
+
+    /// Change the openings, also those that the water uses.
+    pub(super) fn with_movers(&mut self, change: impl FnOnce(&mut Moving, &mut [Fields], &[Body])) {
+        let Some(moving) = &mut self.moving else {
+            return;
+        };
+        if let Some(water) = &mut self.water {
+            water.trade(&mut self.levels);
+        }
+        change(moving, &mut self.levels, &self.bodies);
+        if let Some(water) = &mut self.water {
+            water.trade(&mut self.levels);
+            water.reopen(&self.levels);
+        }
+    }
+
     /// Change the speeds by the pressure of the last step and the weight of
     /// the water.
     fn push_water(&mut self, dt: f64) {
@@ -284,22 +328,38 @@ impl VoxelFlow {
             fastest = fastest.max(water.rate(l, f));
         }
         // The sweeps need half of the step of the other solver.
-        let dt = longest.min(0.5 * set.courant / fastest);
+        let mut dt = longest.min(0.5 * set.courant / fastest);
+        if let Some(moving) = &self.moving {
+            dt = dt.min(moving.longest(&self.levels));
+        }
         if dt.is_nan() || dt <= 0. {
             return Err(FlowError::Unstable);
         }
         let mut friction = Vec::new();
+        let mut drag = vec![FlowLoad::default(); self.loads.len()];
         for (l, (f, body)) in self.levels.iter_mut().zip(&self.bodies).enumerate() {
-            let force = body.friction(f, |q| water.fluid(water.fraction(l, q)));
+            let find =
+                |body: &Body, f: &Fields| body.friction(f, |q| water.fluid(water.fraction(l, q)));
+            let force = find(body, f);
+            let moving = self.moving.as_ref().map(|m| &m.bodies[l]);
+            let moving = moving.map(|body| (body, find(body, f)));
             water.boxes[l].rub(f, dt);
             body.slow(f, &force, dt);
             friction.push(force);
+            if let Some((body, force)) = moving {
+                body.slow(f, &force, dt);
+                body.add_drag(&force, set.density_kg_m3, &mut drag);
+            }
             water.boxes[l].start();
+        }
+        if let Some(moving) = &mut self.moving {
+            moving.drag = drag;
         }
         self.exchange_speeds();
         // Another order in every other step removes the preference of an axis.
         self.odd = !self.odd;
-        for e in if self.odd { [0, 1, 2] } else { [2, 1, 0] } {
+        let order = if self.odd { [0, 1, 2] } else { [2, 1, 0] };
+        for e in order {
             for (f, w) in self.levels.iter().zip(&mut water.boxes) {
                 w.flow(f, e, dt);
             }
@@ -312,6 +372,13 @@ impl VoxelFlow {
             for (f, w) in self.levels.iter().zip(&mut water.boxes) {
                 w.sweep(f, e, dt);
             }
+            if let Some(moving) = self.moving.as_ref().filter(|_| e == order[2]) {
+                for (l, (f, w)) in self.levels.iter().zip(&mut water.boxes).enumerate() {
+                    if let Some(region) = moving.region(l) {
+                        w.settle(f, region, dt);
+                    }
+                }
+            }
             water.exchange(&self.levels);
             for (f, w) in self.levels.iter_mut().zip(&mut water.boxes) {
                 w.carry(f, e, water.air, dt);
@@ -320,6 +387,7 @@ impl VoxelFlow {
         }
         let closed = water.closed;
         self.water = Some(water);
+        self.move_bodies(dt, dt / longest);
         self.load_water();
         self.push_water(dt);
         self.exchange();

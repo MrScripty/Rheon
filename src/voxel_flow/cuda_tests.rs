@@ -21,12 +21,16 @@ fn same(mut host: VoxelFlow, mut device: VoxelFlow, steps: usize) {
         assert!(wet || change < 1e-3 * a.net_inflow + 1e-12);
     }
     device.fetch().unwrap();
+    // Bodies that start to move at once need a high pressure.
+    let pressures = host.levels.iter().flat_map(|f| &f.p);
+    let largest = pressures.fold(1f64, |m, p| m.max(p.abs()));
     for (l, (a, b)) in host.levels.iter().zip(&device.levels).enumerate() {
         let n = a.patch.shape.n;
         let mut most = 0f64;
         for q in (0..a.p.len()).filter(|&q| a.inside(q)) {
             let speeds = (0..3).map(|d| (a.u[d][q] - b.u[d][q]).abs());
-            most = speeds.fold(most, f64::max).max((a.p[q] - b.p[q]).abs());
+            most = speeds.fold(most, f64::max);
+            most = most.max((a.p[q] - b.p[q]).abs() / largest);
         }
         assert!(most < 1e-6, "box {l} of {n:?}: {most}");
     }
@@ -98,4 +102,71 @@ fn the_gpu_splashes_water_like_the_host() {
         flow
     };
     same(new(), new(), 20);
+}
+
+#[test]
+fn the_gpu_moves_bodies_like_the_host() {
+    let mut grid = around_sphere(8., 1);
+    grid.ends = [[FlowEnd::Slip; 2]; 3];
+    // The first body crosses the end of a box and turns. The second one only
+    // turns, next to a fixed one.
+    let (low, high) = ([-0.25, 0.75], [-0.75, 0.75]);
+    grid.refine(1, [low, high, high]).unwrap();
+    let mesh = sphere();
+    let run = || {
+        let (free, fixed) = ([&mesh, &mesh], [&mesh]);
+        let mut flow = VoxelFlow::with_moving(&grid, &fixed, &free, laminar(50.), MEMORY).unwrap();
+        for (body, x) in [(1, [1.35, 0.1, 0.2]), (2, [0., 1.2, 0.])] {
+            let pose = FlowPose {
+                place_m: x,
+                ..FlowPose::default()
+            };
+            flow.set_pose(body, pose).unwrap();
+        }
+        let first = FlowMotion {
+            velocity_m_s: [-1., 0.2, 0.],
+            spin_rad_s: [0.5, 1., -0.3],
+        };
+        let second = FlowMotion {
+            spin_rad_s: [0., 0., 2.],
+            ..FlowMotion::default()
+        };
+        flow.set_motion(1, first).unwrap();
+        flow.set_motion(2, second).unwrap();
+        flow
+    };
+    same(run(), run(), 12);
+}
+
+#[test]
+fn the_gpu_moves_bodies_in_water_like_the_host() {
+    // One sphere goes into the water through the end of a box and turns. The
+    // other one leaves the water next to a fixed one.
+    let mut grid = tank([4., 2., 2.], 0.125);
+    grid.refine(0, [[-1.25, 1.5], [-0.75, 0.75], [-0.5, 0.75]])
+        .unwrap();
+    let mut settings = water(0.13);
+    settings.eddy_constant = 0.5;
+    settings.tolerance = 1e-9;
+    let mesh = sphere();
+    let run = || {
+        let free = [&mesh, &mesh];
+        let mut flow = VoxelFlow::with_moving(&grid, &[&mesh], &free, settings, MEMORY).unwrap();
+        let places = [[-1.27, 0.1, 0.5], [1.2, 0., -0.2]];
+        let speeds = [[0.1, 0.2, -1.], [0., 0., 0.8]];
+        for (k, (place_m, velocity_m_s)) in places.into_iter().zip(speeds).enumerate() {
+            let pose = FlowPose {
+                place_m,
+                ..FlowPose::default()
+            };
+            flow.set_pose(1 + k, pose).unwrap();
+            let motion = FlowMotion {
+                velocity_m_s,
+                spin_rad_s: [0.5, 1., -0.3],
+            };
+            flow.set_motion(1 + k, motion).unwrap();
+        }
+        flow
+    };
+    same(run(), run(), 20);
 }

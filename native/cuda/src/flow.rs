@@ -139,6 +139,41 @@ pub struct FlowStage<'a> {
     pub inverse: &'a [f32],
 }
 
+/// What a box needs to know about moving bodies.
+pub struct FlowRoom<'a> {
+    /// First corner of the box.
+    pub origin: [f64; 3],
+    /// For both ends of each axis, whether it lets the fluid slip, has given
+    /// speeds and touches the parent.
+    pub ends: [[[bool; 3]; 2]; 3],
+    /// Axis, face beyond a wall of the tank and the face that it mirrors.
+    pub mirror: &'a [[i32; 3]],
+    /// First cells and ends of the boxes inside of this one.
+    pub under: &'a [[i32; 6]],
+    /// Cells that the part of each body may have.
+    pub cells: &'a [i32],
+    /// Volume for fluid in each cell without the moving bodies, with water.
+    pub volume: &'a [f64],
+}
+
+/// Distance from a body on a grid that moves with it.
+pub struct FlowShape<'a> {
+    pub counts: [usize; 3],
+    pub low: [f64; 3],
+    pub spacing: f64,
+    pub values: &'a [f32],
+}
+
+/// Place and speeds of a moving body.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FlowPlace {
+    pub turn: [[f64; 3]; 3],
+    pub place: [f64; 3],
+    pub velocity: [f64; 3],
+    pub spin: [f64; 3],
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FlowParameters {
     pub speed: f64,
@@ -147,6 +182,19 @@ pub struct FlowParameters {
     pub courant: f64,
     pub tolerance: f64,
     pub longest: f64,
+}
+
+impl FlowParameters {
+    fn settings(&self) -> [f64; 6] {
+        [
+            self.speed,
+            self.viscosity,
+            self.eddy_constant,
+            self.courant,
+            self.tolerance,
+            self.longest,
+        ]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -191,12 +239,27 @@ unsafe extern "C" {
     fn rheon_flow_stage(owner: *mut c_void, integers: *const i32, fields: *const *const f32)
     -> i32;
     fn rheon_flow_ready(owner: *mut c_void) -> i32;
+    fn rheon_flow_movers(
+        owner: *mut c_void,
+        count: i32,
+        sizes: *const i32,
+        frames: *const f64,
+        values: *const *const f32,
+        origins: *const f64,
+        integers: *const i32,
+        lists: *const *const i32,
+        rooms: *const i32,
+        volumes: *const *const f64,
+    ) -> i32;
+    fn rheon_flow_place(owner: *mut c_void, poses: *const FlowPlace, ranges: *const i32) -> i32;
+    fn rheon_flow_start(owner: *mut c_void, settings: *const f64, report: *mut f64) -> i32;
     fn rheon_flow_step(
         owner: *mut c_void,
         settings: *const f64,
         report: *mut f64,
         forces: *mut f64,
         pressures: *mut f64,
+        loads: *mut f64,
     ) -> i32;
     fn rheon_flow_read(
         owner: *mut c_void,
@@ -216,6 +279,9 @@ pub struct FlowDevice {
     pub forces: Vec<f64>,
     /// One value for each pushed cell, box by box.
     pub pressures: Vec<f64>,
+    /// For each moving body the force of the pressure, its moment about the
+    /// origin, and the same of the friction, over the density.
+    pub loads: Vec<[[f64; 3]; 4]>,
 }
 
 // SAFETY: The exclusive owner selects device 0 and drains its private stream
@@ -366,6 +432,7 @@ impl FlowDevice {
             water,
             forces: vec![0.; 3 * levels.iter().map(|a| a.walls.len()).sum::<usize>()],
             pressures: vec![0.; levels.iter().map(|a| a.pushes.len()).sum()],
+            loads: Vec::new(),
         };
         for a in levels {
             device.add(a)?;
@@ -477,26 +544,128 @@ impl FlowDevice {
         })
     }
 
-    /// Advance all boxes. Fills the forces and pressures at the walls. The
-    /// fields are of no use after an error.
-    pub fn step(&mut self, p: FlowParameters) -> (FlowReport, Result<(), Error>) {
-        let settings = [
-            p.speed,
-            p.viscosity,
-            p.eddy_constant,
-            p.courant,
-            p.tolerance,
-            p.longest,
-        ];
+    /// Let bodies move through the boxes, whose fields must not hold them yet.
+    pub fn add_movers(&mut self, shapes: &[FlowShape], rooms: &[FlowRoom]) -> Result<(), Error> {
+        check(self.loads.is_empty() && !shapes.is_empty())?;
+        check(rooms.len() == self.sizes.len())?;
+        for s in shapes {
+            let fits = s.counts.iter().all(|n| (2..1 << 20).contains(n));
+            let count = s.counts.iter().try_fold(1usize, |a, &n| a.checked_mul(n));
+            check(fits && count == Some(s.values.len()) && s.spacing.is_normal())?;
+        }
+        for (a, &len) in rooms.iter().zip(&self.sizes) {
+            let inside = |q: &i32| (0..len as i32).contains(q);
+            check(a.volume.len() == if self.water { len } else { 0 })?;
+            let mirrors = a.mirror.iter();
+            check(
+                a.cells.len() == shapes.len()
+                    && a.cells.iter().all(|&n| n >= 0)
+                    && mirrors
+                        .map(|[d, a, b]| (0..3).contains(d) && inside(a) && inside(b))
+                        .all(|fits| fits),
+            )?;
+        }
+        let sizes: Vec<i32> = shapes
+            .iter()
+            .flat_map(|s| s.counts.map(|n| n as i32))
+            .collect();
+        let frames: Vec<f64> = shapes
+            .iter()
+            .flat_map(|s| [s.low[0], s.low[1], s.low[2], s.spacing])
+            .collect();
+        let values: Vec<_> = shapes.iter().map(|s| s.values.as_ptr()).collect();
+        let origins: Vec<f64> = rooms.iter().flat_map(|a| a.origin).collect();
+        let mut integers = Vec::new();
+        for a in rooms {
+            integers.extend(
+                a.ends
+                    .as_flattened()
+                    .as_flattened()
+                    .iter()
+                    .map(|&b| i32::from(b)),
+            );
+            integers.extend([a.mirror.len() as i32, a.under.len() as i32]);
+        }
+        let lists: Vec<_> = rooms
+            .iter()
+            .flat_map(|a| {
+                [
+                    a.mirror.as_flattened().as_ptr(),
+                    a.under.as_flattened().as_ptr(),
+                ]
+            })
+            .collect();
+        let cells: Vec<i32> = rooms.iter().flat_map(|a| a.cells.iter().copied()).collect();
+        let volumes: Vec<_> = rooms.iter().map(|a| a.volume.as_ptr()).collect();
+        // SAFETY: The checks above fixed all lengths and indices. The call
+        // copies the arrays before it returns.
+        status("moving bodies", unsafe {
+            rheon_flow_movers(
+                self.native.as_ptr(),
+                shapes.len() as i32,
+                sizes.as_ptr(),
+                frames.as_ptr(),
+                values.as_ptr(),
+                origins.as_ptr(),
+                integers.as_ptr(),
+                lists.as_ptr(),
+                cells.as_ptr(),
+                volumes.as_ptr(),
+            )
+        })?;
+        self.loads = vec![[[0.; 3]; 4]; shapes.len()];
+        Ok(())
+    }
+
+    /// Put the moving bodies at new places. The ranges hold the first cell and
+    /// the cells per axis of the changed part of each box, each followed by
+    /// those of the part of every body.
+    pub fn place(&mut self, bodies: &[FlowPlace], ranges: &[[i32; 6]]) -> Result<(), Error> {
+        check(!bodies.is_empty() && bodies.len() == self.loads.len())?;
+        check(ranges.len() == self.sizes.len() * (1 + bodies.len()))?;
+        // SAFETY: The lengths fit. The native side checks the room for walls.
+        status("moving bodies", unsafe {
+            rheon_flow_place(
+                self.native.as_ptr(),
+                bodies.as_ptr(),
+                ranges.as_flattened().as_ptr(),
+            )
+        })
+    }
+
+    /// Find the length of the next step of a flow with moving bodies.
+    pub fn start(&mut self, p: FlowParameters) -> Result<f64, Error> {
         let mut out = [0.; 6];
-        // SAFETY: Forces and pressures have room for the lists of all boxes.
+        // SAFETY: Both arrays have six values.
+        status("flow step", unsafe {
+            rheon_flow_start(
+                self.native.as_ptr(),
+                p.settings().as_ptr(),
+                out.as_mut_ptr(),
+            )
+        })?;
+        Ok(out[0])
+    }
+
+    /// Advance all boxes. Fills the forces and pressures at the walls. The
+    /// fields are of no use after an error. With moving bodies the longest
+    /// step is the one to take, after [Self::start] and [Self::place].
+    pub fn step(&mut self, p: FlowParameters) -> (FlowReport, Result<(), Error>) {
+        let mut out = [0.; 6];
+        out[0] = p.longest;
+        // SAFETY: Forces, pressures and loads have room for the lists of all
+        // boxes and for all bodies.
         let code = unsafe {
             rheon_flow_step(
                 self.native.as_ptr(),
-                settings.as_ptr(),
+                p.settings().as_ptr(),
                 out.as_mut_ptr(),
                 self.forces.as_mut_ptr(),
                 self.pressures.as_mut_ptr(),
+                self.loads
+                    .as_flattened_mut()
+                    .as_flattened_mut()
+                    .as_mut_ptr(),
             )
         };
         let report = FlowReport {
