@@ -14,8 +14,8 @@ pub use cut::{CutWorkspace, MomentumInput};
 mod flow;
 pub use flow::{
     FlowAround, FlowAxis, FlowCopy, FlowDevice, FlowEdge, FlowFree, FlowFreeMotion, FlowJoint,
-    FlowLevel, FlowParameters, FlowPlace, FlowReport, FlowRoom, FlowShape, FlowStage, FlowWall,
-    FlowWater,
+    FlowLevel, FlowParameters, FlowPlace, FlowReport, FlowRoom, FlowSea, FlowSeaPart, FlowShape,
+    FlowStage, FlowWall, FlowWater,
 };
 mod phase;
 pub use phase::{PhaseInput, PhaseOutput};

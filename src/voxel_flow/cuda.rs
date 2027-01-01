@@ -6,11 +6,13 @@ use super::{
     grid::{End, PAD},
     mixture::Water,
     moving::{Moving, Region},
+    sea::Sea,
     surface::{Edge, Near, Surface},
 };
 use rheon_cuda::{
     FlowAround, FlowAxis, FlowCopy, FlowDevice, FlowEdge, FlowFree, FlowFreeMotion, FlowJoint,
-    FlowLevel, FlowParameters, FlowPlace, FlowReport, FlowRoom, FlowShape, FlowWall, FlowWater,
+    FlowLevel, FlowParameters, FlowPlace, FlowReport, FlowRoom, FlowSea, FlowSeaPart, FlowShape,
+    FlowWall, FlowWater,
 };
 use std::collections::BTreeMap;
 
@@ -200,7 +202,31 @@ impl Wet {
     }
 }
 
-fn parameters(set: &FlowSettings, longest: f64) -> FlowParameters {
+fn lend_sea(sea: &Sea, levels: &[Fields]) -> FlowSea {
+    let parts = sea.parts.iter().map(|p| FlowSeaPart {
+        amplitude: p.amplitude,
+        along: p.along,
+        number: p.number,
+        rate: p.rate,
+        met: p.met,
+        phase: p.phase,
+    });
+    let boxes = levels
+        .iter()
+        .map(|f| (f.patch.origin, f.patch.ends[0][0] == End::Inlet));
+    FlowSea {
+        parts: parts.collect(),
+        depth: sea.depth,
+        level: sea.level,
+        stream: sea.stream,
+        ends: sea.ends,
+        zones: sea.zones,
+        pulls: sea.pulls,
+        boxes: boxes.collect(),
+    }
+}
+
+fn parameters(set: &FlowSettings, longest: f64, time: f64) -> FlowParameters {
     FlowParameters {
         speed: set.speed_m_s,
         viscosity: set.kinematic_viscosity_m2_s,
@@ -208,6 +234,7 @@ fn parameters(set: &FlowSettings, longest: f64) -> FlowParameters {
         courant: set.courant,
         tolerance: set.tolerance,
         longest,
+        time,
     }
 }
 
@@ -345,8 +372,13 @@ impl Device {
     }
 
     /// Find the length of a step with moving bodies.
-    pub fn start(&mut self, set: &FlowSettings, longest: f64) -> Result<f64, rheon_cuda::Error> {
-        self.0.start(parameters(set, longest))
+    pub fn start(
+        &mut self,
+        set: &FlowSettings,
+        longest: f64,
+        time: f64,
+    ) -> Result<f64, rheon_cuda::Error> {
+        self.0.start(parameters(set, longest, time))
     }
 
     /// Loads on the moving bodies in the last step, over the density.
@@ -414,19 +446,23 @@ impl Device {
             })
             .collect();
         let stages: Vec<_> = flow.poisson.grids().collect();
-        Ok(Self(FlowDevice::new(&levels, &stages)?))
+        let mut device = FlowDevice::new(&levels, &stages)?;
+        if let Some(sea) = &flow.sea {
+            device.set_sea(&lend_sea(sea, &flow.levels))?;
+        }
+        Ok(Self(device))
     }
 
     /// Advance all boxes. Returns the friction of the walls of each box.
     pub fn step(
         &mut self,
         set: &FlowSettings,
-        longest: f64,
+        [longest, time]: [f64; 2],
         levels: &mut [Fields],
         bodies: &[Body],
         free: &mut [FlowFree],
     ) -> (FlowReport, Result<Vec<Friction>, rheon_cuda::Error>) {
-        let (report, done) = self.0.step(parameters(set, longest), free);
+        let (report, done) = self.0.step(parameters(set, longest, time), free);
         if let Err(e) = done {
             return (report, Err(e));
         }

@@ -240,7 +240,9 @@ flow.fill(|[x, _, z]| x < 0.1 && z < 0.2)?;
 
 - Each cube holds a part of water below a plane. The water that crosses a side is the
   exact volume under that plane. One step moves it along each axis in turn, after Weymouth
-  and Yue (J. Comput. Phys. 229, 2010), so that cubes never overflow.
+  and Yue (J. Comput. Phys. 229, 2010), so that cubes never overflow. The upright axis
+  always comes first. The stream then carries along what gravity has just done. With
+  another order, waves that run with a stream grow, and waves that run against it fade.
 - The same water and air carry their momentum through the sides.
 - The pressure leaves out the weight of the water below the still level. What remains of
   gravity acts where the density changes, in proportion to the height of the surface. Still
@@ -252,8 +254,8 @@ flow.fill(|[x, _, z]| x < 0.1 && z < 0.2)?;
 The volume of the water changes only by what the pressure leaves of the net flow. In the
 cases below this was about 1e-6 of it.
 
-There is no surface tension. The grid cannot turn. At the inlet
-the stream has a fixed level and speed.
+There is no surface tension. The grid cannot turn. At the inlet the stream has a fixed level
+and speed, unless a sea gives it waves.
 
 ### Checks
 
@@ -261,6 +263,51 @@ the stream has a fixed level and speed.
   theory, with and without a finer box across part of the surface.
 - The [dam break](voxel-dam-break.md) follows the measurements as closely as in the older
   solver.
+
+### Waves that fill the tank
+
+`set_sea` fills the tank with waves and keeps them up. Call it before the first step:
+
+```rust
+let wave = FlowWave { amplitude_m: 0.02, length_m: 2., heading_rad: 0., phase_rad: 0. };
+// Zones of 3 m at both ends of X, and none along Y.
+flow.set_sea(&FlowSea { waves: vec![wave], zones_m: [[3.; 2], [0.; 2]] })?;
+```
+
+- The waves add up, so a list of them makes an irregular sea. They follow linear theory for
+  the depth of the tank.
+- In the zones a force pulls the speeds of the water towards those of the waves. What a body
+  sends out fades there, while the given waves pass. No water comes or goes.
+- With an inlet the waves also enter with the stream, and run with or against it.
+- Without waves the zones calm the water, like a beach.
+- A zone should be 1.5 times as long as the waves. Shorter ones send back more: 1.4% at one
+  length and 12% at half a length.
+
+The [example](../../examples/voxel_flow_sea.rs) measures the waves in the middle of a
+channel after 12 periods. They are 2 m long and 4 cm high, in water 1 m deep:
+
+```sh
+cargo run --release --features parallel,cuda --example voxel_flow_sea -- 64 1.5 0.02 1 cuda
+```
+
+| Stream in m/s | Cubes per wave | Height over the given one | Degrees ahead | Waves that run back |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 16 | 0.985 | -29 | 1.6% |
+| | 32 | 1.001 | -6.6 | 0.9% |
+| | 64 | 1.002 | 0.4 | 0.9% |
+| | 128 | 0.998 | 2.1 | 1.1% |
+| 1 | 16 | 0.943 | -13 | |
+| | 32 | 0.994 | -3.6 | |
+| | 64 | 0.999 | 0.0 | |
+| | 128 | 1.000 | 0.6 | |
+| 3 | 64 | 0.995 | -0.5 | |
+
+Waves of this height run ahead of linear theory by 2.1 degrees over the three lengths between
+the zone and the middle of the next one. In a stream of 1 m/s waves cannot run back, because
+their energy is slower than the stream.
+
+Steeper waves run faster than the zones expect. With a height of 8% of their length they
+are 34 degrees ahead and 10% lower in the middle of the channel.
 
 ### Waves behind a hydrofoil
 
@@ -277,22 +324,22 @@ Heights of the surface in chords, as means of the last 5 of 25 chords of travel:
 | | 32 cubes per chord | 64 | 32, finer tail | Computed elsewhere | Measured |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | First trough | -0.047 | -0.046 | -0.048 | -0.055 | -0.057 |
-| First crest | 0.023 | 0.023 | 0.024 | 0.028 | 0.037 |
-| Second trough | -0.025 | -0.025 | -0.026 | -0.032 | -0.037 |
-| Second crest | 0.029 | 0.030 | 0.031 | 0.030 | 0.036 |
-| Third trough | -0.024 | -0.025 | -0.026 | -0.027 | -0.032 |
+| First crest | 0.024 | 0.023 | 0.024 | 0.028 | 0.037 |
+| Second trough | -0.026 | -0.025 | -0.027 | -0.032 | -0.037 |
+| Second crest | 0.032 | 0.031 | 0.032 | 0.030 | 0.036 |
+| Third trough | -0.027 | -0.026 | -0.028 | -0.027 | -0.032 |
 
 The last two columns are read from Figure 9 of
 [this paper](https://arxiv.org/pdf/2002.04885), so they are known to about 0.001.
 
 - The waves are 2.0 chords long, as measured and as linear theory gives.
 - From the first trough to the first crest the surface rises 25% less than measured and 15%
-  less than in the computation of the paper. Later waves are 20% to 35% lower than measured.
-  Finer cubes do not change this, so the cause is not the grid.
+  less than in the computation of the paper. The next trough, crest and trough are 29%, 11%
+  and 15% lower than measured. Finer cubes do not change this, so the cause is not the grid.
 - Wall friction is a part of the cause. The wall law treats the whole layer as turbulent,
   although at this Reynolds number of 145,000 some of it is probably laminar. Without
-  viscosity the lift is 11% higher, and the heights are -0.053, 0.027, -0.029, 0.035 and
-  -0.029. That is close to the computation of the paper.
+  viscosity the lift is 11% higher, and the heights are -0.051, 0.027, -0.029, 0.036 and
+  -0.030.
 - The making of waves itself is right. A section at 0°, 1.5 chords deep at a Froude number
   of 0.816, leaves waves of 0.022 to 0.027 chords, and linear theory gives 0.027. Their
   length is 4.2 chords in both.
@@ -317,22 +364,25 @@ the last period of the waves that the start leaves:
 
 | Froude number | Cubes per length | Total | Friction | Pressure | Cubes | Time on the GPU |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.316 | 64 | 4.36 | 2.78 | 1.58 | 35,000 | 14 s |
-| | 128 | 4.90 | 3.09 | 1.80 | 84,000 | 65 s |
-| | 256 | 4.71 | 3.20 | 1.51 | 281,000 | 171 s |
-| | 512 | 4.62 | 3.12 | 1.50 | 1,836,000 | 12 minutes |
+| 0.316 | 64 | 4.44 | 2.77 | 1.66 | 35,000 | 11 s |
+| | 128 | 4.93 | 3.09 | 1.83 | 84,000 | 41 s |
+| | 256 | 4.67 | 3.19 | 1.47 | 281,000 | 2 minutes |
+| | 512 | 4.60 | 3.11 | 1.48 | 1,836,000 | 9 minutes |
 | | Fitted grid | 4.81 | 3.16 | 1.65 | | |
 | | Measured | 4.80 | | | | |
-| 0.25 | 128 | 4.26 | 3.23 | 1.03 | 84,000 | 46 s |
-| | 256 | 4.13 | 3.37 | 0.76 | 281,000 | 162 s |
+| 0.25 | 128 | 4.28 | 3.23 | 1.05 | 84,000 | 44 s |
+| | 256 | 4.13 | 3.36 | 0.77 | 281,000 | 2 minutes |
 | | Measured | 4.20 | | | | |
 
 The hull travels 10 lengths, and 7.5 with 512 cubes.
 
-- With 256 cubes the total is 2% below the measurement at both speeds.
-- With 512 cubes it is 4% below. The friction is then within 1.5% of the solution on a
-  fitted grid, but the pressure drag is 9% too low. So the good totals with fewer cubes
-  owe something to chance. The cause is not known yet.
+- With 256 cubes the total is 3% below the measurement at the higher speed and 2% at the
+  lower one.
+- With 512 cubes it is 4% below. The friction is then within 2% of the solution on a fitted
+  grid, but the pressure drag is 10% too low. So the good totals with fewer cubes owe
+  something to chance. The cause is not known yet.
+- The ends of the boxes explain little of it. With twice as much room in each box the
+  pressure drag at 256 cubes rises from 1.47 to 1.54.
 - The boxes are smaller with finer cubes, so the cubes at a given distance from the hull are
   not always finer. This may hide a part of the change with resolution.
 - The older solver took 1.7 hours for 120 voxels per length.
@@ -409,9 +459,9 @@ cargo run --release --features parallel,cuda --example voxel_flow_wavemaker -- 6
 
 | Cubes per m | Height over stroke, 5 m away | 6 m away | Power in W/m | Time on the GPU |
 | ---: | ---: | ---: | ---: | ---: |
-| 16 | 1.384 | 1.116 | 9.29 | 9 s |
-| 32 | 1.375 | 1.296 | 12.19 | 20 s |
-| 64 | 1.391 | 1.361 | 13.27 | 72 s |
+| 16 | 1.381 | 1.115 | 9.24 | 11 s |
+| 32 | 1.371 | 1.297 | 12.14 | 20 s |
+| 64 | 1.388 | 1.365 | 13.27 | 46 s |
 | Linear theory | 1.393 | 1.393 | 13.54 | |
 
 With 128 cubes the finest box must end close behind the gauges, and what it sends back
@@ -452,8 +502,8 @@ cargo run --release --features parallel,cuda --example voxel_flow_heave -- 32 0.
 | Cubes per diameter | 1 | 2 | 3 | 4 | 5 | 6 | Time of turn 6 | Time on the GPU |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 16 | -0.910 | 0.629 | -0.497 | 0.336 | -0.276 | 0.171 | 2.992 | 4 s |
-| 32 | -0.886 | 0.660 | -0.493 | 0.377 | -0.276 | 0.212 | 2.989 | 8 s |
-| 64 | -0.876 | 0.653 | -0.477 | 0.366 | -0.260 | 0.203 | 2.996 | 47 s |
+| 32 | -0.886 | 0.661 | -0.493 | 0.375 | -0.274 | 0.210 | 2.990 | 9 s |
+| 64 | -0.876 | 0.653 | -0.478 | 0.366 | -0.261 | 0.204 | 2.998 | 40 s |
 | Linear theory | -0.867 | 0.635 | -0.465 | 0.346 | -0.257 | 0.191 | 2.988 | |
 
 Times are in periods of 0.76 s, the measured one. The theory is for deep water and small
@@ -463,6 +513,24 @@ hand.
 
 With a drop of half a diameter the first turns come later, at 0.554 and 1.076 periods, with
 -0.853 and 0.675 of the drop at 32 cubes.
+
+The [buoy](../../examples/voxel_flow_buoy.rs) is the same sphere in waves of 2% of their
+length in height, where it can only heave. Zones on all four sides keep up the waves. Heave
+over the height of the waves, at 32 cubes per diameter and as a mean of periods 10 to 12:
+
+```sh
+cargo run --release --features parallel,cuda --example voxel_flow_buoy -- 32 1.5 cuda
+```
+
+| Length of the waves in m | Period in s | Heave | Linear theory | Time on the GPU |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.9 | 0.759 | 1.76 | 1.86 | 64 s |
+| 1.2 | 0.876 | 1.45 | 1.45 | 83 s |
+| 1.5 | 0.980 | 1.20 | 1.21 | 117 s |
+| 2.0 | 1.135 | 1.08 | 1.09 | 172 s |
+
+The shortest waves meet the sphere at its own period, where small losses count most. With 16
+cubes the heave in waves of 1.5 m is 1.19.
 
 ## Limits
 
