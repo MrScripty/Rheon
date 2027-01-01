@@ -273,14 +273,18 @@ impl Body {
         pressure: impl Fn(usize) -> f64,
         out: &mut [FlowLoad],
     ) {
+        self.add_pushes(f, density, pressure, out);
+        self.add_drag(friction, density, out);
+    }
+
+    pub fn add_pushes(
+        &self,
+        f: &Fields,
+        density: f64,
+        pressure: impl Fn(usize) -> f64,
+        out: &mut [FlowLoad],
+    ) {
         let side = f.patch.h * f.patch.h * density;
-        let add = |force: [f64; 3], at: [f64; 3], sum: &mut [f64; 3], moment: &mut [f64; 3]| {
-            for (d, (sum, moment)) in sum.iter_mut().zip(moment).enumerate() {
-                let (a, b) = ((d + 1) % 3, (d + 2) % 3);
-                *sum += force[d];
-                *moment += at[a] * force[b] - at[b] * force[a];
-            }
-        };
         for push in &self.pushes {
             let force = push.part.map(|v| v * pressure(push.cell) * side);
             let load = &mut out[push.body];
@@ -291,11 +295,23 @@ impl Body {
                 &mut load.pressure_nm,
             );
         }
+    }
+
+    pub fn add_drag(&self, friction: &Friction, density: f64, out: &mut [FlowLoad]) {
         for (w, friction) in self.walls.iter().zip(&friction.0) {
             let force = friction.map(|v| -v * density);
             let load = &mut out[w.body];
             add(force, w.center, &mut load.friction_n, &mut load.friction_nm);
         }
+    }
+}
+
+/// Add a force at a place to a sum and to a moment about the origin.
+fn add(force: [f64; 3], at: [f64; 3], sum: &mut [f64; 3], moment: &mut [f64; 3]) {
+    for (d, (sum, moment)) in sum.iter_mut().zip(moment).enumerate() {
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        *sum += force[d];
+        *moment += at[a] * force[b] - at[b] * force[a];
     }
 }
 

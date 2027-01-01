@@ -260,27 +260,31 @@ impl Device {
             (mirrors(f), under.collect(), cells.collect())
         });
         let lists: Vec<(Vec<_>, Vec<_>, Vec<_>)> = lists.collect();
-        let rooms = levels
-            .iter()
-            .zip(&lists)
-            .map(|(f, (mirror, under, cells))| {
-                let end = |e: End| {
-                    [
-                        e == End::Slip,
-                        matches!(e, End::Slip | End::Inlet),
-                        e == End::Parent,
-                    ]
-                };
-                FlowRoom {
-                    origin: f.patch.origin,
-                    ends: f.patch.ends.map(|e| e.map(end)),
-                    mirror,
-                    under,
-                    cells,
-                }
-            });
+        let rooms =
+            levels
+                .iter()
+                .zip(&lists)
+                .enumerate()
+                .map(|(l, (f, (mirror, under, cells)))| {
+                    let end = |e: End| {
+                        [
+                            e == End::Slip,
+                            matches!(e, End::Slip | End::Inlet),
+                            e == End::Parent,
+                        ]
+                    };
+                    FlowRoom {
+                        origin: f.patch.origin,
+                        ends: f.patch.ends.map(|e| e.map(end)),
+                        mirror,
+                        under,
+                        cells,
+                        volume: moving.volumes(l),
+                    }
+                });
         let rooms: Vec<_> = rooms.collect();
-        self.0.add_movers(&shapes, &rooms)
+        self.0.add_movers(&shapes, &rooms)?;
+        self.place(moving, levels, 0., 1.)
     }
 
     /// Place the bodies for a step, a part of its longest time, and move them

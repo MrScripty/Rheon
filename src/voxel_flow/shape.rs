@@ -1,5 +1,5 @@
 //! Distance from the surface of a body, on a grid that moves with it, and the
-//! open parts of squares that follow from it.
+//! open parts of squares and cubes that follow from it.
 use crate::{CollisionMesh, parallel::for_each_row_of};
 
 /// Spacing of the exact distances that the values far away lie between.
@@ -190,6 +190,25 @@ fn triangle(v: [f64; 3]) -> f64 {
     }
 }
 
+/// Positive part of a tetrahedron for values at its corners.
+fn tetrahedron(mut v: [f64; 4]) -> f64 {
+    v.sort_by(|a, b| b.total_cmp(a));
+    let [a, b, c, d] = v;
+    let cube = |v: f64| v * v * v;
+    if d >= 0. {
+        1.
+    } else if c > 0. {
+        1. - cube(d) / ((d - a) * (d - b) * (d - c))
+    } else if b > 0. {
+        let top = a * a * b * b - (c + d) * a * b * (a + b) + c * d * (a * a + a * b + b * b);
+        top / ((a - c) * (a - d) * (b - c) * (b - d))
+    } else if a > 0. {
+        cube(a) / ((a - b) * (a - c) * (a - d))
+    } else {
+        0.
+    }
+}
+
 /// Positive part of a square. The corners follow each other around it.
 pub(super) fn square(v: [f64; 4]) -> f64 {
     if v.iter().all(|&v| v > 0.) {
@@ -203,9 +222,60 @@ pub(super) fn square(v: [f64; 4]) -> f64 {
     0.25 * parts.sum::<f64>()
 }
 
+/// Positive part of a cube, with X as the fastest index of the corners. Its
+/// sides are divided as in [square].
+pub(super) fn cube(v: [f64; 8]) -> f64 {
+    if v.iter().all(|&v| v > 0.) {
+        return 1.;
+    }
+    if v.iter().all(|&v| v <= 0.) {
+        return 0.;
+    }
+    const SIDES: [[usize; 4]; 6] = [
+        [0, 2, 6, 4],
+        [1, 3, 7, 5],
+        [0, 1, 5, 4],
+        [2, 3, 7, 6],
+        [0, 1, 3, 2],
+        [4, 5, 7, 6],
+    ];
+    let center = 0.125 * v.iter().sum::<f64>();
+    let side = |s: [usize; 4]| {
+        let w = s.map(|k| v[k]);
+        let middle = 0.25 * w.iter().sum::<f64>();
+        let parts = (0..4).map(|k| tetrahedron([w[k], w[(k + 1) % 4], middle, center]));
+        parts.sum::<f64>()
+    };
+    SIDES.into_iter().map(side).sum::<f64>() / 24.
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planes_cut_exact_parts_of_squares_and_cubes() {
+        for (n, a) in [
+            ([1., 0., 0.], 0.3),
+            ([0.2, 0.3, 0.5], 0.31),
+            ([0.6, -0.2, 0.2], 0.1),
+            ([-0.5, -0.3, 0.2], -0.35),
+        ] {
+            let value = |x: [f64; 3]| (0..3).map(|d| n[d] * x[d]).sum::<f64>() - a;
+            let corner = |k: usize| value([k & 1, k >> 1 & 1, k >> 2].map(|v| v as f64));
+            const N: usize = 60;
+            let at = |i: usize| (i as f64 + 0.5) / N as f64;
+            let all =
+                (0..N * N * N).filter(|i| value([at(i % N), at(i / N % N), at(i / (N * N))]) > 0.);
+            let whole = all.count() as f64 / (N * N * N) as f64;
+            let part = cube(std::array::from_fn(corner));
+            assert!((part - whole).abs() < 2e-3, "{part} for {whole}");
+            let flat = (0..N * N).filter(|i| value([at(i % N), at(i / N), 0.]) > 0.);
+            let whole = flat.count() as f64 / (N * N) as f64;
+            let part = square([0, 1, 3, 2].map(corner));
+            assert!((part - whole).abs() < 1e-2, "{part} for {whole}");
+        }
+    }
 
     #[test]
     fn lines_cut_exact_parts_of_squares() {
@@ -236,5 +306,24 @@ mod tests {
         assert!((far - 1.5).abs() < 0.05, "{far}");
         let inner = shape.distance([0.02, 0.01, 0.]);
         assert!((-0.5..-0.3).contains(&inner), "{inner}");
+        const N: usize = 24;
+        let h = 1.2 / N as f64;
+        let mut solid = 0.;
+        for k in 0..N * N * N {
+            let c = [k % N, k / N % N, k / (N * N)];
+            let v = std::array::from_fn(|t| {
+                let high = [t & 1, t >> 1 & 1, t >> 2];
+                shape.distance(std::array::from_fn(|d| (c[d] + high[d]) as f64 * h - 0.6))
+            });
+            solid += (1. - cube(v)) * h * h * h;
+        }
+        // Volume inside of the flat facets.
+        let corners = |t: &[usize; 3]| t.map(|i| mesh.vertices()[i]);
+        let parts = mesh.triangles().iter().map(corners).map(|[a, b, c]| {
+            let d = |i: usize, j: usize| b[i] * c[j] - b[j] * c[i];
+            (a[0] * d(1, 2) + a[1] * d(2, 0) + a[2] * d(0, 1)) / 6.
+        });
+        let exact = parts.sum::<f64>();
+        assert!((solid / exact - 1.).abs() < 0.01, "{solid} for {exact}");
     }
 }

@@ -138,6 +138,54 @@ fn a_pose_turns_about_its_origin() {
     assert!(pose.valid());
 }
 
+/// A tank with water up to zero and a box around its middle.
+fn pool() -> FlowGrid {
+    let mut grid = super::surface_tests::tank([3.; 3], 0.125);
+    grid.refine(0, [[-0.75, 0.75], [-0.75, 0.75], [-1., 1.]])
+        .unwrap();
+    grid
+}
+
+#[test]
+fn a_sphere_dips_into_water_without_loss() {
+    let settings = super::surface_tests::water(0.);
+    let mut flow = VoxelFlow::with_moving(&pool(), &[], &[&sphere()], settings, MEMORY).unwrap();
+    let pose = FlowPose {
+        place_m: [0.01, 0.02, 0.6],
+        ..FlowPose::default()
+    };
+    flow.set_pose(0, pose).unwrap();
+    let before = flow.water_m3();
+    let (way, end) = (0.6, 1.5);
+    while flow.time_s() < end {
+        let longest = (end - flow.time_s()).min(0.02);
+        let phase = PI * (flow.time_s() + longest) / end;
+        let down = -0.5 * way * PI / end * phase.sin();
+        let motion = FlowMotion {
+            velocity_m_s: [0., 0., down],
+            ..FlowMotion::default()
+        };
+        flow.set_motion(0, motion).unwrap();
+        flow.step(longest).unwrap();
+    }
+    let lost = flow.water_m3() / before - 1.;
+    assert!(lost.abs() < 3e-4, "{lost}");
+    // Afterwards it rests. The mean force carries the water that it displaces,
+    // which has raised the level.
+    flow.set_motion(0, FlowMotion::default()).unwrap();
+    flow.step(1e-3).unwrap();
+    let (start, mut sum) = (flow.time_s(), 0.);
+    while flow.time_s() < start + 4. {
+        let step = flow.step(0.02).unwrap();
+        sum += step.dt_s * flow.loads()[0].force_n()[2];
+    }
+    let mean = sum / (flow.time_s() - start);
+    // Half of the sphere and the raised level, which solve
+    // 9 rise = volume(rise) for a tank of 9 m².
+    let expected = 1000. * 9.81 * 0.2868;
+    assert!((mean / expected - 1.).abs() < 0.04, "{mean} for {expected}");
+}
+
 #[test]
 fn nearly_closed_cells_at_the_end_of_a_box_stay_calm() {
     // The sphere passes the upper end of the box in small steps.

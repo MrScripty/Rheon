@@ -5,11 +5,11 @@
 //! the open and the covered part of all sides of a cell adds up to zero, and
 //! a body that only moves neither takes nor gives volume.
 use super::{
-    FlowError, FlowMotion, FlowPose,
+    FlowError, FlowLoad, FlowMotion, FlowPose,
     body::{Body, Push, SLIT, hide, mass_of},
     fields::Fields,
     grid::{End, PAD},
-    shape::{Shape, square},
+    shape::{Shape, cube, square},
 };
 use crate::{
     CollisionMesh,
@@ -139,8 +139,9 @@ impl Mover {
 
     /// Move over a step that takes a part of its longest time. The speeds
     /// change evenly. So the jump of the speeds between steps fits the time
-    /// of each step, and with it the force. Returns the pose in the middle.
-    fn walk(&mut self, dt: f64, part: f64) -> FlowPose {
+    /// of each step, and with it the force. Returns the pose for the openings,
+    /// in the middle of the step or `late` at its end.
+    fn walk(&mut self, dt: f64, part: f64, late: bool) -> FlowPose {
         if dt == 0. {
             return self.pose;
         }
@@ -150,6 +151,12 @@ impl Mover {
             self.target
         };
         self.started = true;
+        if late {
+            // The water moves with the old speeds, and so does the body.
+            self.pose = self.pose.after(&start, dt);
+            self.motion = start.towards(&self.target, part);
+            return self.pose;
+        }
         self.motion = start.towards(&self.target, part);
         let middle = self
             .pose
@@ -181,6 +188,7 @@ impl Mover {
 struct Base {
     open: [Vec<f64>; 3],
     give: [Vec<f64>; 3],
+    volume: Vec<f64>,
     #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
     light: [Vec<f64>; 3],
 }
@@ -195,6 +203,10 @@ pub(super) struct Moving {
     poses: Vec<FlowPose>,
     /// Change of the mean pressure during a step.
     change: Vec<Vec<f64>>,
+    /// Whether the openings belong to the end of a step, as with water.
+    late: bool,
+    /// Friction on all bodies in the last step, if it acts before they move.
+    pub drag: Vec<FlowLoad>,
     /// Number of the first moving body.
     first: usize,
 }
@@ -206,6 +218,8 @@ struct Cover {
     parts: [Vec<f64>; 3],
     /// Distance of the middle of each cell.
     middle: Vec<f64>,
+    /// Covered part of each cell, if the flow needs it.
+    solid: Vec<f64>,
 }
 
 impl Cover {
@@ -239,6 +253,23 @@ impl Cover {
             });
             part
         });
+        let mut solid = vec![
+            0.;
+            if f.volume.is_empty() {
+                0
+            } else {
+                layer * size[2]
+            }
+        ];
+        for_each_row_of(&mut solid, layer, |k, plane| {
+            for (q, v) in plane.iter_mut().enumerate() {
+                let n = q % size[0] + stride[1] * (q / size[0]) + stride[2] * k;
+                *v = 1.
+                    - cube(std::array::from_fn(|t| {
+                        nodes[n + (t & 1) + (t >> 1 & 1) * stride[1] + (t >> 2) * stride[2]]
+                    }));
+            }
+        });
         let mut middle = vec![0.; layer * size[2]];
         for_each_row_of(&mut middle, layer, |k, plane| {
             for (q, v) in plane.iter_mut().enumerate() {
@@ -250,6 +281,7 @@ impl Cover {
             size,
             parts,
             middle,
+            solid,
         }
     }
 
@@ -289,6 +321,7 @@ impl Moving {
             Base {
                 open: f.open.clone(),
                 give: f.give.clone(),
+                volume: f.volume.clone(),
                 #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
                 light: f.light.clone(),
             }
@@ -300,6 +333,8 @@ impl Moving {
             regions: vec![None; levels.len()],
             poses: movers.iter().map(|m| m.pose).collect(),
             movers,
+            late: !levels[0].volume.is_empty(),
+            drag: Vec::new(),
             first,
         }
     }
@@ -313,6 +348,7 @@ impl Moving {
                 f.give[d].copy_from_slice(&base.give[d]);
                 f.light[d].copy_from_slice(&base.light[d]);
             }
+            f.volume.copy_from_slice(&base.volume);
         }
     }
 
@@ -325,6 +361,12 @@ impl Moving {
             let poses = self.poses.clone();
             self.place(l, &mut f[0], a, finer, &poses);
         }
+    }
+
+    /// Volumes of the cells of a box without the moving bodies.
+    #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+    pub fn volumes(&self, l: usize) -> &[f64] {
+        &self.base[l].volume
     }
 
     /// Cells that the part of a body in a box may have in any pose.
@@ -350,7 +392,8 @@ impl Moving {
         dt: f64,
         part: f64,
     ) -> Vec<(Option<Region>, Vec<Option<Region>>)> {
-        self.poses = self.movers.iter_mut().map(|m| m.walk(dt, part)).collect();
+        let movers = self.movers.iter_mut();
+        self.poses = movers.map(|m| m.walk(dt, part, self.late)).collect();
         let each = levels.iter().zip(&mut self.regions).map(|(f, last)| {
             let bodies = self.movers.iter().zip(&self.poses);
             let all: Vec<_> = bodies.map(|(m, pose)| m.region(pose, f)).collect();
@@ -381,7 +424,7 @@ impl Moving {
     /// end.
     pub fn advance(&mut self, levels: &mut [Fields], fixed: &[Body], dt: f64, part: f64) {
         let bodies = self.movers.iter_mut();
-        let poses: Vec<FlowPose> = bodies.map(|m| m.walk(dt, part)).collect();
+        let poses: Vec<FlowPose> = bodies.map(|m| m.walk(dt, part, self.late)).collect();
         for l in (0..levels.len()).rev() {
             let (a, finer) = levels.split_at_mut(l + 1);
             let (a, f) = a.split_at_mut(l);
@@ -424,6 +467,13 @@ impl Moving {
             });
             each_row(s.m, dirty, &mut f.carry[d], |_, out| out.fill(0.));
         }
+        let room = |r: Region| r.map(|[a, b]| [a, b - 1]);
+        if !f.volume.is_empty() {
+            each_row(s.m, room(dirty), &mut f.volume, |c, out| {
+                let q = s.at(c);
+                out.copy_from_slice(&base.volume[q..][..out.len()]);
+            });
+        }
         let mut covers = Vec::new();
         for ((m, pose), region) in self.movers.iter().zip(poses).zip(all) {
             let Some(region) = region else {
@@ -431,6 +481,13 @@ impl Moving {
                 continue;
             };
             let cover = Cover::new(m, pose, f, region);
+            if !f.volume.is_empty() {
+                each_row(s.m, region, &mut f.volume, |c, out| {
+                    for (v, solid) in out.iter_mut().zip(&cover.solid[cover.at(c)..]) {
+                        *v = (*v - solid).max(0.);
+                    }
+                });
+            }
             let wide = region.map(|[a, b]| [a, b + 1]);
             let (origin, h) = (f.patch.origin, f.patch.h);
             for d in 0..3 {
@@ -481,6 +538,7 @@ impl Moving {
         let children = finer.iter().filter(|g| g.patch.parent == l);
         for g in children.clone() {
             g.restrict_cover(f, dirty);
+            g.restrict_volume(f);
         }
         let ends = |end: End| {
             (0..3).any(|d| {
@@ -601,6 +659,11 @@ impl Moving {
         if at_parent && l > 0 {
             f.join(outer[f.patch.parent].patch.shape);
         }
+    }
+
+    /// Part of a box that the last motion changed.
+    pub fn region(&self, l: usize) -> Option<Region> {
+        self.regions[l]
     }
 
     /// Add the flow of the covered sides to that of each cell.

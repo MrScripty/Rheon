@@ -152,6 +152,8 @@ pub struct FlowRoom<'a> {
     pub under: &'a [[i32; 6]],
     /// Cells that the part of each body may have.
     pub cells: &'a [i32],
+    /// Volume for fluid in each cell without the moving bodies, with water.
+    pub volume: &'a [f64],
 }
 
 /// Distance from a body on a grid that moves with it.
@@ -247,6 +249,7 @@ unsafe extern "C" {
         integers: *const i32,
         lists: *const *const i32,
         rooms: *const i32,
+        volumes: *const *const f64,
     ) -> i32;
     fn rheon_flow_place(owner: *mut c_void, poses: *const FlowPlace, ranges: *const i32) -> i32;
     fn rheon_flow_start(owner: *mut c_void, settings: *const f64, report: *mut f64) -> i32;
@@ -543,7 +546,7 @@ impl FlowDevice {
 
     /// Let bodies move through the boxes, whose fields must not hold them yet.
     pub fn add_movers(&mut self, shapes: &[FlowShape], rooms: &[FlowRoom]) -> Result<(), Error> {
-        check(self.loads.is_empty() && !shapes.is_empty() && !self.water)?;
+        check(self.loads.is_empty() && !shapes.is_empty())?;
         check(rooms.len() == self.sizes.len())?;
         for s in shapes {
             let fits = s.counts.iter().all(|n| (2..1 << 20).contains(n));
@@ -552,6 +555,7 @@ impl FlowDevice {
         }
         for (a, &len) in rooms.iter().zip(&self.sizes) {
             let inside = |q: &i32| (0..len as i32).contains(q);
+            check(a.volume.len() == if self.water { len } else { 0 })?;
             let mirrors = a.mirror.iter();
             check(
                 a.cells.len() == shapes.len()
@@ -592,6 +596,7 @@ impl FlowDevice {
             })
             .collect();
         let cells: Vec<i32> = rooms.iter().flat_map(|a| a.cells.iter().copied()).collect();
+        let volumes: Vec<_> = rooms.iter().map(|a| a.volume.as_ptr()).collect();
         // SAFETY: The checks above fixed all lengths and indices. The call
         // copies the arrays before it returns.
         status("moving bodies", unsafe {
@@ -605,6 +610,7 @@ impl FlowDevice {
                 integers.as_ptr(),
                 lists.as_ptr(),
                 cells.as_ptr(),
+                volumes.as_ptr(),
             )
         })?;
         self.loads = vec![[[0.; 3]; 4]; shapes.len()];

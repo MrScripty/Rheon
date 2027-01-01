@@ -99,6 +99,49 @@ __device__ double square(const double* v) {
     return 0.25 * sum;
 }
 
+// Positive part of a tetrahedron and of a cube, with X as the fastest index.
+__device__ double tetrahedron(double a, double b, double c, double d) {
+    const auto order = [](double& x, double& y) {
+        const double high = x < y ? y : x, low = x < y ? x : y;
+        x = high;
+        y = low;
+    };
+    order(a, b);
+    order(c, d);
+    order(a, c);
+    order(b, d);
+    order(b, c);
+    if (d >= 0) return 1.0;
+    if (c > 0) return 1.0 - cube(d) / ((d - a) * (d - b) * (d - c));
+    if (b > 0) {
+        const double top = a * a * b * b - (c + d) * a * b * (a + b) +
+                           c * d * (a * a + a * b + b * b);
+        return top / ((a - c) * (a - d) * (b - c) * (b - d));
+    }
+    return a > 0 ? cube(a) / ((a - b) * (a - c) * (a - d)) : 0.0;
+}
+__device__ double filled(const double* v) {
+    int count = 0;
+    double center = 0, sum = 0;
+    for (int k = 0; k < 8; ++k) {
+        count += v[k] > 0;
+        center += 0.125 * v[k];
+    }
+    if (count == 8) return 1.0;
+    if (count == 0) return 0.0;
+    for (int side = 0; side < 6; ++side) {
+        const int d = side / 2, e = d == 0 ? 1 : 0, f = d == 2 ? 1 : 2;
+        const int low = side % 2 << d, across[4] = {0, 1 << e, 1 << e | 1 << f, 1 << f};
+        double w[4], middle = 0;
+        for (int k = 0; k < 4; ++k) {
+            w[k] = v[low + across[k]];
+            middle += 0.25 * w[k];
+        }
+        for (int k = 0; k < 4; ++k) sum += tetrahedron(w[k], w[(k + 1) % 4], middle, center);
+    }
+    return sum / 24.0;
+}
+
 // Part of the low side of a cell that a body covers.
 __device__ double covered(const Level& a, const Mover& m, int d, const int* c) {
     const int e = (d + 1) % 3, f = (d + 2) % 3;
@@ -202,6 +245,116 @@ struct MirrorOpen {
     __device__ void operator()(int i) const {
         const int* c = a.mirror + 3 * i;
         a.open[c[0]][c[1]] = a.open[c[0]][c[2]];
+    }
+};
+
+// Room for the water in the cells of a part of a box: first the volume
+// without the bodies, then less by each of them.
+struct TakeVolume {
+    Level a;
+    Range r;
+    __device__ void operator()(int i) const {
+        int c[3];
+        r.place(i, c);
+        const int q = a.s.at(c[0], c[1], c[2]);
+        a.room[q] = a.volume[q];
+    }
+};
+struct FillVolume {
+    Level a;
+    Mover m;
+    Range r;
+    __device__ void operator()(int i) const {
+        int c[3];
+        r.place(i, c);
+        double v[8];
+        for (int k = 0; k < 8; ++k) {
+            const int high[3] = {k & 1, k >> 1 & 1, k >> 2};
+            double x[3];
+            for (int d = 0; d < 3; ++d) x[d] = a.origin[d] + a.h * (c[d] + high[d]);
+            v[k] = m.distance(x);
+        }
+        const int q = a.s.at(c[0], c[1], c[2]);
+        a.room[q] = fmax(a.room[q] - (1.0 - filled(v)), 0.0);
+    }
+};
+struct FindRoom {
+    Level a;
+    Range r;
+    __device__ void operator()(int i) const {
+        int c[3];
+        r.place(i, c);
+        const int q = a.s.at(c[0], c[1], c[2]);
+        double sides = 0;
+        for (int d = 0; d < 3; ++d) sides += a.open[d][q] + a.open[d][q + a.s.stride[d]];
+        a.room[q] = fmax(a.room[q], sides / 6.0);
+    }
+};
+struct RestrictRoom {
+    Level a, outer;
+    Range r;
+    __device__ void operator()(int i) const {
+        int c[3];
+        r.place(i, c);
+        const int q = a.s.at(2 * (c[0] - a.low[0]), 2 * (c[1] - a.low[1]), 2 * (c[2] - a.low[2]));
+        double sum = 0;
+        for (int k = 0; k < 8; ++k)
+            sum += a.room[q + (k & 1) + (k >> 1 & 1) * a.s.stride[1] + (k >> 2) * a.s.stride[2]];
+        outer.room[outer.s.at(c[0], c[1], c[2])] = 0.125 * sum;
+    }
+};
+// Where closed cells take their water from, for three layers. The low six
+// bits have the meaning of Cover, and the next ones number the layer. Zero is
+// an open cell, and 255 one farther inside.
+struct FindHidden {
+    Level a;
+    Range r;
+    int layer; // 0 to begin
+    __device__ bool known(int q) const { return a.source[q] >> 6 < layer && a.source[q] != 255; }
+    __device__ void operator()(int i) const {
+        int c[3];
+        r.place(i, c);
+        const int q = a.s.at(c[0], c[1], c[2]), sy = a.s.stride[1], sz = a.s.stride[2];
+        if (layer == 0) {
+            a.source[q] = a.room[q] > 0 ? 0 : 255;
+            return;
+        }
+        if (a.source[q] != 255) return;
+        const int near[4] = {q - 1, q + 1, q - sy, q + sy};
+        int from = 0;
+        for (int k = 0; k < 4; ++k) from |= known(near[k]) << k;
+        if (!from) from = known(q + sz) ? 16 : known(q - sz) ? 32 : 0;
+        // The layers are 1 to 3, and the code of the third stays below 255.
+        if (from) a.source[q] = (unsigned char)(from | layer << 6);
+    }
+};
+struct CoverNear {
+    Level a;
+    Range r;
+    int layer;
+    __device__ void operator()(int i) const {
+        int c[3];
+        r.place(i, c);
+        const int q = a.s.at(c[0], c[1], c[2]), code = a.source[q];
+        if (code != 255 && code >> 6 == layer && layer > 0) cover_cell(a, q, code & 63);
+    }
+};
+
+// Partly filled cells lose the water that a body pushes out of them. The
+// sweeps treat all cells as full or empty there.
+struct Settle {
+    Level a;
+    Range r;
+    double dt;
+    __device__ void operator()(int i) const {
+        int c[3];
+        r.place(i, c);
+        const int q = a.s.at(c[0], c[1], c[2]);
+        double pushed = 0;
+        for (int d = 0; d < 3; ++d) pushed += a.carry[d][q] - a.carry[d][q + a.s.stride[d]];
+        if (a.room[q] <= 0 || pushed == 0) return;
+        const double change = dt / a.h / a.room[q] * pushed;
+        a.f[q] = clamp01(a.f[q] + (a.first[q] - a.full[q]) * change);
     }
 };
 
@@ -363,6 +516,8 @@ struct SkinFriction {
         double open = 0;
         for (int d = 0; d < 3; ++d) open += a.open[d][q] + a.open[d][q + a.s.stride[d]];
         if (!(open > 0)) return;
+        const bool air = a.surface && !(a.f[q] > 0.5);
+        const double own = air ? a.air_nu : nu, thick = air ? a.air : 1.0;
         const double reach = 1.5;
         double slide[2][3];
         for (int k = 0; k < 2; ++k) {
@@ -375,7 +530,7 @@ struct SkinFriction {
             }
             for (int d = 0; d < 3; ++d) slide[k][d] -= through * w.normal[d];
         }
-        wall_force(slide, nu, reach * a.h, w.size * a.h * a.h, out);
+        wall_force(slide, own, reach * a.h, thick * (w.size * a.h * a.h), out);
     }
 };
 
@@ -414,6 +569,7 @@ struct SkinSlow {
 };
 
 // Pressure force and moment on a body, then those of friction, over density.
+// With water the friction acts before the bodies move, and the pressure after.
 struct Twelve {
     double v[12];
 };
@@ -421,17 +577,21 @@ struct SkinLoad {
     Level a;
     Mover m;
     Range r;
-    const double* force;
+    const double* force; // or none
+    bool pressed;
     __device__ bool operator()(int i, double* sum) const {
         int c[3];
         r.place(i, c);
         Skin w;
         if (!own(a, c) || !w.find(a, m, c)) return false;
-        const double p = a.p[a.s.at(c[0], c[1], c[2])] * a.h * a.h;
+        const int q = a.s.at(c[0], c[1], c[2]);
+        double p = a.p[q];
+        if (a.surface) p -= density(a, a.f[q]) * a.gravity * (a.base + (c[2] + 0.5) * a.h);
+        p = pressed ? p * a.h * a.h : 0.0;
         double push[3], drag[3], middle[3];
         for (int d = 0; d < 3; ++d) {
             push[d] = w.part[d] * p;
-            drag[d] = -force[3 * size_t(i) + d];
+            drag[d] = force ? -force[3 * size_t(i) + d] : 0.0;
             middle[d] = a.origin[d] + a.h * (c[d] + 0.5);
         }
         for (int d = 0; d < 3; ++d) {

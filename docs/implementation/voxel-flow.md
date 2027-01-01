@@ -1,13 +1,12 @@
 # Flow past bodies on nested boxes
 
-`rheon::voxel_flow` moves one fluid of constant density past bodies that
-keep still or turn steadily, or water with air
-above it. The tank holds cubes of equal size. Boxes inside of each other, each with half the
-spacing of the one around it, put small cubes only near the bodies. It is a
-separate and much smaller solver than
-[`voxel_material`](../../src/voxel_material/README.md), which handles moving
-bodies and heat. Use this one for the loads of bodies in air, deep in water or at
-its surface.
+`rheon::voxel_flow` moves one fluid of constant density, or water with air above it, past
+bodies that keep still, move with given speeds or turn steadily. The tank holds cubes of
+equal size. Boxes inside of each other, each with half the spacing of the one around it, put
+small cubes only near the bodies. It is a separate and much smaller solver than
+[`voxel_material`](../../src/voxel_material/README.md), which also handles bodies that the
+fluid moves, and heat. Use this one for the loads of bodies in air, deep in water or at its
+surface.
 
 ```rust
 use rheon::voxel_flow::{FlowGrid, FlowSettings, VoxelFlow};
@@ -254,7 +253,7 @@ flow.fill(|[x, _, z]| x < 0.1 && z < 0.2)?;
 The volume of the water changes only by what the pressure leaves of the net flow. In the
 cases below this was about 1e-6 of it.
 
-There is no surface tension. Bodies in water keep still, and the grid cannot turn. At the inlet
+There is no surface tension. The grid cannot turn. At the inlet
 the stream has a fixed level and speed.
 
 ### Checks
@@ -390,10 +389,41 @@ cargo run --release --features parallel,cuda --example voxel_flow_oscillation --
 The last row is the finest grid of Dütsch and others (J. Fluid Mech. 360, 1998), as quoted
 in table 2 of [this paper](https://arxiv.org/abs/1611.01447).
 
+### Moving bodies in water
+
+Bodies can move in and out of water. The water moves first, with the speeds of the last
+step. Then the bodies take their new places, and the pressure acts there. A cube that a body
+fills partly keeps that much less room for water. Cubes that a body uncovers take their
+water from those around them, and partly filled cubes lose what the body pushes out.
+
+- A sphere that dips halfway into a tank displaces water almost without loss: the volume
+  changes by less than 2 parts in 10,000. At rest it carries the weight of the displaced
+  water to 3% at 16 cubes per diameter, like a fixed sphere.
+
+The [wave maker](../../examples/voxel_flow_wavemaker.rs) moves a piston at the end of a
+channel with water 1 m deep. Linear theory gives the height of the waves for each length of
+the stroke, and the power that the piston needs. The waves are 4.2 m long and 8 cm high:
+
+```sh
+cargo run --release --features parallel,cuda --example voxel_flow_wavemaker -- 64 cuda
+```
+
+| Cubes per m | Height over stroke, 5 m away | 6 m away | Power in W/m | Time on the GPU |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 1.384 | 1.116 | 9.29 | 9 s |
+| 32 | 1.375 | 1.296 | 12.19 | 20 s |
+| 64 | 1.391 | 1.361 | 13.27 | 72 s |
+| Linear theory | 1.393 | 1.393 | 13.54 | |
+
+With 128 cubes the finest box must end close behind the gauges, and what it sends back
+lowers the height to 1.369 and the power to 12.74.
+
 ## Limits
 
 
-- Moving bodies cannot be combined with water or a turning grid yet.
+- Moving bodies cannot be combined with a turning grid yet.
+- An end of a box that crosses the surface of the water sends back about 1% of a wave. Keep
+  such ends away from where a wave matters.
 - Parts of moving bodies that are thinner than a cube may vanish. Fixed bodies and those
   that turn with the grid keep them.
 - Bodies that touch, or nearly touch, can enclose fluid that has no way out. The pressure

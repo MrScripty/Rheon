@@ -137,3 +137,36 @@ fn the_gpu_moves_bodies_like_the_host() {
     };
     same(run(), run(), 12);
 }
+
+#[test]
+fn the_gpu_moves_bodies_in_water_like_the_host() {
+    // One sphere goes into the water through the end of a box and turns. The
+    // other one leaves the water next to a fixed one.
+    let mut grid = tank([4., 2., 2.], 0.125);
+    grid.refine(0, [[-1.25, 1.5], [-0.75, 0.75], [-0.5, 0.75]])
+        .unwrap();
+    let mut settings = water(0.13);
+    settings.eddy_constant = 0.5;
+    settings.tolerance = 1e-9;
+    let mesh = sphere();
+    let run = || {
+        let free = [&mesh, &mesh];
+        let mut flow = VoxelFlow::with_moving(&grid, &[&mesh], &free, settings, MEMORY).unwrap();
+        let places = [[-1.27, 0.1, 0.5], [1.2, 0., -0.2]];
+        let speeds = [[0.1, 0.2, -1.], [0., 0., 0.8]];
+        for (k, (place_m, velocity_m_s)) in places.into_iter().zip(speeds).enumerate() {
+            let pose = FlowPose {
+                place_m,
+                ..FlowPose::default()
+            };
+            flow.set_pose(1 + k, pose).unwrap();
+            let motion = FlowMotion {
+                velocity_m_s,
+                spin_rad_s: [0.5, 1., -0.3],
+            };
+            flow.set_motion(1 + k, motion).unwrap();
+        }
+        flow
+    };
+    same(run(), run(), 20);
+}
