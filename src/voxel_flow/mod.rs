@@ -1,0 +1,333 @@
+//! One fluid of constant density that flows past fixed bodies.
+//!
+//! The tank holds cubes of equal size. Boxes inside of each other, each with
+//! half the spacing of the one around it, put small cubes only near the
+//! bodies. See `docs/implementation/voxel-flow.md`.
+mod body;
+mod fields;
+mod grid;
+mod momentum;
+mod poisson;
+mod sides;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+use crate::{CollisionMesh, CutCellError};
+use body::{Body, Friction};
+use fields::Fields;
+pub use grid::{FlowBox, FlowGrid};
+use poisson::Poisson;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FlowError {
+    /// A value is not finite, has the wrong sign or is out of range.
+    InvalidSettings,
+    /// The tank or a box has more than 1000 cells along an axis, or a box does
+    /// not fit into the one around it with two cells to spare.
+    InvalidGrid,
+    Geometry(CutCellError),
+    /// The pressure iterations did not reach the tolerance. Holds the
+    /// remaining part of it.
+    Pressure(f64),
+    /// A speed or a load is no longer finite.
+    Unstable,
+}
+
+impl fmt::Display for FlowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSettings => f.write_str("invalid flow settings"),
+            Self::InvalidGrid => {
+                f.write_str("a box of the flow grid is too large or does not fit into its parent")
+            }
+            Self::Geometry(e) => e.fmt(f),
+            Self::Pressure(rest) => {
+                write!(f, "pressure error is {rest:.1e} times the tolerance")
+            }
+            Self::Unstable => f.write_str("the flow is not finite"),
+        }
+    }
+}
+impl std::error::Error for FlowError {}
+
+impl From<CutCellError> for FlowError {
+    fn from(e: CutCellError) -> Self {
+        Self::Geometry(e)
+    }
+}
+
+/// Fluid that enters at the low end of X and leaves at the high end, where
+/// the pressure is zero. The other four walls let it slip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlowSettings {
+    pub speed_m_s: f64,
+    pub density_kg_m3: f64,
+    pub kinematic_viscosity_m2_s: f64,
+    /// Constant of the WALE model for eddies smaller than a cell, often 0.5.
+    /// Use 0 for a laminar flow.
+    pub eddy_constant: f64,
+    /// Cells that the fluid may cross per step, summed over the axes. The
+    /// largest value is 1.2.
+    pub courant: f64,
+    /// Root mean square of the net flow of the cells that may remain after a
+    /// step, in parts of the flow of the stream through one of their sides.
+    pub tolerance: f64,
+}
+
+impl FlowSettings {
+    pub fn new(speed_m_s: f64, density_kg_m3: f64, kinematic_viscosity_m2_s: f64) -> Self {
+        Self {
+            speed_m_s,
+            density_kg_m3,
+            kinematic_viscosity_m2_s,
+            eddy_constant: 0.,
+            courant: 1.,
+            tolerance: 1e-5,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        let positive = |v: f64| v.is_normal() && v > 0.;
+        positive(self.speed_m_s)
+            && positive(self.density_kg_m3)
+            && (0. ..f64::INFINITY).contains(&self.kinematic_viscosity_m2_s)
+            && (0. ..=1.).contains(&self.eddy_constant)
+            && positive(self.courant)
+            && self.courant <= 1.2
+            && (1e-10..=1e-2).contains(&self.tolerance)
+    }
+}
+
+/// Force of the fluid on a body and its moment about the origin.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FlowLoad {
+    pub pressure_n: [f64; 3],
+    pub friction_n: [f64; 3],
+    pub pressure_nm: [f64; 3],
+    pub friction_nm: [f64; 3],
+}
+
+impl FlowLoad {
+    pub fn force_n(&self) -> [f64; 3] {
+        std::array::from_fn(|d| self.pressure_n[d] + self.friction_n[d])
+    }
+
+    /// Moment about a point.
+    pub fn moment_nm(&self, [x, y, z]: [f64; 3]) -> [f64; 3] {
+        let [fx, fy, fz] = self.force_n();
+        let arm = [y * fz - z * fy, z * fx - x * fz, x * fy - y * fx];
+        std::array::from_fn(|d| self.pressure_nm[d] + self.friction_nm[d] - arm[d])
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FlowStep {
+    pub time_s: f64,
+    pub dt_s: f64,
+    /// Pressure iterations of the three stages.
+    pub iterations: [usize; 3],
+    /// Largest net inflow of a cell during the step, in parts of its volume.
+    pub net_inflow: f64,
+}
+
+pub struct VoxelFlow {
+    settings: FlowSettings,
+    /// The tank and then the boxes, each after its parent.
+    levels: Vec<Fields>,
+    poisson: Poisson,
+    /// What each box holds of the bodies.
+    bodies: Vec<Body>,
+    sources: Vec<Vec<f64>>,
+    change: Vec<Vec<f64>>,
+    loads: Vec<FlowLoad>,
+    time: f64,
+}
+
+/// Stages of a Runge-Kutta method that keeps the total variation low. Each
+/// takes a part of the speeds at the start and a part of the moved ones.
+const STAGES: [[f64; 2]; 3] = [[0., 1.], [0.75, 0.25], [1. / 3., 2. / 3.]];
+
+impl VoxelFlow {
+    /// The bodies may pass through the slip walls and the ends of boxes.
+    /// `limit` bounds the memory for their geometry in bytes.
+    pub fn new(
+        grid: &FlowGrid,
+        meshes: &[&CollisionMesh],
+        settings: FlowSettings,
+        limit: usize,
+    ) -> Result<Self, FlowError> {
+        if !settings.valid() {
+            return Err(FlowError::InvalidSettings);
+        }
+        let patches = grid.patches()?;
+        let mut levels: Vec<Fields> = patches.iter().map(|p| Fields::new(p, &settings)).collect();
+        let mut bodies: Vec<Body> = Vec::new();
+        for l in (0..levels.len()).rev() {
+            let children: Vec<_> = (l + 1..levels.len())
+                .filter(|&c| patches[c].parent == l)
+                .collect();
+            let (a, b) = levels.split_at_mut(l + 1);
+            let finer: Vec<&Fields> = children.iter().map(|c| &b[c - l - 1]).collect();
+            bodies.push(Body::new(&mut a[l], &finer, meshes, limit)?);
+            if l > 0 {
+                let parent = a[patches[l].parent].patch.shape;
+                a[l].join(parent);
+            }
+        }
+        bodies.reverse();
+        let zero = || {
+            let sizes = levels.iter().map(|f| f.p.len());
+            sizes.map(|n| vec![0.; n]).collect::<Vec<_>>()
+        };
+        let mut flow = Self {
+            poisson: Poisson::new(&levels),
+            sources: zero(),
+            change: zero(),
+            loads: vec![FlowLoad::default(); meshes.len()],
+            settings,
+            bodies,
+            levels,
+            time: 0.,
+        };
+        // Start with the flow that has no swirl.
+        flow.exchange();
+        flow.project(1e-3 * settings.tolerance)?;
+        Ok(flow)
+    }
+
+    pub fn cell_count(&self) -> usize {
+        self.levels.iter().map(|f| f.patch.shape.cells()).sum()
+    }
+
+    pub fn time_s(&self) -> f64 {
+        self.time
+    }
+
+    /// Load on each body at the end of the last step.
+    pub fn loads(&self) -> &[FlowLoad] {
+        &self.loads
+    }
+
+    /// Pressure in Pa and velocity in m/s in the smallest cell that holds a
+    /// point, or nothing outside of the tank. Both are zero in solid cells.
+    pub fn sample(&self, point_m: [f64; 3]) -> Option<(f64, [f64; 3])> {
+        self.levels.iter().rev().find_map(|f| {
+            let (shape, h) = (f.patch.shape, f.patch.h);
+            let at = |d: usize| (point_m[d] - f.patch.origin[d]) / h;
+            let p: [f64; 3] = std::array::from_fn(at);
+            if !(0..3).all(|d| p[d] >= 0. && p[d] < shape.n[d] as f64) {
+                return None;
+            }
+            let q = shape.cell(p.map(|p| p as usize));
+            let speed = std::array::from_fn(|d| {
+                let t = shape.stride[d];
+                let open = f.open[d][q] + f.open[d][q + t];
+                let flow = f.flow[d][q] + f.flow[d][q + t];
+                if open > 0. { flow / open } else { 0. }
+            });
+            Some((f.p[q] * self.settings.density_kg_m3, speed))
+        })
+    }
+
+    /// Advance by at most `longest` seconds.
+    pub fn step(&mut self, longest: f64) -> Result<FlowStep, FlowError> {
+        if !(longest > 0. && longest.is_finite()) {
+            return Err(FlowError::InvalidSettings);
+        }
+        let set = self.settings;
+        for f in &mut self.levels {
+            for d in 0..3 {
+                f.old[d].copy_from_slice(&f.u[d]);
+            }
+            f.viscosity(set.kinematic_viscosity_m2_s, set.eddy_constant);
+        }
+        let fastest = self.levels.iter().map(Fields::rate).fold(0., f64::max);
+        let dt = longest.min(set.courant / fastest);
+        if dt.is_nan() {
+            return Err(FlowError::Unstable);
+        }
+        let mut friction: Vec<Friction> = Vec::new();
+        let mut iterations = [0; 3];
+        for (stage, parts) in STAGES.into_iter().enumerate() {
+            let last = stage + 1 == STAGES.len();
+            let nu = set.kinematic_viscosity_m2_s;
+            let parts_of = self.bodies.iter().zip(&self.levels);
+            friction = parts_of.map(|(body, f)| body.friction(f, nu)).collect();
+            for l in (0..self.levels.len()).rev() {
+                let (a, b) = self.levels.split_at_mut(l);
+                let parent = b[0].patch.parent;
+                b[0].advance(a.get(parent), dt, parts);
+                self.bodies[l].slow(&mut b[0], &friction[l], parts[1] * dt);
+            }
+            self.exchange();
+            // The next stage removes what the first two leave.
+            let tolerance = if last {
+                set.tolerance
+            } else {
+                10. * set.tolerance
+            };
+            iterations[stage] = self.project(tolerance)?;
+            if last {
+                // The correction is a pressure over density times a time.
+                for (f, change) in self.levels.iter_mut().zip(&self.change) {
+                    for (p, change) in f.p.iter_mut().zip(change) {
+                        *p += change / (parts[1] * dt);
+                    }
+                }
+            }
+        }
+        for l in (1..self.levels.len()).rev() {
+            let (a, b) = self.levels.split_at_mut(l);
+            b[0].restrict_pressure(&mut a[b[0].patch.parent]);
+        }
+        self.loads.fill(FlowLoad::default());
+        for ((body, f), friction) in self.bodies.iter().zip(&self.levels).zip(&friction) {
+            body.add_loads(f, friction, set.density_kg_m3, &mut self.loads);
+        }
+        let finite = |load: &FlowLoad| load.force_n().iter().all(|f| f.is_finite());
+        if !self.loads.iter().all(finite) {
+            return Err(FlowError::Unstable);
+        }
+        self.time += dt;
+        Ok(FlowStep {
+            time_s: self.time,
+            dt_s: dt,
+            iterations,
+            net_inflow: self.poisson.largest_rest() * dt,
+        })
+    }
+
+    /// Set the values around the boxes and under finer boxes.
+    fn exchange(&mut self) {
+        for l in (1..self.levels.len()).rev() {
+            let (a, b) = self.levels.split_at_mut(l);
+            b[0].restrict(&mut a[b[0].patch.parent]);
+        }
+        for l in 0..self.levels.len() {
+            let (a, b) = self.levels.split_at_mut(l);
+            if let Some(parent) = a.get(b[0].patch.parent) {
+                b[0].surround(parent);
+            }
+            self.bodies[l].extend(&mut b[0]);
+            b[0].outside(self.settings.speed_m_s);
+            b[0].set_flows();
+        }
+    }
+
+    /// Remove the net flow of each cell. Returns the number of iterations.
+    fn project(&mut self, tolerance: f64) -> Result<usize, FlowError> {
+        for (f, source) in self.levels.iter().zip(&mut self.sources) {
+            f.net_flow(source);
+        }
+        let target = tolerance * self.settings.speed_m_s;
+        let iterations = self
+            .poisson
+            .solve(&self.sources, &mut self.change, target)?;
+        for (l, f) in self.levels.iter_mut().enumerate() {
+            f.push(&self.change[l]);
+            f.push_joints(&self.change[l], &self.change[f.patch.parent]);
+        }
+        self.exchange();
+        Ok(iterations)
+    }
+}

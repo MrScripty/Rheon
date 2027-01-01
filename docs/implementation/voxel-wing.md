@@ -43,6 +43,7 @@ solution comes from a [separate program](../../tools/steady_wing.py), see below.
 - The lift still fell by 1% from the window before the last.
 
 Do not use the lift of a thin wing on such grids for design without a correction.
+The [nested boxes](voxel-flow.md) of `voxel_flow` come closer to the lift of the same wing.
 
 ## Direct solution
 
