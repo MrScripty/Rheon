@@ -41,6 +41,10 @@ pub(super) struct Fields {
     /// Whether some faces are covered or partly covered by a body.
     pub cut: bool,
     pub joints: Vec<Joint>,
+    /// Rate of turning, and distance in Y and Z of the first values of the
+    /// fields from the axis.
+    pub turn: f64,
+    pub arm: [f64; 2],
 }
 
 impl Fields {
@@ -61,7 +65,15 @@ impl Fields {
             nu: vec![0.; len],
             cut: false,
             joints: Vec::new(),
+            turn: 0.,
+            arm: [0.; 2],
         };
+        if let Some(turn) = settings.turn {
+            f.turn = turn.rate_rad_s;
+            f.arm = std::array::from_fn(|e| {
+                p.origin[e + 1] + (0.5 - PAD as f64) * p.h - turn.center_m[e]
+            });
+        }
         f.u[0].fill(settings.speed_m_s);
         for d in 0..3 {
             for side in [0, 1] {
@@ -73,6 +85,17 @@ impl Fields {
             }
         }
         f
+    }
+
+    /// Speed of the turning grid at the faces of an axis, for the places
+    /// along Y and Z in the fields. It does not change along X or `d`.
+    #[inline(always)]
+    pub fn solid(&self, d: usize, j: usize, k: usize) -> f64 {
+        match d {
+            1 => -self.turn * (self.arm[1] + k as f64 * self.patch.h),
+            2 => self.turn * (self.arm[0] + j as f64 * self.patch.h),
+            _ => 0.,
+        }
     }
 
     /// Change of the flow through each face per pressure difference, in parts
@@ -167,7 +190,7 @@ impl Fields {
         }
     }
 
-    /// Mean speeds of the faces of the parent under this box.
+    /// Mean flow through the faces of the parent under this box.
     pub fn restrict(&self, parent: &mut Fields) {
         let (p, s, t) = (&self.patch, self.patch.shape, parent.patch.shape);
         for d in 0..3 {
@@ -176,7 +199,9 @@ impl Fields {
             let (u, open) = (&self.u[d], &self.open[d]);
             let size: [usize; 3] = std::array::from_fn(|e| p.high[e] - p.low[e]);
             let whole = &parent.open[d];
-            for_each_row_of(&mut parent.u[d], t.plane(), |k, plane| {
+            let mut out = std::mem::take(&mut parent.u[d]);
+            let coarse = &*parent;
+            for_each_row_of(&mut out, t.plane(), |k, plane| {
                 let start = k * t.plane();
                 let Some(k) = k.checked_sub(PAD + p.low[2]) else {
                     return;
@@ -187,15 +212,30 @@ impl Fields {
                 for j in 0..size[1] + usize::from(d == 1) {
                     let to = t.m[0] * (PAD + p.low[1] + j) + PAD + p.low[0];
                     let from = s.cell([0, 2 * j, 2 * k]);
+                    let solid = coarse.solid(d, PAD + p.low[1] + j, PAD + p.low[2] + k);
+                    // Speeds of the grid at the four faces.
+                    let of = |e: usize| {
+                        let more = |x: usize| usize::from(e == x);
+                        self.solid(d, PAD + 2 * j + more(1), PAD + 2 * k + more(2))
+                    };
+                    // One of the two axes is that of the change.
+                    let (wa, wb, wc) = (self.solid(d, PAD + 2 * j, PAD + 2 * k), of(a), of(b));
+                    let speeds = [wa, wb, wc, wb + wc - wa];
                     for i in 0..size[0] + usize::from(d == 0) {
                         let q = from + 2 * i;
                         let all = [q, q + sa, q + sb, q + sa + sb];
-                        let flow: f64 = all.iter().map(|&q| u[q] * open[q]).sum();
+                        let each = all.iter().zip(speeds);
+                        let flow: f64 = each.map(|(&q, w)| (u[q] - w) * open[q]).sum();
                         let whole = whole[start + to + i];
-                        plane[to + i] = if whole > 0. { 0.25 * flow / whole } else { 0. };
+                        plane[to + i] = if whole > 0. {
+                            solid + 0.25 * flow / whole
+                        } else {
+                            0.
+                        };
                     }
                 }
             });
+            parent.u[d] = out;
         }
     }
 
@@ -384,8 +424,12 @@ impl Fields {
                                 } else {
                                     (n + i, n - 1 - i)
                                 };
+                                // Fluid that a turning grid passes at the side
+                                // of the tank is the stream.
+                                let stream = if d == 0 { speed } else { 0. };
                                 match end {
                                     End::Inlet => set(to, to, 0., 0.),
+                                    End::Slip if self.turn != 0. => set(to, to, 0., stream),
                                     End::Outlet => set(to, n - 1, 1., 0.),
                                     _ => set(to, inner.clamp(0, n - 1), 1., 0.),
                                 }

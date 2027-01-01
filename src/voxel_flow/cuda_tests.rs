@@ -48,3 +48,13 @@ fn the_gpu_handles_bodies_through_the_ends_of_boxes() {
     grid.refine(1, front).unwrap();
     compare(&grid, &[&sphere()], laminar(100.));
 }
+
+#[test]
+fn the_gpu_turns_bodies_like_the_host() {
+    let mut settings = laminar(100.);
+    settings.turn = Some(FlowTurn {
+        rate_rad_s: 2.,
+        center_m: [0.1, 0.2],
+    });
+    compare(&around_sphere(16., 2), &[&sphere()], settings);
+}

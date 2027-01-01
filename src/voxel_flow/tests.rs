@@ -209,3 +209,47 @@ fn the_law_of_the_wall_joins_both_of_its_layers() {
     let speed = (0.1 * friction / nu).ln() / 0.41 + 5.2;
     assert!((speed * friction / 10. - 1.).abs() < 1e-3);
 }
+
+#[test]
+fn a_turning_grid_keeps_a_uniform_stream() {
+    let grid = around_sphere(8., 2);
+    let mut settings = laminar(100.);
+    settings.turn = Some(FlowTurn {
+        rate_rad_s: 3.,
+        center_m: [0.3, -0.2],
+    });
+    let mut flow = VoxelFlow::new(&grid, &[], settings, MEMORY).unwrap();
+    for _ in 0..5 {
+        let step = flow.step(1.).unwrap();
+        assert!(step.net_inflow < 1e-12);
+    }
+    for point in [[0., 0., 0.], [3., 2., 2.], [-0.9, 0.2, 0.4]] {
+        let (_, u) = flow.sample(point).unwrap();
+        assert!((u[0] - 1.).abs() < 1e-12 && u[1].abs().max(u[2].abs()) < 1e-12);
+    }
+}
+
+/// Slow flow around a turning sphere has the torque 8πμR³ω. A Reynolds number
+/// of 1 adds less than 0.1%.
+#[test]
+fn a_turning_sphere_has_the_exact_torque() {
+    let mesh = sphere();
+    let (rate, nu) = (2., 0.5);
+    let mut settings = FlowSettings::new(0.1, 1., nu);
+    settings.turn = Some(FlowTurn {
+        rate_rad_s: rate,
+        center_m: [0.; 2],
+    });
+    let mut flow = VoxelFlow::new(&around_sphere(12., 2), &[&mesh], settings, MEMORY).unwrap();
+    while flow.time_s() < 0.6 {
+        flow.step(0.6 - flow.time_s()).unwrap();
+    }
+    let load = flow.loads()[0];
+    let torque = load.moment_nm([0.; 3]);
+    let exact = -8. * std::f64::consts::PI * nu * 0.125 * rate;
+    assert!(
+        (torque[0] / exact - 1.).abs() < 0.05,
+        "{torque:?} for {exact}"
+    );
+    assert!(torque[1].abs().max(torque[2].abs()) < 1e-3 * exact.abs());
+}

@@ -1,4 +1,5 @@
-//! One fluid of constant density that flows past fixed bodies.
+//! One fluid of constant density that flows past bodies at rest or in steady
+//! rotation.
 //!
 //! The tank holds cubes of equal size. Boxes inside of each other, each with
 //! half the spacing of the one around it, put small cubes only near the
@@ -79,6 +80,18 @@ pub struct FlowSettings {
     /// Root mean square of the net flow of the cells that may remain after a
     /// step, in parts of the flow of the stream through one of their sides.
     pub tolerance: f64,
+    /// For bodies that turn, such as a propeller.
+    pub turn: Option<FlowTurn>,
+}
+
+/// Steady turning of all bodies about an axis along X, positive from Y to Z.
+/// The grid turns with them. So the tank must be much wider than the bodies,
+/// and the speed of its side walls does not matter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlowTurn {
+    pub rate_rad_s: f64,
+    /// Y and Z of the axis.
+    pub center_m: [f64; 2],
 }
 
 impl FlowSettings {
@@ -90,6 +103,7 @@ impl FlowSettings {
             eddy_constant: 0.,
             courant: 1.,
             tolerance: 1e-5,
+            turn: None,
         }
     }
 
@@ -102,6 +116,9 @@ impl FlowSettings {
             && positive(self.courant)
             && self.courant <= 1.2
             && (1e-10..=1e-2).contains(&self.tolerance)
+            && self.turn.is_none_or(|t| {
+                t.rate_rad_s.is_finite() && t.center_m.iter().all(|c| c.is_finite())
+            })
     }
 }
 
@@ -228,6 +245,8 @@ impl VoxelFlow {
 
     /// Pressure in Pa and velocity in m/s in the smallest cell that holds a
     /// point, or nothing outside of the tank. Both are zero in solid cells.
+    /// Turning bodies and points keep their places, and the velocity has the
+    /// directions of the axes that turn with them.
     /// Call [Self::fetch] first if the flow is on the GPU.
     pub fn sample(&self, point_m: [f64; 3]) -> Option<(f64, [f64; 3])> {
         self.levels.iter().rev().find_map(|f| {
@@ -242,7 +261,8 @@ impl VoxelFlow {
                 let t = shape.stride[d];
                 let open = f.open[d][q] + f.open[d][q + t];
                 let flow = f.flow[d][q] + f.flow[d][q + t];
-                if open > 0. { flow / open } else { 0. }
+                let solid = f.solid(d, q / shape.m[0] % shape.m[1], q / shape.stride[2]);
+                if open > 0. { flow / open + solid } else { 0. }
             });
             Some((f.p[q] * self.settings.density_kg_m3, speed))
         })
