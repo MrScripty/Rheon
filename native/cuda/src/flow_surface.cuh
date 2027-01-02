@@ -182,8 +182,7 @@ struct WaterRate {
         double sum = 0, top = 0, sides = 0;
         for (int d = 0; d < 3; ++d) {
             const int t = a.s.stride[d];
-            const double low = a.u[d][q] * a.open[d][q], high = a.u[d][q + t] * a.open[d][q + t];
-            const double speed = fmax(fabs(low), fabs(high));
+            const double speed = fmax(fabs(a.old[d][q]), fabs(a.old[d][q + t]));
             sum += speed;
             top = fmax(top, speed);
             sides += a.open[d][q] + a.open[d][q + t];
@@ -198,7 +197,7 @@ struct WaterRate {
     __device__ static double join(double x, double y) { return fmax(x, y); }
 };
 
-// Keep the flow through the faces during the sweeps, and the full cells.
+// Keep the flow through the faces during the step, and the full cells.
 struct KeepFlow {
     Level a;
     __device__ void operator()(int q) const {
@@ -270,6 +269,22 @@ struct Wet {
         size[d] = width;
         low[d] = all > 0 ? 1.0 - width : 0.0;
         a.wet[d][q] = all * share(a, donor, low, size);
+    }
+};
+
+// Speed of a parent next to a box that arrives in the middle of its cell. A jet
+// from a small opening widens there, and the rest moves with the body.
+struct Widen {
+    Level a, outer;
+    __device__ void operator()(int i) const {
+        const Joint& j = a.joint[i];
+        const int d = j.axis, high = j.outer + outer.s.stride[d];
+        const int side = j.inward > 0 ? high : j.outer, far = j.inward > 0 ? j.outer : high;
+        const double open = outer.open[d][side], wide = outer.open[d][far];
+        if (open >= wide) return;
+        const double body = outer.moving ? outer.carry[d][side] / (1 - open) : 0.0;
+        double& u = outer.u[d][side];
+        u = body + (u - body) * open / wide;
     }
 };
 

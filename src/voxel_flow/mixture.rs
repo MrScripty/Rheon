@@ -456,6 +456,35 @@ impl VoxelFlow {
         }
     }
 
+    /// Set the speeds of a parent next to its boxes to those that arrive in the
+    /// middle of its cells. A jet from a small opening widens there, and the
+    /// rest of the side moves with the body. Without this, air that escapes
+    /// beside a deck would drag the water on it along, by its momentum and by
+    /// the eddies. The next exchange brings back the speeds in the openings.
+    /// [Fields::flow] never changes here.
+    pub(super) fn widen(&mut self) {
+        for l in 1..self.levels.len() {
+            let (a, b) = self.levels.split_at_mut(l);
+            let parent = &mut a[b[0].patch.parent];
+            let stride = parent.patch.shape.stride;
+            for j in &b[0].joints {
+                let d = j.axis;
+                let [low, high] = [j.outer, j.outer + stride[d]];
+                let (side, far) = if j.inward > 0. {
+                    (high, low)
+                } else {
+                    (low, high)
+                };
+                let [open, wide] = [side, far].map(|q| parent.open[d][q]);
+                if open < wide {
+                    let body = parent.carry[d].get(side).map_or(0., |v| v / (1. - open));
+                    let u = &mut parent.u[d][side];
+                    *u = body + (*u - body) * open / wide;
+                }
+            }
+        }
+    }
+
     /// Advance the water from half a step before the present time to half a step
     /// after it, and then the speeds. This keeps the energy of waves, also when
     /// the length of the steps changes.
@@ -464,6 +493,7 @@ impl VoxelFlow {
         let Some(mut water) = self.water.take() else {
             return Err(FlowError::InvalidSettings);
         };
+        self.widen();
         let mut fastest = 0f64;
         for (l, f) in self.levels.iter_mut().enumerate() {
             water.viscosity(l, f, set.eddy_constant);
@@ -525,6 +555,7 @@ impl VoxelFlow {
                 w.sweep(f, e, moved);
             }
             water.exchange(&self.levels);
+            self.widen();
             let boxes = self.levels.iter_mut().zip(&mut water.boxes);
             for ((f, w), light) in boxes.zip(&water.light) {
                 w.carry(f, light, e, water.air, moved);

@@ -1324,6 +1324,8 @@ struct Owner {
     // between its two parts.
     int start_water(const double* set, double* report) {
         const double nu = set[1];
+        for (Level& a : levels) each(KeepFlow{a}, int(a.s.values()));
+        for (Level& a : levels) each(Widen{a, levels[a.parent]}, a.joints);
         for (Level& a : levels) {
             each(Viscosity{a, 0.0, set[2]}, a.s.cells());
             each(MixViscosity{a, nu}, int(a.s.values()));
@@ -1337,10 +1339,7 @@ struct Owner {
         if (code || !(dt > 0)) return code ? code : -1;
         if (waves && sea.count)
             for (Level& a : levels) each(Raise{a, sea, set[6] + 0.5 * dt}, a.edges);
-        for (Level& a : levels) {
-            each(KeepFlow{a}, int(a.s.values()));
-            each(Friction{a, nu}, a.walls);
-        }
+        for (Level& a : levels) each(Friction{a, nu}, a.walls);
         skin_friction(nu);
         if (!movers.empty()) {
             drag.resize(12 * movers.size());
@@ -1371,6 +1370,7 @@ struct Owner {
                 each(Sweep{a, e, moved}, a.s.cells());
             }
             exchange_water();
+            for (Level& a : levels) each(Widen{a, levels[a.parent]}, a.joints);
             for (Level& a : levels)
                 for (int d = 0; d < 3; ++d) {
                     const CarryFlux f{a, d, e, moved};
