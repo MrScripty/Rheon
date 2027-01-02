@@ -172,3 +172,36 @@ fn tiny_differences_stay_tiny_in_a_stream_around_a_body() {
         assert!(most < 1e-7, "{most}");
     }
 }
+
+#[test]
+fn steps_that_swing_with_a_wave_leave_its_height() {
+    // A standing wave has its largest speeds twice in a period, and then the
+    // usual steps are shortest. This must not feed or damp the wave.
+    let (length, h) = (1., 1. / 32.);
+    let grid = tank([length, 4. * h, 1.], h);
+    let number = std::f64::consts::PI / length;
+    let rate = (9.81 * number * (number * 0.5 * length).tanh()).sqrt();
+    let height = |phase: f64| {
+        let mut flow = VoxelFlow::new(&grid, &[], water(0.), MEMORY).unwrap();
+        flow.fill(|[x, _, z]| z < 0.02 * (number * (x + 0.5 * length)).cos())
+            .unwrap();
+        let mut most = [0f64; 2];
+        let period = std::f64::consts::TAU / rate;
+        while flow.time_s() < 4. * period {
+            let t = flow.time_s();
+            let swing = 1. + 0.6 * (2. * rate * t + phase).sin();
+            flow.step(period / 150. * swing).unwrap();
+            let all = (0..64).map(|k| -0.0625 + (k as f64 + 0.5) / 512.);
+            let wet = all.filter_map(|z| flow.water_at([-0.5 * length + 0.5 * h, 0., z]));
+            let level = wet.sum::<f64>() / 512. - 0.0625;
+            let turn = usize::from(t > 2. * period);
+            most[turn] = most[turn].max(level);
+        }
+        most[1]
+    };
+    let (a, b) = (
+        height(0.5 * std::f64::consts::PI),
+        height(-0.5 * std::f64::consts::PI),
+    );
+    assert!((a / b - 1.).abs() < 1e-3, "{a} {b}");
+}

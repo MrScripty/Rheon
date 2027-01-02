@@ -158,6 +158,14 @@ impl Mover {
         all[0].max(all[1])
     }
 
+    /// Pose after some more time with the present speeds.
+    pub fn pose_after(&self, time: f64) -> FlowPose {
+        match &self.free {
+            Some(free) => free.after(&self.pose, time),
+            None => self.pose.after(&self.motion, time),
+        }
+    }
+
     /// Move over a step that takes a part of its longest time. The speeds
     /// change evenly. So the jump of the speeds between steps fits the time
     /// of each step, and with it the force. Returns the pose for the openings,

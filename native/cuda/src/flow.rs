@@ -204,6 +204,8 @@ pub struct FlowParameters {
     pub longest: f64,
     /// Time before the step, for the waves of a [FlowSea].
     pub time: f64,
+    /// Length of the step before, or zero.
+    pub last: f64,
 }
 
 /// A wave in the frame of the tank.
@@ -234,7 +236,7 @@ pub struct FlowSea {
 }
 
 impl FlowParameters {
-    fn settings(&self) -> [f64; 7] {
+    fn settings(&self) -> [f64; 8] {
         [
             self.speed,
             self.viscosity,
@@ -243,6 +245,7 @@ impl FlowParameters {
             self.tolerance,
             self.longest,
             self.time,
+            self.last,
         ]
     }
 }

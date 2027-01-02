@@ -1314,8 +1314,13 @@ struct Owner {
             each(MixViscosity{a, nu}, int(a.s.values()));
         }
         const double fastest = over<Largest>([](const Level& a) { return WaterRate{a}; });
-        const double dt = std::min(set[5], 0.5 * set[3] / fastest);
-        report[0] = moved = dt;
+        // The water moves from half a step before the present time to half a
+        // step after it. Both this and the step must stay within the limit.
+        const double limit = 0.5 * set[3] / fastest;
+        const double dt =
+            std::min({set[5], limit, std::max(2.0 * limit - set[7], 0.5 * limit)});
+        report[0] = dt;
+        moved = 0.5 * (set[7] + dt);
         if (code || !(dt > 0)) return code ? code : -1;
         if (waves && sea.count)
             for (Level& a : levels) each(Raise{a, sea, set[6] + 0.5 * dt}, a.edges);
@@ -1341,7 +1346,7 @@ struct Owner {
         for (int k = 0; k < 3; ++k) {
             const int e = k == 0 ? 2 : (k == 1) == odd ? 0 : 1;
             for (Level& a : levels) {
-                const Wet f{a, e, dt};
+                const Wet f{a, e, moved};
                 each(f, f.count());
             }
             for (size_t l = levels.size(); l-- > 1;) {
@@ -1350,14 +1355,14 @@ struct Owner {
             }
             for (Level& a : levels) {
                 std::swap(a.f, a.last);
-                each(Sweep{a, e, dt}, a.s.cells());
+                each(Sweep{a, e, moved}, a.s.cells());
             }
             exchange_water();
             for (Level& a : levels)
                 for (int d = 0; d < 3; ++d) {
-                    const CarryFlux f{a, d, e, dt};
+                    const CarryFlux f{a, d, e, moved};
                     each(f, f.count());
-                    each(Carry{a, d, e, dt}, a.s.faces(d));
+                    each(Carry{a, d, e, moved}, a.s.faces(d));
                 }
             for (Level& a : levels)
                 for (int d = 0; d < 3; ++d) std::swap(a.u[d], a.next[d]);
