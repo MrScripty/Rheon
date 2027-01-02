@@ -177,12 +177,18 @@ struct WaterRate {
         if (a.room[q] <= 0) return 0.0;
         // A sliver may have sides much larger than its room. Little flows there,
         // so it must not shorten all steps.
-        double sum = 0, sides = 0;
+        // Only water could overflow where all three sweeps add to a cell. Air
+        // may cross half a cell along each axis, but no more than one in total.
+        double sum = 0, top = 0, sides = 0;
         for (int d = 0; d < 3; ++d) {
             const int t = a.s.stride[d];
-            sum += fmax(fabs(a.u[d][q] * a.open[d][q]), fabs(a.u[d][q + t] * a.open[d][q + t]));
+            const double low = a.u[d][q] * a.open[d][q], high = a.u[d][q + t] * a.open[d][q + t];
+            const double speed = fmax(fabs(low), fabs(high));
+            sum += speed;
+            top = fmax(top, speed);
             sides += a.open[d][q] + a.open[d][q + t];
         }
+        if (a.f[q] <= 0.01) sum = fmax(top, 0.5 * sum);
         const double room = fmax(a.room[q], sides / 6.0);
         const double own =
             (sum / room + 6.0 * a.nu[q] / (a.h * density(a, a.f[q]))) / a.h;

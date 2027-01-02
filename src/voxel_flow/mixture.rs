@@ -29,6 +29,9 @@ pub(super) struct Water {
     excess: f64,
 }
 
+/// Cells with less water count as air for the length of a step.
+const DRY: f64 = 0.01;
+
 /// Rooms of the cells under finer boxes.
 fn restrict_rooms(boxes: &mut [Surface], levels: &[Fields]) {
     for l in (1..levels.len()).rev() {
@@ -217,7 +220,15 @@ impl Water {
                     // flows there, so it must not shorten all steps.
                     let sides = (0..3).map(|d| f.open[d][q] + f.open[d][q + s.stride[d]]);
                     let room = w.room[q].max(sides.sum::<f64>() / 6.);
-                    let sum = speeds.sum::<f64>() / room;
+                    // Only water could overflow where all three sweeps add to a
+                    // cell. Air may cross half a cell along each axis, but no
+                    // more than one in total.
+                    let (sum, top) = speeds.fold((0., 0f64), |(s, m), v| (s + v, m.max(v)));
+                    let sum = if w.f[q] > DRY {
+                        sum
+                    } else {
+                        top.max(0.5 * sum)
+                    } / room;
                     let pull = 6. * f.nu[q] / (h * density(w.f[q], self.air));
                     // A speed that is not a number must not get lost.
                     let rate = sum + pull;
