@@ -147,3 +147,28 @@ fn water_falls_around_a_body_without_loss() {
         }
     }
 }
+
+#[test]
+fn tiny_differences_stay_tiny_in_a_stream_around_a_body() {
+    let mut grid = tank([4., 3., 3.], 0.125);
+    grid.ends[0] = [FlowEnd::Inlet, FlowEnd::Outlet];
+    grid.refine(0, [[-0.7, 0.9], [-0.7, 0.7], [-0.7, 0.7]])
+        .unwrap();
+    let mut settings = water(0.13);
+    settings.tolerance = 1e-10;
+    let new = || VoxelFlow::new(&grid, &[&sphere()], settings, MEMORY).unwrap();
+    let (mut flow, mut other) = (new(), new());
+    let speeds = other.levels.iter_mut().flat_map(|f| &mut f.u);
+    for (q, u) in speeds.flatten().enumerate() {
+        *u += 1e-9 * ((q * 7919 % 101) as f64 / 50. - 1.);
+    }
+    for _ in 0..25 {
+        flow.step(1.).unwrap();
+        other.step(1.).unwrap();
+    }
+    for (f, g) in flow.levels.iter().zip(&other.levels) {
+        let pairs = f.u.iter().flatten().zip(g.u.iter().flatten());
+        let most = pairs.fold(0f64, |m, (a, b)| m.max((a - b).abs()));
+        assert!(most < 1e-7, "{most}");
+    }
+}

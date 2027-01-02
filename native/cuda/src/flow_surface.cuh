@@ -429,7 +429,7 @@ struct CarryFlux {
         const double next = up ? u[0] : u[-t], back = own - far, ahead = next - own;
         const double b = fabs(back), c = fabs(ahead);
         double size = rest * ((2.0 - part) * c + (1.0 + part) * b) / 6.0;
-        size = fmin(fmin(size, c), b * rest / fmax(part, 1e-12));
+        size = fmin(fmin(size, c), b * fmin(rest / fmax(part, 1e-12), 2.0));
         const double sign = 0.5 * (copysign(1.0, back) + copysign(1.0, ahead));
         a.carried[q] = flow * (own + sign * size);
     }

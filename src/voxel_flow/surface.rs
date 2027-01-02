@@ -734,7 +734,9 @@ fn limited(part: f64, flow: f64, l2: f64, l1: f64, r1: f64, r2: f64) -> f64 {
     let (back, ahead) = (own - far, next - own);
     let (b, a, rest) = (back.abs(), ahead.abs(), 1. - part);
     let size = rest * ((2. - part) * a + (1. + part) * b) / 6.;
-    let size = size.min(a).min(b * rest / part.max(1e-12));
+    // The limit `rest / part` alone also avoids new extremes. But it is so steep
+    // in short steps that tiny differences double with each of them.
+    let size = size.min(a).min(b * (rest / part.max(1e-12)).min(2.));
     let sign = 0.5 * (1f64.copysign(back) + 1f64.copysign(ahead));
     own + sign * size
 }
