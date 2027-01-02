@@ -25,7 +25,7 @@ const BATH: f64 = 0.07;
 const TANK: [[f64; 3]; 2] = [[-0.264, 0., -0.264], [0.264, 0.144, 0.264]];
 /// Turns to reach the full speed, and turns in all.
 const START: f64 = 0.5;
-const TURNS: f64 = 6.;
+const TURNS: f64 = 4.;
 
 /// Distance of the inside of the drum from its axis.
 fn inside(angle: f64) -> f64 {

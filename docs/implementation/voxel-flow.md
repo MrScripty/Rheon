@@ -323,11 +323,11 @@ Heights of the surface in chords, as means of the last 5 of 25 chords of travel:
 
 | | 32 cubes per chord | 64 | 32, finer tail | Computed elsewhere | Measured |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| First trough | -0.047 | -0.046 | -0.048 | -0.055 | -0.057 |
-| First crest | 0.024 | 0.023 | 0.024 | 0.028 | 0.037 |
-| Second trough | -0.026 | -0.025 | -0.027 | -0.032 | -0.037 |
-| Second crest | 0.032 | 0.031 | 0.032 | 0.030 | 0.036 |
-| Third trough | -0.027 | -0.026 | -0.028 | -0.027 | -0.032 |
+| First trough | -0.047 | -0.048 | -0.049 | -0.055 | -0.057 |
+| First crest | 0.024 | 0.025 | 0.025 | 0.028 | 0.037 |
+| Second trough | -0.026 | -0.027 | -0.027 | -0.032 | -0.037 |
+| Second crest | 0.032 | 0.033 | 0.033 | 0.030 | 0.036 |
+| Third trough | -0.027 | -0.027 | -0.028 | -0.027 | -0.032 |
 
 The last two columns are read from Figure 9 of
 [this paper](https://arxiv.org/pdf/2002.04885), so they are known to about 0.001.
@@ -364,25 +364,25 @@ the last period of the waves that the start leaves:
 
 | Froude number | Cubes per length | Total | Friction | Pressure | Cubes | Time on the GPU |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.316 | 64 | 4.44 | 2.77 | 1.66 | 35,000 | 11 s |
-| | 128 | 4.93 | 3.09 | 1.83 | 84,000 | 41 s |
-| | 256 | 4.67 | 3.19 | 1.47 | 281,000 | 2 minutes |
-| | 512 | 4.60 | 3.11 | 1.48 | 1,836,000 | 9 minutes |
+| 0.316 | 64 | 4.40 | 2.77 | 1.63 | 35,000 | 11 s |
+| | 128 | 4.91 | 3.09 | 1.82 | 84,000 | 41 s |
+| | 256 | 4.68 | 3.19 | 1.49 | 281,000 | 2 minutes |
+| | 512 | 4.61 | 3.12 | 1.49 | 1,836,000 | 9 minutes |
 | | Fitted grid | 4.81 | 3.16 | 1.65 | | |
 | | Measured | 4.80 | | | | |
-| 0.25 | 128 | 4.28 | 3.23 | 1.05 | 84,000 | 44 s |
-| | 256 | 4.13 | 3.36 | 0.77 | 281,000 | 2 minutes |
+| 0.25 | 128 | 4.27 | 3.23 | 1.04 | 84,000 | 44 s |
+| | 256 | 4.15 | 3.37 | 0.78 | 281,000 | 2 minutes |
 | | Measured | 4.20 | | | | |
 
 The hull travels 10 lengths, and 7.5 with 512 cubes.
 
-- With 256 cubes the total is 3% below the measurement at the higher speed and 2% at the
+- With 256 cubes the total is 3% below the measurement at the higher speed and 1% at the
   lower one.
 - With 512 cubes it is 4% below. The friction is then within 2% of the solution on a fitted
   grid, but the pressure drag is 10% too low. So the good totals with fewer cubes owe
   something to chance. The cause is not known yet.
 - The ends of the boxes explain little of it. With twice as much room in each box the
-  pressure drag at 256 cubes rises from 1.47 to 1.54.
+  pressure drag at 256 cubes rises by 5%.
 - The boxes are smaller with finer cubes, so the cubes at a given distance from the hull are
   not always finer. This may hide a part of the change with resolution.
 - The older solver took 1.7 hours for 120 voxels per length.
@@ -467,13 +467,47 @@ cargo run --release --features parallel,cuda --example voxel_flow_wavemaker -- 6
 
 | Cubes per m | Height over stroke, 5 m away | 6 m away | Power in W/m | Time on the GPU |
 | ---: | ---: | ---: | ---: | ---: |
-| 16 | 1.381 | 1.115 | 9.24 | 11 s |
-| 32 | 1.371 | 1.297 | 12.14 | 20 s |
-| 64 | 1.388 | 1.365 | 13.27 | 46 s |
+| 16 | 1.400 | 1.112 | 9.43 | 11 s |
+| 32 | 1.379 | 1.292 | 12.29 | 20 s |
+| 64 | 1.387 | 1.364 | 13.26 | 46 s |
 | Linear theory | 1.393 | 1.393 | 13.54 | |
 
 With 128 cubes the finest box must end close behind the gauges, and what it sends back
 lowers the height to 1.369 and the power to 12.74.
+
+### Pouring and a washing machine
+
+These two scenes show vessels that move. There are no measurements to compare with.
+
+In the [first one](../../examples/voxel_flow_pour.rs) a round jug turns by 105° in 5 seconds
+and pours 0.33 l into a glass. The walls are 4 mm thick.
+
+```sh
+cargo run --release --features parallel,cuda --example voxel_flow_pour -- 2 cuda
+```
+
+![Water pours from a jug into a glass](voxel-flow-pour.png)
+
+- With cubes of 2 mm, 324.5 of 326.1 ml end up in the glass. The run has 581,000 cubes and
+  took 335 s.
+- With cubes of 4 mm the walls are one cube thick, and the jug leaks.
+- Without surface tension the water neither clings to the lip nor holds its drops together.
+
+In the [second one](../../examples/voxel_flow_washer.rs) a drum of 48 cm with three lifters
+turns 45 times per minute around 4.3 l of water:
+
+```sh
+cargo run --release --features parallel,cuda --example voxel_flow_washer -- 4 45 cuda
+```
+
+![Water in the turning drum between 0.75 s and 1.6 s](voxel-flow-drum.png)
+
+| Cubes | Mean torque in Nm, turns 2 to 4 | Mean power in W | Change of the volume |
+| ---: | ---: | ---: | ---: |
+| 6 mm | 2.09 | 9.8 | 1e-13 |
+| 4 mm | 1.99 | 9.4 | 1e-13 |
+
+Air that the splashes push out of the way is fast and keeps the steps near 0.2 ms.
 
 ### Bodies that the water moves
 
@@ -509,9 +543,9 @@ cargo run --release --features parallel,cuda --example voxel_flow_heave -- 32 0.
 
 | Cubes per diameter | 1 | 2 | 3 | 4 | 5 | 6 | Time of turn 6 | Time on the GPU |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 | -0.910 | 0.629 | -0.497 | 0.336 | -0.276 | 0.171 | 2.992 | 4 s |
-| 32 | -0.886 | 0.661 | -0.493 | 0.375 | -0.274 | 0.210 | 2.990 | 9 s |
-| 64 | -0.876 | 0.653 | -0.478 | 0.366 | -0.261 | 0.204 | 2.998 | 40 s |
+| 16 | -0.908 | 0.632 | -0.499 | 0.338 | -0.275 | 0.170 | 3.001 | 4 s |
+| 32 | -0.885 | 0.662 | -0.495 | 0.379 | -0.279 | 0.214 | 2.991 | 9 s |
+| 64 | -0.876 | 0.654 | -0.478 | 0.368 | -0.262 | 0.205 | 2.999 | 40 s |
 | Linear theory | -0.867 | 0.635 | -0.465 | 0.346 | -0.257 | 0.191 | 2.988 | |
 
 Times are in periods of 0.76 s, the measured one. The theory is for deep water and small
@@ -533,9 +567,9 @@ cargo run --release --features parallel,cuda --example voxel_flow_buoy -- 32 1.5
 | Length of the waves in m | Period in s | Heave | Linear theory | Time on the GPU |
 | ---: | ---: | ---: | ---: | ---: |
 | 0.9 | 0.759 | 1.76 | 1.86 | 64 s |
-| 1.2 | 0.876 | 1.45 | 1.45 | 83 s |
+| 1.2 | 0.876 | 1.48 | 1.45 | 83 s |
 | 1.5 | 0.980 | 1.20 | 1.21 | 117 s |
-| 2.0 | 1.135 | 1.08 | 1.09 | 172 s |
+| 2.0 | 1.135 | 1.09 | 1.09 | 172 s |
 
 The shortest waves meet the sphere at its own period, where small losses count most. With 16
 cubes the heave in waves of 1.5 m is 1.19.
