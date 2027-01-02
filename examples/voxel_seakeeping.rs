@@ -1,7 +1,7 @@
 //! Heave and pitch of a hull that sails against regular waves.
 //! Run with `cargo run --release --features parallel --example voxel_seakeeping -- 60 0.3 1.25 0.006`.
 use rheon::{
-    Axis, CollisionMesh, MeshPolicy, PressureSettings,
+    Axis, CollisionMesh, PressureSettings,
     voxel_material::{
         CrossingBodies, ForceTorque, FreeBody, Inflow, MaterialPair, MaterialProperties,
         MomentumTransport, MovingCutTank, OpenFace, PressureBackend, RegularWave,
@@ -9,17 +9,15 @@ use rheon::{
         WaveSettings,
     },
 };
-use std::{
-    error::Error,
-    f64::consts::{PI, TAU},
-    sync::Arc,
-    time::Instant,
-};
+use std::{error::Error, f64::consts::TAU, sync::Arc, time::Instant};
+
+#[path = "common/wigley_shape.rs"]
+mod shape;
+use shape::Form;
 
 /// Length of the hull in m. The other lengths are in units of it. This is the
 /// third Wigley hull that Journée tested in Delft in 1992.
 const LENGTH: f64 = 3.;
-const BEAM: f64 = 0.1;
 const DRAFT: f64 = 0.0625;
 const FREEBOARD: f64 = 0.075;
 /// Height of the centre of mass over the surface at rest, and the radius of
@@ -44,76 +42,13 @@ const INSET: f64 = 0.06;
 const PERIODS: f64 = 12.;
 const MEASURED: f64 = 4.;
 
-/// Half of the breadth at `x` and the height `z`.
-fn breadth(x: f64, z: f64) -> f64 {
-    let depth = z.min(0.) / DRAFT;
-    let along = 4. * x * x;
-    0.5 * BEAM * (1. - along) * (1. + 0.2 * along) * (1. - depth * depth)
-}
-
-/// The hull with vertical sides above the water at rest.
-fn hull(shift: f64) -> Result<CollisionMesh, Box<dyn Error>> {
-    const ALONG: usize = 48;
-    const BELOW: usize = 12;
-    let heights = (0..=BELOW)
-        .map(|k| -DRAFT * (0.5 * PI * k as f64 / BELOW as f64).cos())
-        .map(|z| if z.abs() < 1e-12 { 0. } else { z })
-        .chain([FREEBOARD])
-        .collect::<Vec<_>>();
-    let mut vertices = Vec::new();
-    // Both sides share the keel, the bow and the stern.
-    let mut sides = [const { Vec::new() }; 2];
-    for (k, &z) in heights.iter().enumerate() {
-        for i in 0..=ALONG {
-            let x = i as f64 / ALONG as f64 - 0.5;
-            let y = breadth(x, z);
-            let edge = k == 0 || i == 0 || i == ALONG;
-            for (side, sign) in [1., -1.].into_iter().enumerate() {
-                if side == 0 || !edge {
-                    vertices.push([x, if edge { 0. } else { sign * y }, z]);
-                }
-                sides[side].push(vertices.len() - 1);
-            }
-        }
-    }
-    let row = ALONG + 1;
-    let mut faces = Vec::new();
-    for (side, at) in sides.iter().enumerate() {
-        for k in 0..heights.len() - 1 {
-            for i in 0..ALONG {
-                let [a, b] = [at[k * row + i], at[k * row + i + 1]];
-                let [c, d] = [at[(k + 1) * row + i], at[(k + 1) * row + i + 1]];
-                // The diagonals of the front mirror those of the back, so no
-                // triangle lies flat between both sides.
-                let halves = if 2 * i < ALONG {
-                    [[a, c, d], [a, d, b]]
-                } else {
-                    [[a, c, b], [b, c, d]]
-                };
-                for [p, q, r] in halves {
-                    faces.push(if side == 0 { [p, q, r] } else { [p, r, q] });
-                }
-            }
-        }
-    }
-    let deck = (heights.len() - 1) * row;
-    for i in 0..ALONG {
-        let [a, b] = [sides[0][deck + i], sides[0][deck + i + 1]];
-        let [c, d] = [sides[1][deck + i], sides[1][deck + i + 1]];
-        if a != c {
-            faces.push([a, c, b]);
-        }
-        if b != d {
-            faces.push([b, c, d]);
-        }
-    }
-    for v in &mut vertices {
-        v[1] -= shift;
-        *v = v.map(|x| x * LENGTH);
-    }
-    let policy = MeshPolicy::TwoSidedSurface;
-    Ok(CollisionMesh::new(vertices, faces, policy)?)
-}
+const HULL: Form = Form {
+    length: LENGTH,
+    beam: 0.1,
+    draft: DRAFT,
+    freeboard: FREEBOARD,
+    fullness: 0.2,
+};
 
 /// Mass of the water in kg that the hull displaces at rest on one side of a
 /// plane at the distance `shift` from its middle.
@@ -132,7 +67,7 @@ fn displacement(mesh: &CollisionMesh, shift: f64) -> f64 {
         let at = |i: u32| (f64::from(i) + 0.5) / f64::from(PARTS);
         let widths = (0..PARTS * PARTS).map(|i| {
             let (x, z) = (at(i % PARTS) - 0.5, -DRAFT * at(i / PARTS));
-            (breadth(x, z) - shift).max(0.)
+            (HULL.breadth(x, z) - shift).max(0.)
         });
         widths.sum::<f64>()
     };
@@ -206,7 +141,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     domain[0][0] = core[0][0];
     let grid = StretchedGrid::new(h, scale(core), scale(domain), GROWTH)?;
     let inset = INSET / f64::from(n);
-    let mesh = hull(inset)?;
+    let (mesh, _) = HULL.mesh(inset)?;
     let gravity = [0., 0., -GRAVITY];
     // The hull meets the waves with a higher frequency than a fixed point.
     let k = TAU / (waves * LENGTH);
@@ -343,7 +278,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             .filter(|r| r[0] < end - (to - 1e-6) * period);
         let rows = rows.collect::<Vec<_>>();
         let [heave, pitch, drag] = [2, 3, 4].map(|c| swing(&rows, c, omega, end - from * period));
-        // Heave over the amplitude and pitch over the slope of the waves.
+        // Heave over the amplitude, and pitch over the slope of a wave as
+        // long as the hull.
         let wave = amplitude * LENGTH;
         eprintln!(
             "periods {:.0} to {:.0}: heave {:.3} at {:.0} degrees, pitch {:.3} at {:.0} degrees, sinkage {:.2} mm, trim {:.3} degrees, drag {:.2} N",
