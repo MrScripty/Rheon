@@ -14,6 +14,7 @@ pub struct FlowJoint {
     pub faces: [i32; 4],
     pub inward: f64,
     pub ease: f64,
+    pub apart: f64,
     pub share: [f64; 4],
 }
 

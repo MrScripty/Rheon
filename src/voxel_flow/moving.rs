@@ -591,11 +591,8 @@ impl Moving {
                     || f.patch.ends[d][1] == end && dirty[d][1] >= n
             })
         };
-        let (at_wall, at_parent) = (ends(End::Slip), ends(End::Parent));
-        if at_parent {
-            f.close_joints(&self.base[l].open);
-        }
-        if at_wall {
+        let at_parent = ends(End::Parent);
+        if ends(End::Slip) {
             f.mirror_open();
         }
         self.carry(l, f, finer, poses);
@@ -819,39 +816,6 @@ impl Moving {
 }
 
 impl Fields {
-    /// Four faces towards the parent share one pressure difference. A cell with
-    /// hardly any other opening would force its flow on the other three. So
-    /// its face moves with the body. `base` holds the openings without bodies.
-    fn close_joints(&mut self, base: &[Vec<f64>; 3]) {
-        let s = self.patch.shape;
-        let ends = self.patch.ends;
-        for j in &self.joints {
-            let d = j.axis;
-            for (&q, &cell) in j.faces.iter().zip(&j.cells) {
-                let open = self.open[d][q];
-                if open == 0. || open == base[d][q] {
-                    continue;
-                }
-                let c = [
-                    cell % s.m[0] - PAD,
-                    cell / s.m[0] % s.m[1] - PAD,
-                    cell / s.stride[2] - PAD,
-                ];
-                let mut others = 0.;
-                for e in 0..3 {
-                    for (end, at, edge) in [(0, cell, 0), (1, cell + s.stride[e], s.n[e] - 1)] {
-                        if c[e] != edge || ends[e][end] != End::Parent {
-                            others += self.open[e][at];
-                        }
-                    }
-                }
-                if others < open {
-                    self.open[d][q] = 0.;
-                }
-            }
-        }
-    }
-
     /// Openings of this box for the parent's faces under it, as far as they lie
     /// in a region of the parent.
     fn restrict_covered(&self, parent: &mut Fields, region: Region) {

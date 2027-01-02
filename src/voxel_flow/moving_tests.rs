@@ -212,6 +212,109 @@ fn nearly_closed_cells_at_the_end_of_a_box_stay_calm() {
     }
 }
 
+/// Block from -0.5 up to `top`.
+pub(super) fn block(top: f64) -> CollisionMesh {
+    let points = [0, 1, 2, 3, 4, 5, 6, 7].map(|k| {
+        let at = |bit: usize, low: f64, high: f64| if k >> bit & 1 == 0 { low } else { high };
+        [at(0, -0.42, 0.42), at(1, -0.43, 0.43), at(2, -0.5, top)]
+    });
+    let faces = [
+        [0, 2, 1],
+        [1, 2, 3],
+        [4, 5, 6],
+        [5, 7, 6],
+        [0, 1, 4],
+        [1, 5, 4],
+        [2, 6, 3],
+        [3, 6, 7],
+        [0, 4, 2],
+        [2, 4, 6],
+        [1, 3, 5],
+        [3, 7, 5],
+    ];
+    let policy = crate::MeshPolicy::TwoSidedSurface;
+    CollisionMesh::new(points.to_vec(), faces.to_vec(), policy).unwrap()
+}
+
+/// A block that rises with water on its deck, which has passed the end of a box.
+pub(super) fn wet_deck(settings: FlowSettings) -> VoxelFlow {
+    let mut grid = super::surface_tests::tank([2.; 3], 0.125);
+    grid.refine(0, [[-0.75, 0.75], [-0.75, 0.75], [-0.75, 0.5]])
+        .unwrap();
+    let block = block(0.52);
+    let mut flow = VoxelFlow::with_moving(&grid, &[], &[&block], settings, MEMORY).unwrap();
+    let on_deck = |[x, y, z]: [f64; 3]| x.abs().max(y.abs()) < 0.42 && z > 0.52 && z < 0.7;
+    flow.fill(on_deck).unwrap();
+    let up = FlowMotion {
+        velocity_m_s: [0., 0., 0.5],
+        ..FlowMotion::default()
+    };
+    flow.set_motion(0, up).unwrap();
+    flow
+}
+
+#[test]
+fn jets_at_the_end_of_a_box_widen_before_they_move_water() {
+    // Air leaves through the gap beside the deck at 100 m/s. In the larger cubes
+    // it mixes with what rises with the deck at 0.5 m/s.
+    let mut flow = wet_deck(super::surface_tests::water(-1.));
+    flow.step(1e-3).unwrap();
+    let joints: Vec<_> = flow.levels[1]
+        .joints
+        .iter()
+        .map(|j| (j.axis, j.outer))
+        .collect();
+    let above = flow.levels[0].patch.shape.stride[2];
+    for &(d, q) in joints.iter().filter(|j| j.0 == 2) {
+        flow.levels[0].u[d][q] = 100.;
+    }
+    let before = flow.levels[0].flow.clone();
+    flow.widen();
+    assert!(before == flow.levels[0].flow);
+    let f = &flow.levels[0];
+    let mut gaps = 0;
+    for &(d, q) in joints.iter().filter(|j| j.0 == 2) {
+        let [open, wide] = [q, q + above].map(|q| f.open[d][q]);
+        // The lower end of the box lies under the block and stays open.
+        let expected = if open < wide {
+            0.5 + 99.5 * open / wide
+        } else {
+            100.
+        };
+        assert!(
+            (f.u[d][q] - expected).abs() < 1e-9,
+            "{} {expected}",
+            f.u[d][q]
+        );
+        gaps += usize::from(open > 0. && open < 0.9 * wide);
+    }
+    assert!(gaps > 10, "{gaps}");
+}
+
+#[test]
+fn thin_slices_at_the_end_of_a_box_solve_fast() {
+    // The top of the block lies just below that of the small cubes, which
+    // leaves slices of 1% of them over it.
+    let mut grid = super::surface_tests::tank([3.; 3], 0.125);
+    grid.refine(0, [[-0.75, 0.75], [-0.75, 0.75], [-1., 0.5]])
+        .unwrap();
+    let h = 0.0625;
+    let top = 0.5 - 0.01 * h;
+    let block = block(top);
+    let set = super::tests::laminar(100.);
+    let mut flow = VoxelFlow::with_moving(&grid, &[], &[&block], set, MEMORY).unwrap();
+    let along = FlowMotion {
+        velocity_m_s: [1., 0., 0.],
+        ..FlowMotion::default()
+    };
+    for k in 0..5 {
+        flow.set_motion(0, along).unwrap();
+        let step = flow.step(1e-3).unwrap();
+        let most = *step.iterations.iter().max().unwrap();
+        assert!(most <= 8, "{k}: {most}");
+    }
+}
+
 /// Open box with walls of 2.4 cubes of a 16th. Its middle is the origin.
 fn cup() -> CollisionMesh {
     const WALL: f64 = 0.15;

@@ -182,8 +182,7 @@ struct WaterRate {
         double sum = 0, top = 0, sides = 0;
         for (int d = 0; d < 3; ++d) {
             const int t = a.s.stride[d];
-            const double low = a.u[d][q] * a.open[d][q], high = a.u[d][q + t] * a.open[d][q + t];
-            const double speed = fmax(fabs(low), fabs(high));
+            const double speed = fmax(fabs(a.old[d][q]), fabs(a.old[d][q + t]));
             sum += speed;
             top = fmax(top, speed);
             sides += a.open[d][q] + a.open[d][q + t];
@@ -198,7 +197,7 @@ struct WaterRate {
     __device__ static double join(double x, double y) { return fmax(x, y); }
 };
 
-// Keep the flow through the faces during the sweeps, and the full cells.
+// Keep the flow through the faces during the step, and the full cells.
 struct KeepFlow {
     Level a;
     __device__ void operator()(int q) const {
@@ -270,6 +269,22 @@ struct Wet {
         size[d] = width;
         low[d] = all > 0 ? 1.0 - width : 0.0;
         a.wet[d][q] = all * share(a, donor, low, size);
+    }
+};
+
+// Speed of a parent next to a box that arrives in the middle of its cell. A jet
+// from a small opening widens there, and the rest moves with the body.
+struct Widen {
+    Level a, outer;
+    __device__ void operator()(int i) const {
+        const Joint& j = a.joint[i];
+        const int d = j.axis, high = j.outer + outer.s.stride[d];
+        const int side = j.inward > 0 ? high : j.outer, far = j.inward > 0 ? j.outer : high;
+        const double open = outer.open[d][side], wide = outer.open[d][far];
+        if (open >= wide) return;
+        const double body = outer.moving ? outer.carry[d][side] / (1 - open) : 0.0;
+        double& u = outer.u[d][side];
+        u = body + (u - body) * open / wide;
     }
 };
 
@@ -507,6 +522,8 @@ struct Rejoin {
         }
         j.ease = sum;
         for (double& v : j.share) v = sum > 0 ? v / sum : 0.25;
+        const double *u = a.open[(j.axis + 1) % 3], *v = a.open[(j.axis + 2) % 3];
+        j.apart = 1 - fmin(fmin(u[j.cells[1]], u[j.cells[3]]), fmin(v[j.cells[2]], v[j.cells[3]]));
     }
 };
 
@@ -527,11 +544,13 @@ struct PushWaterJoints {
     double dt;
     __device__ void operator()(int i) const {
         const Joint& j = a.joint[i];
-        double inside = 0;
-        for (int k = 0; k < 4; ++k) inside += j.share[k] * density(a, a.f[j.cells[k]]);
-        const double change = density(outer, outer.f[j.outer]) - inside;
+        double own[4];
+        for (int k = 0; k < 4; ++k) own[k] = density(a, a.f[j.cells[k]]);
+        const Seen heavy(j, own);
+        const double outside = density(outer, outer.f[j.outer]);
         double weight = 0;
-        if (change != 0) {
+        if (heavy.v[0] != outside || heavy.v[1] != outside || heavy.v[2] != outside ||
+            heavy.v[3] != outside) {
             double sum = 0, count = 0, z;
             for (int q : j.cells)
                 if (foot(a, q, z)) {
@@ -549,9 +568,13 @@ struct PushWaterJoints {
                               : outer.base + (layer + 0.5) * outer.h;
             weight = -a.gravity * height;
         }
-        const double pressure = outer.p[j.outer] - joined(j, a.p);
-        const double pull = j.inward * (pressure + change * weight) / 1.5;
-        for (int q : j.faces) a.u[j.axis][q] += dt / a.h * a.give[j.axis][q] * pull;
+        const Seen inside = seen(j, a.p);
+        for (int k = 0; k < 4; ++k) {
+            const int q = j.faces[k];
+            const double pressure = outer.p[j.outer] - inside.v[k];
+            const double pull = j.inward * (pressure + (outside - heavy.v[k]) * weight) / 1.5;
+            a.u[j.axis][q] += dt / a.h * a.give[j.axis][q] * pull;
+        }
     }
 };
 

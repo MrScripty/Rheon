@@ -172,6 +172,15 @@ fn the_gpu_moves_bodies_in_water_like_the_host() {
 }
 
 #[test]
+fn the_gpu_lifts_a_wet_deck_through_the_end_of_a_box_like_the_host() {
+    let mut settings = water(-1.);
+    settings.eddy_constant = 0.5;
+    settings.tolerance = 1e-9;
+    let new = || super::moving_tests::wet_deck(settings);
+    same(new(), new(), 20);
+}
+
+#[test]
 fn the_gpu_lets_bodies_float_like_the_host() {
     // A light sphere that turns in the surface, through the end of a box. A
     // heavy one only sinks, and its other speeds are given.

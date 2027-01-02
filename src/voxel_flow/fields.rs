@@ -6,7 +6,8 @@ use super::{
 use crate::parallel::for_each_row_of;
 
 /// Side of a cell of the parent at the end of a box, with the four cells and
-/// faces behind it. All of them share one pressure difference.
+/// faces behind it. All of them share one pressure difference, unless a body
+/// cuts the cells.
 pub(super) struct Joint {
     pub outer: usize,
     pub cells: [usize; 4],
@@ -17,6 +18,8 @@ pub(super) struct Joint {
     pub share: [f64; 4],
     /// Sum of that change over the faces, in parts of one open face.
     pub ease: f64,
+    /// How far each cell has a pressure of its own here, from 0 to 1.
+    pub apart: f64,
     pub axis: usize,
 }
 
@@ -133,6 +136,8 @@ impl Fields {
                         let faces = cells.map(|q| if high { q + s.stride[d] } else { q });
                         let each = faces.map(|q| self.open[d][q] * self.give[d][q]);
                         let ease: f64 = each.iter().sum();
+                        let between = [(a, 1), (a, 3), (b, 2), (b, 3)];
+                        let between = between.map(|(e, t)| self.open[e][cells[t]]);
                         // A moving body may open closed sides later.
                         let may_open = !self.carry[d].is_empty();
                         if ease > 0. || may_open {
@@ -143,6 +148,7 @@ impl Fields {
                                 inward: if high { -1. } else { 1. },
                                 share: each.map(|v| if ease > 0. { v / ease } else { 0.25 }),
                                 ease,
+                                apart: 1. - between.into_iter().fold(1., f64::min),
                                 axis: d,
                             });
                         }

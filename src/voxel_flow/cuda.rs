@@ -137,6 +137,7 @@ fn joints(f: &Fields) -> Vec<FlowJoint> {
         faces: j.faces.map(index),
         inward: j.inward,
         ease: j.ease,
+        apart: j.apart,
         share: j.share,
     });
     each.collect()

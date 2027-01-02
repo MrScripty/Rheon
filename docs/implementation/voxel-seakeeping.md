@@ -30,7 +30,8 @@ amplitude of the waves in hull lengths. Add `cuda` to iterate the pressure on th
 ## Results
 
 For a Froude number of 0.3. Heave is the amplitude of the centre of mass over that of the
-waves. Pitch is the amplitude over the steepest slope of the waves. The phases tell
+waves. Pitch is the amplitude in radians times the length of the hull, over 2π times the
+amplitude of the waves, as in the Delft report. The phases tell
 how far the motion is ahead of the wave crest at the middle of the hull, with a
 positive pitch when the bow is down:
 

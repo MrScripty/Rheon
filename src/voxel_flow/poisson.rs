@@ -5,6 +5,7 @@ use super::{
     fields::{Fields, Joint},
     floating::Coupled,
     grid::{End, PAD, Patch, Shape},
+    momentum::seen,
 };
 use crate::parallel::for_each_row_of;
 use std::ops::{Add, Mul, Sub};
@@ -40,6 +41,7 @@ struct Link {
     outer: usize,
     cells: [usize; 4],
     share: [f64; 4],
+    apart: f64,
     conductance: f64,
 }
 
@@ -49,6 +51,7 @@ impl Link {
             outer: j.outer,
             cells: j.cells,
             share: j.share,
+            apart: j.apart,
             conductance: j.ease * h / 1.5,
         }
     }
@@ -375,11 +378,12 @@ impl Poisson {
         for (l, joints) in self.joints.iter().enumerate() {
             let parent = self.parents[l];
             for j in joints {
-                let mean: f64 = (0..4).map(|k| j.share[k] * self.d[l][j.cells[k]]).sum();
-                let flow = j.conductance * (self.d[parent][j.outer] - mean);
-                self.q[parent][j.outer] += flow;
-                for k in 0..4 {
-                    self.q[l][j.cells[k]] -= j.share[k] * flow;
+                let outside = self.d[parent][j.outer];
+                let inside = seen(&j.share, j.apart, j.cells.map(|q| self.d[l][q]));
+                for (k, own) in inside.into_iter().enumerate() {
+                    let flow = j.conductance * j.share[k] * (outside - own);
+                    self.q[parent][j.outer] += flow;
+                    self.q[l][j.cells[k]] -= flow;
                 }
             }
         }
