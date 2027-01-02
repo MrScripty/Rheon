@@ -4,7 +4,7 @@ use std::{error::Error, fs, io::Write, path::Path};
 
 /// Write the part of water and the open part of cells on an even grid, as two
 /// volumes of bytes one after the other. X runs fastest. The name of the file
-/// holds the counts.
+/// holds the counts. Call [VoxelFlow::fetch] first if the flow is on the GPU.
 pub fn write_volume(
     flow: &VoxelFlow,
     folder: &Path,

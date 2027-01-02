@@ -200,6 +200,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let part = (step.time_s / period - PERIODS + 1.) * 10.;
         if let Some(folder) = folder.filter(|_| part >= f64::from(frames)) {
             let region = VIEW.map(|corner| corner.map(|v| v * length));
+            flow.fetch()?;
             volume::write_volume(&flow, folder, frames as usize, region, length / 128.)?;
             frames += 1;
         }
