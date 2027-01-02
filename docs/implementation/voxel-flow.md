@@ -504,10 +504,11 @@ cargo run --release --features parallel,cuda --example voxel_flow_washer -- 4 45
 
 | Cubes | Mean torque in Nm, turns 2 to 4 | Mean power in W | Change of the volume |
 | ---: | ---: | ---: | ---: |
-| 6 mm | 2.09 | 9.8 | 1e-13 |
-| 4 mm | 1.99 | 9.4 | 1e-13 |
+| 6 mm | 2.09 | 9.8 | below 1e-12 |
+| 4 mm | 1.99 | 9.4 | below 1e-12 |
 
-Air that the splashes push out of the way is fast and keeps the steps near 0.2 ms.
+Air that the splashes push out of the way is fast and keeps the steps at 0.1 to
+0.2 ms.
 
 ### Bodies that the water moves
 
