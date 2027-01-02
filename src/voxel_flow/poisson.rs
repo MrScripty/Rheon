@@ -380,8 +380,8 @@ impl Poisson {
             for j in joints {
                 let outside = self.d[parent][j.outer];
                 let inside = seen(&j.share, j.apart, j.cells.map(|q| self.d[l][q]));
-                for k in 0..4 {
-                    let flow = j.conductance * j.share[k] * (outside - inside[k]);
+                for (k, own) in inside.into_iter().enumerate() {
+                    let flow = j.conductance * j.share[k] * (outside - own);
                     self.q[parent][j.outer] += flow;
                     self.q[l][j.cells[k]] -= flow;
                 }
