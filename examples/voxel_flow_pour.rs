@@ -8,7 +8,10 @@ use std::{error::Error, f64::consts::PI, path::Path, time::Instant};
 
 #[path = "common/vessel.rs"]
 mod vessel;
-use vessel::{revolve, write_volume};
+use vessel::revolve;
+#[path = "common/volume.rs"]
+mod volume;
+use volume::write_volume;
 
 /// Outer radius, height and wall in m.
 const GLASS: [f64; 3] = [0.04, 0.1, 0.004];

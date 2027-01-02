@@ -3,10 +3,12 @@
 use rheon::voxel_flow::{
     FlowEnd, FlowGrid, FlowMass, FlowSea, FlowSettings, FlowSurface, FlowWave, VoxelFlow,
 };
-use std::{error::Error, f64::consts::TAU, time::Instant};
+use std::{error::Error, f64::consts::TAU, path::Path, time::Instant};
 
 #[path = "common/wigley_shape.rs"]
 mod shape;
+#[path = "common/volume.rs"]
+mod volume;
 use shape::Form;
 
 /// The third Wigley hull that Journée tested in Delft in 1992.
@@ -35,6 +37,8 @@ const DENSITY: f64 = 1000.;
 /// The bow and the stern are edges in the middle plane. Move this plane by a
 /// part of a cube into the hull, so that no edge lies in a wall of the tank.
 const INSET: f64 = 0.06;
+/// Corners of the pictures.
+const VIEW: [[f64; 3]; 2] = [[-0.875, 0., -0.125], [1.125, 0.5, 0.125]];
 /// Periods in which the hull meets the waves, in all and at the end that count.
 const PERIODS: f64 = 12.;
 const MEASURED: f64 = 4.;
@@ -73,13 +77,14 @@ fn swing(rows: &[[f64; 5]], column: usize, rate: f64, from: f64) -> [f64; 3] {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let (args, cuda) = match args.as_slice() {
-        [args @ .., last] if last == "cuda" => (args, true),
-        args => (args, false),
+    let (args, cuda, folder) = match args.as_slice() {
+        [args @ .., word, folder] if word == "cuda" => (args, true, Some(Path::new(folder))),
+        [args @ .., last] if last == "cuda" => (args, true, None),
+        args => (args, false, None),
     };
     let [cells, froude, waves, amplitude] = args else {
         let need = "cells per length, Froude number, length and amplitude of the waves in lengths";
-        return Err(format!("expected {need} and [cuda]").into());
+        return Err(format!("expected {need}, and [cuda [folder for pictures]]").into());
     };
     let n = cells.parse::<u32>()?;
     let [froude, waves, amplitude] = [froude.parse()?, waves.parse()?, amplitude.parse::<f64>()?];
@@ -174,7 +179,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("periods,dt,iterations,heave_m,pitch_deg,drag_n");
     let start = Instant::now();
     let end = PERIODS * period;
-    let mut rows = Vec::new();
+    let (mut rows, mut frames) = (Vec::new(), 0);
     while end - flow.time_s() > 1e-9 * end {
         let step = flow.step((period / 150.).min(end - flow.time_s()))?;
         let pose = flow.pose(0).ok_or("the hull is missing")?;
@@ -191,6 +196,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             step.iterations[0],
             pitch.to_degrees()
         );
+        // Ten pictures per period, once the motion is regular.
+        let part = (step.time_s / period - PERIODS + 1.) * 10.;
+        if let Some(folder) = folder.filter(|_| part >= f64::from(frames)) {
+            let region = VIEW.map(|corner| corner.map(|v| v * length));
+            volume::write_volume(&flow, folder, frames as usize, region, length / 128.)?;
+            frames += 1;
+        }
     }
     let elapsed = start.elapsed().as_secs_f64();
     eprintln!(

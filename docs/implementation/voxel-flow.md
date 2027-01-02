@@ -49,6 +49,10 @@ be the mirror plane of a wing. It may also pass through the ends of boxes.
 - One pressure system covers all boxes. Conjugate gradients solve it, with one
   multigrid cycle through the boxes and then ever coarser grids of the tank. The
   cases below need 1 to 3 iterations per stage on average.
+- Where a box ends, the flow through four sides follows from the mean pressure of their
+  cubes and that of the larger cube beyond. As far as a body cuts these cubes, each of them
+  has a link of its own. The pressure otherwise needs many iterations where a body leaves
+  only thin slices of cubes, for example above a deck.
 - All boxes take the same step. The fluid crosses at most one cube per step.
 
 Four cores of a laptop processor (Core Ultra 9 275HX) move 2 to 5 million cubes by one
@@ -588,6 +592,23 @@ cargo run --release --features parallel,cuda --example voxel_flow_buoy -- 32 1.5
 
 The shortest waves meet the sphere at its own period, where small losses count most. With 16
 cubes the heave in waves of 1.5 m is 1.20.
+
+### A hull in waves
+
+The [hull](../../examples/voxel_flow_seakeeping.rs) sails against regular waves at a Froude
+number of 0.3 and can heave and pitch. It is 3 m long, and J.M.J. Journée measured it in
+Delft in 1992. The tank moves with the hull, so that a stream brings the waves:
+
+```sh
+cargo run --release --features parallel,cuda --example voxel_flow_seakeeping -- 128 0.3 1.25 0.006 cuda
+```
+
+The arguments are cubes per length of the hull, the Froude number, and the length and the
+amplitude of the waves in lengths of the hull. The [older
+solver](voxel-seakeeping.md) has the same case and explains the values. The phase tells how
+far the motion is ahead of the crest at the middle of the hull:
+
+@TABLE@
 
 ## Limits
 

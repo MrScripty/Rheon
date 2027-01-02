@@ -10,10 +10,9 @@ use rheon::{
 };
 use std::{error::Error, f64::consts::TAU, path::Path, time::Instant};
 
-#[path = "common/vessel.rs"]
-#[allow(dead_code, reason = "the drum is no surface of revolution")]
-mod vessel;
-use vessel::write_volume;
+#[path = "common/volume.rs"]
+mod volume;
+use volume::write_volume;
 
 // Sizes in m. The drum turns about Y.
 const RADIUS: f64 = 0.24;
