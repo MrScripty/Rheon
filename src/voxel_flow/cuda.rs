@@ -226,7 +226,7 @@ fn lend_sea(sea: &Sea, levels: &[Fields]) -> FlowSea {
     }
 }
 
-fn parameters(set: &FlowSettings, longest: f64, time: f64) -> FlowParameters {
+fn parameters(set: &FlowSettings, [longest, time, behind, limit]: [f64; 4]) -> FlowParameters {
     FlowParameters {
         speed: set.speed_m_s,
         viscosity: set.kinematic_viscosity_m2_s,
@@ -235,6 +235,8 @@ fn parameters(set: &FlowSettings, longest: f64, time: f64) -> FlowParameters {
         tolerance: set.tolerance,
         longest,
         time,
+        behind,
+        limit,
     }
 }
 
@@ -371,14 +373,15 @@ impl Device {
         Ok(all)
     }
 
-    /// Find the length of a step with moving bodies.
+    /// Find the length of a step with moving bodies, and the time by which
+    /// water and bodies move. `times` are the longest step, the present time,
+    /// how far the water is behind, and the longest step for the bodies.
     pub fn start(
         &mut self,
         set: &FlowSettings,
-        longest: f64,
-        time: f64,
-    ) -> Result<f64, rheon_cuda::Error> {
-        self.0.start(parameters(set, longest, time))
+        times: [f64; 4],
+    ) -> Result<[f64; 2], rheon_cuda::Error> {
+        self.0.start(parameters(set, times))
     }
 
     /// Loads on the moving bodies in the last step, over the density.
@@ -457,12 +460,12 @@ impl Device {
     pub fn step(
         &mut self,
         set: &FlowSettings,
-        [longest, time]: [f64; 2],
+        times: [f64; 4],
         levels: &mut [Fields],
         bodies: &[Body],
         free: &mut [FlowFree],
     ) -> (FlowReport, Result<Vec<Friction>, rheon_cuda::Error>) {
-        let (report, done) = self.0.step(parameters(set, longest, time), free);
+        let (report, done) = self.0.step(parameters(set, times), free);
         if let Err(e) = done {
             return (report, Err(e));
         }

@@ -236,7 +236,7 @@ impl Free {
     }
 
     /// Pose after a time at the present speeds. The center goes straight.
-    fn after(&self, pose: &FlowPose, time: f64) -> FlowPose {
+    pub fn after(&self, pose: &FlowPose, time: f64) -> FlowPose {
         let [velocity, spin] = halves(self.speed);
         let turning = FlowMotion {
             velocity_m_s: [0.; 3],

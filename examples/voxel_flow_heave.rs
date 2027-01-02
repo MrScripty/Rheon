@@ -69,8 +69,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         [args @ .., last] if last == "cuda" => (args, true),
         args => (args, false),
     };
-    let [cells, drop] = args else {
-        return Err("expected cells per diameter, drop in diameters and [cuda]".into());
+    let (cells, drop, courant) = match args {
+        [cells, drop] => (cells, drop, 1.),
+        [cells, drop, part] => (cells, drop, part.parse()?),
+        _ => {
+            let need = "cells per diameter, drop in diameters, [part of the usual step]";
+            return Err(format!("expected {need} and [cuda]").into());
+        }
     };
     let (n, drop) = (cells.parse::<u32>()?, drop.parse::<f64>()? * DIAMETER);
     if !n.is_power_of_two() || !(8..=128).contains(&n) || !(0.01..=0.151).contains(&drop) {
@@ -101,6 +106,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let settings = FlowSettings {
         surface: Some(surface),
+        courant,
         ..FlowSettings::new(1., DENSITY, 1e-6)
     };
     let mesh = sphere()?;

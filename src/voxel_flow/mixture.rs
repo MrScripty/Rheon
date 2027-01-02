@@ -29,6 +29,19 @@ pub(super) struct Water {
     excess: f64,
 }
 
+/// Length of a step, and time by which the water moves in it. The water goes
+/// from `behind` the present time to half a step after it, but never further
+/// than the limit of a step. If this leaves it behind, short steps follow until
+/// it has caught up.
+pub(super) fn split(longest: f64, limit: f64, behind: f64) -> [f64; 2] {
+    let catching = (2. * (limit - behind)).max(0.5 * limit);
+    let dt = longest.min(limit).min(catching);
+    [dt, (behind + 0.5 * dt).min(limit)]
+}
+
+/// Cells with less water count as air for the length of a step.
+const DRY: f64 = 0.01;
+
 /// Rooms of the cells under finer boxes.
 fn restrict_rooms(boxes: &mut [Surface], levels: &[Fields]) {
     for l in (1..levels.len()).rev() {
@@ -217,7 +230,15 @@ impl Water {
                     // flows there, so it must not shorten all steps.
                     let sides = (0..3).map(|d| f.open[d][q] + f.open[d][q + s.stride[d]]);
                     let room = w.room[q].max(sides.sum::<f64>() / 6.);
-                    let sum = speeds.sum::<f64>() / room;
+                    // Only water could overflow where all three sweeps add to a
+                    // cell. Air may cross half a cell along each axis, but no
+                    // more than one in total.
+                    let (sum, top) = speeds.fold((0., 0f64), |(s, m), v| (s + v, m.max(v)));
+                    let sum = if w.f[q] > DRY {
+                        sum
+                    } else {
+                        top.max(0.5 * sum)
+                    } / room;
                     let pull = 6. * f.nu[q] / (h * density(w.f[q], self.air));
                     // A speed that is not a number must not get lost.
                     let rate = sum + pull;
@@ -436,8 +457,9 @@ impl VoxelFlow {
         }
     }
 
-    /// Advance the water, which is half a step ahead of the speeds, and then
-    /// the speeds. This keeps the energy of waves.
+    /// Advance the water from half a step before the present time to half a step
+    /// after it, and then the speeds. This keeps the energy of waves, also when
+    /// the length of the steps changes.
     pub(super) fn step_surface(&mut self, longest: f64) -> Result<Moved, FlowError> {
         let set = self.settings;
         let Some(mut water) = self.water.take() else {
@@ -449,13 +471,15 @@ impl VoxelFlow {
             fastest = fastest.max(water.rate(l, f));
         }
         // The sweeps need half of the step of the other solver.
-        let mut dt = longest.min(0.5 * set.courant / fastest);
+        let mut limit = 0.5 * set.courant / fastest;
         if let Some(moving) = &self.moving {
-            dt = dt.min(moving.longest(&self.levels));
+            limit = limit.min(moving.longest(&self.levels));
         }
+        let [dt, moved] = split(longest, limit, self.behind);
         if dt.is_nan() || dt <= 0. {
             return Err(FlowError::Unstable);
         }
+        self.behind += dt - moved;
         if let Some(sea) = &self.sea {
             for (f, w) in self.levels.iter().zip(&mut water.boxes) {
                 sea.raise(f, w, self.time + 0.5 * dt);
@@ -490,7 +514,7 @@ impl VoxelFlow {
         let order = if self.odd { [2, 0, 1] } else { [2, 1, 0] };
         for e in order {
             for (f, w) in self.levels.iter().zip(&mut water.boxes) {
-                w.flow(f, e, dt);
+                w.flow(f, e, moved);
             }
             for l in (1..self.levels.len()).rev() {
                 let (a, b) = water.boxes.split_at_mut(l);
@@ -499,19 +523,19 @@ impl VoxelFlow {
                 b[0].restrict_wet(&self.levels[l], e, &mut a[parent], outer);
             }
             for (f, w) in self.levels.iter().zip(&mut water.boxes) {
-                w.sweep(f, e, dt);
+                w.sweep(f, e, moved);
             }
             water.exchange(&self.levels);
             let boxes = self.levels.iter_mut().zip(&mut water.boxes);
             for ((f, w), light) in boxes.zip(&water.light) {
-                w.carry(f, light, e, water.air, dt);
+                w.carry(f, light, e, water.air, moved);
             }
             self.exchange_speeds();
         }
         let closed = water.closed;
         self.water = Some(water);
         let poses = self.moving.as_ref().map(|m| m.poses().to_vec());
-        self.move_bodies(dt, dt / longest);
+        self.move_bodies(moved, dt / longest);
         let mut coupled = self.launch(&poses.unwrap_or_default(), dt, dt / longest)?;
         self.load_water();
         if let (Some(sea), Some(water)) = (&mut self.sea, &self.water) {

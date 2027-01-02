@@ -177,12 +177,18 @@ struct WaterRate {
         if (a.room[q] <= 0) return 0.0;
         // A sliver may have sides much larger than its room. Little flows there,
         // so it must not shorten all steps.
-        double sum = 0, sides = 0;
+        // Only water could overflow where all three sweeps add to a cell. Air
+        // may cross half a cell along each axis, but no more than one in total.
+        double sum = 0, top = 0, sides = 0;
         for (int d = 0; d < 3; ++d) {
             const int t = a.s.stride[d];
-            sum += fmax(fabs(a.u[d][q] * a.open[d][q]), fabs(a.u[d][q + t] * a.open[d][q + t]));
+            const double low = a.u[d][q] * a.open[d][q], high = a.u[d][q + t] * a.open[d][q + t];
+            const double speed = fmax(fabs(low), fabs(high));
+            sum += speed;
+            top = fmax(top, speed);
             sides += a.open[d][q] + a.open[d][q + t];
         }
+        if (a.f[q] <= 0.01) sum = fmax(top, 0.5 * sum);
         const double room = fmax(a.room[q], sides / 6.0);
         const double own =
             (sum / room + 6.0 * a.nu[q] / (a.h * density(a, a.f[q]))) / a.h;
@@ -429,7 +435,11 @@ struct CarryFlux {
         const double next = up ? u[0] : u[-t], back = own - far, ahead = next - own;
         const double b = fabs(back), c = fabs(ahead);
         double size = rest * ((2.0 - part) * c + (1.0 + part) * b) / 6.0;
-        size = fmin(fmin(size, c), b * rest / fmax(part, 1e-12));
+        // Next to cells that a body cuts, this limit would be too steep.
+        const double* light = a.water_light[d] + q;
+        const bool cut = light[-t] != 1.0 || light[0] != 1.0;
+        const double steep = rest / fmax(part, 1e-12);
+        size = fmin(fmin(size, c), b * (cut ? fmin(steep, 2.0) : steep));
         const double sign = 0.5 * (copysign(1.0, back) + copysign(1.0, ahead));
         a.carried[q] = flow * (own + sign * size);
     }
@@ -446,9 +456,12 @@ struct Carry {
             a.next[d][q] = u;
             return;
         }
-        const double mass = through(a, d, e, q) - through(a, d, e, q + t);
-        const double gain = a.carried[q] - a.carried[q + t] - mass * u;
-        a.next[d][q] = u + dt / a.h * gain / face_mass(a, a.f, d, q);
+        const double low = through(a, d, e, q), high = through(a, d, e, q + t);
+        const double gain = a.carried[q] - a.carried[q + t] - (low - high) * u;
+        // More may pass a sliver than it holds. Less mass than what came in
+        // would give speeds beyond those around the face.
+        const double came = dt / a.h * (fmax(low, 0.0) - fmin(high, 0.0));
+        a.next[d][q] = u + dt / a.h * gain / fmax(face_mass(a, a.f, d, q), came);
     }
 };
 

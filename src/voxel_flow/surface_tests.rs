@@ -147,3 +147,76 @@ fn water_falls_around_a_body_without_loss() {
         }
     }
 }
+
+#[test]
+fn tiny_differences_stay_tiny_in_a_stream_around_a_body() {
+    let mut grid = tank([4., 3., 3.], 0.125);
+    grid.ends[0] = [FlowEnd::Inlet, FlowEnd::Outlet];
+    grid.refine(0, [[-0.7, 0.9], [-0.7, 0.7], [-0.7, 0.7]])
+        .unwrap();
+    let mut settings = water(0.13);
+    settings.tolerance = 1e-10;
+    let new = || VoxelFlow::new(&grid, &[&sphere()], settings, MEMORY).unwrap();
+    let (mut flow, mut other) = (new(), new());
+    let speeds = other.levels.iter_mut().flat_map(|f| &mut f.u);
+    for (q, u) in speeds.flatten().enumerate() {
+        *u += 1e-9 * ((q * 7919 % 101) as f64 / 50. - 1.);
+    }
+    for _ in 0..25 {
+        flow.step(1.).unwrap();
+        other.step(1.).unwrap();
+    }
+    for (f, g) in flow.levels.iter().zip(&other.levels) {
+        let pairs = f.u.iter().flatten().zip(g.u.iter().flatten());
+        let most = pairs.fold(0f64, |m, (a, b)| m.max((a - b).abs()));
+        assert!(most < 1e-7, "{most}");
+    }
+}
+
+#[test]
+fn steps_that_swing_with_a_wave_leave_its_height() {
+    // A standing wave has its largest speeds twice in a period, and then the
+    // usual steps are shortest. This must not feed or damp the wave.
+    let (length, h) = (1., 1. / 32.);
+    let grid = tank([length, 4. * h, 1.], h);
+    let number = std::f64::consts::PI / length;
+    let rate = (9.81 * number * (number * 0.5 * length).tanh()).sqrt();
+    let height = |phase: f64| {
+        let mut flow = VoxelFlow::new(&grid, &[], water(0.), MEMORY).unwrap();
+        flow.fill(|[x, _, z]| z < 0.02 * (number * (x + 0.5 * length)).cos())
+            .unwrap();
+        let mut most = [0f64; 2];
+        let period = std::f64::consts::TAU / rate;
+        while flow.time_s() < 4. * period {
+            let t = flow.time_s();
+            let swing = 1. + 0.6 * (2. * rate * t + phase).sin();
+            flow.step(period / 150. * swing).unwrap();
+            let all = (0..64).map(|k| -0.0625 + (k as f64 + 0.5) / 512.);
+            let wet = all.filter_map(|z| flow.water_at([-0.5 * length + 0.5 * h, 0., z]));
+            let level = wet.sum::<f64>() / 512. - 0.0625;
+            let turn = usize::from(t > 2. * period);
+            most[turn] = most[turn].max(level);
+        }
+        most[1]
+    };
+    let (a, b) = (
+        height(0.5 * std::f64::consts::PI),
+        height(-0.5 * std::f64::consts::PI),
+    );
+    assert!((a / b - 1.).abs() < 1e-3, "{a} {b}");
+}
+
+#[test]
+fn water_never_moves_further_than_a_step_may() {
+    // The limit falls at once to a tenth. Then the water has to catch up.
+    let mut behind = 0.;
+    for k in 0..60 {
+        let limit = if k < 10 { 1. } else { 0.1 };
+        let [dt, moved] = super::mixture::split(f64::MAX, limit, behind);
+        assert!(dt > 0. && dt <= limit && moved > 0. && moved <= limit);
+        behind += dt - moved;
+        if (1..10).contains(&k) || k > 40 {
+            assert!((behind - 0.5 * limit).abs() < 1e-12, "{k}: {behind}");
+        }
+    }
+}

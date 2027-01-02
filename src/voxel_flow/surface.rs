@@ -565,7 +565,12 @@ impl Surface {
             let speed = |flow: f64, q: usize| {
                 let donor = if flow > 0. { q - t } else { q };
                 let part = (flow.abs() * scale / mass(&self.last, donor)).min(1.);
-                limited(part, flow, u[q - 2 * t], u[q - t], u[q], u[q + t])
+                limited(
+                    part,
+                    flow,
+                    [u[q - 2 * t], u[q - t], u[q], u[q + t]],
+                    light[q - t] != 1. || light[q] != 1.,
+                )
             };
             let mut range = faces(s, d);
             range[e][1] += 1;
@@ -579,9 +584,12 @@ impl Surface {
                     return u[q];
                 }
                 // The mass that the sweep adds keeps the speed of the face.
-                let more = through(q) - through(q + t);
-                let gain = carried[q] - carried[q + t] - more * u[q];
-                u[q] + scale * gain / mass(&self.f, q)
+                let (low, high) = (through(q), through(q + t));
+                let gain = carried[q] - carried[q + t] - (low - high) * u[q];
+                // More may pass a sliver than it holds. Less mass than what came
+                // in would give speeds beyond those around the face.
+                let came = scale * (low.max(0.) - high.min(0.));
+                u[q] + scale * gain / mass(&self.f, q).max(came)
             });
         }
         self.carried = carried;
@@ -728,13 +736,16 @@ fn both(a: f64, b: f64) -> f64 {
 /// that of its donor. Third order where the speed is smooth, and without new
 /// extremes. Follows Leonard, Comput. Methods Appl. Mech. Eng. 88 (1991).
 #[inline(always)]
-fn limited(part: f64, flow: f64, l2: f64, l1: f64, r1: f64, r2: f64) -> f64 {
+fn limited(part: f64, flow: f64, [l2, l1, r1, r2]: [f64; 4], cut: bool) -> f64 {
     let pick = |a: f64, b: f64| if flow > 0. { a } else { b };
     let (far, own, next) = (pick(l2, r2), pick(l1, r1), pick(r1, l1));
     let (back, ahead) = (own - far, next - own);
     let (b, a, rest) = (back.abs(), ahead.abs(), 1. - part);
     let size = rest * ((2. - part) * a + (1. + part) * b) / 6.;
-    let size = size.min(a).min(b * rest / part.max(1e-12));
+    // The steep limit also avoids new extremes. But next to cells that a body
+    // cuts, tiny differences would double with each step, however short.
+    let steep = rest / part.max(1e-12);
+    let size = size.min(a).min(b * if cut { steep.min(2.) } else { steep });
     let sign = 0.5 * (1f64.copysign(back) + 1f64.copysign(ahead));
     own + sign * size
 }

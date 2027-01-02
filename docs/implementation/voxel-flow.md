@@ -243,13 +243,26 @@ flow.fill(|[x, _, z]| x < 0.1 && z < 0.2)?;
   and Yue (J. Comput. Phys. 229, 2010), so that cubes never overflow. The upright axis
   always comes first. The stream then carries along what gravity has just done. With
   another order, waves that run with a stream grow, and waves that run against it fade.
-- The same water and air carry their momentum through the sides.
+- The same water and air carry their momentum through the sides. The speed of what passes
+  is of third order and makes no new extremes, after Leonard (Comput. Methods Appl. Mech.
+  Eng. 88, 1991). Next to cubes that a body cuts, its steepest limit is replaced by 2. Tiny
+  differences would otherwise double there with each step, however short the steps are.
+- More fluid may pass a nearly closed cube in a step than it holds. The mass that a sweep
+  leaves at a face counts at least as what came in, so its speed stays within those around
+  it. The part of water in such a cube may leave the range of 0 to 1 for a while.
 - The pressure leaves out the weight of the water below the still level. What remains of
   gravity acts where the density changes, in proportion to the height of the surface. Still
   water then stays still next to any body and across the ends of boxes, to about
   1e-12 m/s. The loads of bodies include the buoyancy.
-- The water is half a step ahead of the speeds. This keeps the energy of waves.
-- The fluid crosses at most half a cube per step, and waves limit the step too.
+- The water and the bodies in it move from half a step before the present time to half a step
+  after it, and the speeds then from one time to the next. This keeps the energy of waves,
+  also when the length of the steps changes. If water and speeds both took the new step,
+  steps that swing with a wave would change its power by up to 20%. When the limit of a step
+  falls suddenly, the water stays behind and catches up in short steps. `pose` gives the
+  place at the present time.
+- Water crosses at most half a cube per step, summed over the axes. Cubes with less than 1%
+  of water may pass on air twice as fast, but no more than half a cube along each axis.
+  Waves limit the step too. `courant` shortens all steps.
 
 The volume of the water changes only by what the pressure leaves of the net flow. In the
 cases below this was about 1e-6 of it.
@@ -364,22 +377,22 @@ the last period of the waves that the start leaves:
 
 | Froude number | Cubes per length | Total | Friction | Pressure | Cubes | Time on the GPU |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.316 | 64 | 4.40 | 2.77 | 1.63 | 35,000 | 11 s |
-| | 128 | 4.91 | 3.09 | 1.82 | 84,000 | 41 s |
-| | 256 | 4.68 | 3.19 | 1.49 | 281,000 | 2 minutes |
-| | 512 | 4.61 | 3.12 | 1.49 | 1,836,000 | 9 minutes |
+| 0.316 | 64 | 4.41 | 2.77 | 1.64 | 35,000 | 11 s |
+| | 128 | 4.91 | 3.09 | 1.83 | 84,000 | 41 s |
+| | 256 | 4.63 | 3.20 | 1.43 | 281,000 | 2 minutes |
+| | 512 | 4.62 | 3.11 | 1.52 | 1,836,000 | 9 minutes |
 | | Fitted grid | 4.81 | 3.16 | 1.65 | | |
 | | Measured | 4.80 | | | | |
-| 0.25 | 128 | 4.27 | 3.23 | 1.04 | 84,000 | 44 s |
-| | 256 | 4.15 | 3.37 | 0.78 | 281,000 | 2 minutes |
+| 0.25 | 128 | 4.29 | 3.23 | 1.07 | 84,000 | 44 s |
+| | 256 | 4.15 | 3.37 | 0.79 | 281,000 | 2 minutes |
 | | Measured | 4.20 | | | | |
 
 The hull travels 10 lengths, and 7.5 with 512 cubes.
 
-- With 256 cubes the total is 3% below the measurement at the higher speed and 1% at the
+- With 256 cubes the total is 4% below the measurement at the higher speed and 1% at the
   lower one.
 - With 512 cubes it is 4% below. The friction is then within 2% of the solution on a fitted
-  grid, but the pressure drag is 10% too low. So the good totals with fewer cubes owe
+  grid, but the pressure drag is 8% too low. So the good totals with fewer cubes owe
   something to chance. The cause is not known yet.
 - The ends of the boxes explain little of it. With twice as much room in each box the
   pressure drag at 256 cubes rises by 5%.
@@ -467,13 +480,11 @@ cargo run --release --features parallel,cuda --example voxel_flow_wavemaker -- 6
 
 | Cubes per m | Height over stroke, 5 m away | 6 m away | Power in W/m | Time on the GPU |
 | ---: | ---: | ---: | ---: | ---: |
-| 16 | 1.400 | 1.112 | 9.43 | 11 s |
-| 32 | 1.379 | 1.292 | 12.29 | 20 s |
-| 64 | 1.387 | 1.364 | 13.26 | 46 s |
+| 16 | 1.411 | 1.394 | 13.53 | 11 s |
+| 32 | 1.397 | 1.398 | 13.47 | 20 s |
+| 64 | 1.394 | 1.396 | 13.47 | 46 s |
+| 128 | 1.391 | 1.393 | 13.46 | 3 minutes |
 | Linear theory | 1.393 | 1.393 | 13.54 | |
-
-With 128 cubes the finest box must end close behind the gauges, and what it sends back
-lowers the height to 1.369 and the power to 12.74.
 
 ### Pouring and a washing machine
 
@@ -488,7 +499,7 @@ cargo run --release --features parallel,cuda --example voxel_flow_pour -- 2 cuda
 
 ![Water pours from a jug into a glass](voxel-flow-pour.png)
 
-- With cubes of 2 mm, 324.5 of 326.1 ml end up in the glass. The run has 581,000 cubes and
+- With cubes of 2 mm, 324.9 of 326.1 ml end up in the glass. The run has 581,000 cubes and
   took 335 s.
 - With cubes of 4 mm the walls are one cube thick, and the jug leaks.
 - Without surface tension the water neither clings to the lip nor holds its drops together.
@@ -504,11 +515,11 @@ cargo run --release --features parallel,cuda --example voxel_flow_washer -- 4 45
 
 | Cubes | Mean torque in Nm, turns 2 to 4 | Mean power in W | Change of the volume |
 | ---: | ---: | ---: | ---: |
-| 6 mm | 2.09 | 9.8 | below 1e-12 |
-| 4 mm | 1.99 | 9.4 | below 1e-12 |
+| 6 mm | 2.12 | 10.0 | below 1e-12 |
+| 4 mm | 2.01 | 9.5 | below 1e-12 |
 
-Air that the splashes push out of the way is fast and keeps the steps at 0.1 to
-0.2 ms.
+Air that the splashes push out of the way is fast and keeps the steps short. At 6 mm the
+four turns take 18,000 steps.
 
 ### Bodies that the water moves
 
@@ -544,9 +555,9 @@ cargo run --release --features parallel,cuda --example voxel_flow_heave -- 32 0.
 
 | Cubes per diameter | 1 | 2 | 3 | 4 | 5 | 6 | Time of turn 6 | Time on the GPU |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 | -0.908 | 0.632 | -0.499 | 0.338 | -0.275 | 0.170 | 3.001 | 4 s |
-| 32 | -0.885 | 0.662 | -0.495 | 0.379 | -0.279 | 0.214 | 2.991 | 9 s |
-| 64 | -0.876 | 0.654 | -0.478 | 0.368 | -0.262 | 0.205 | 2.999 | 40 s |
+| 16 | -0.907 | 0.631 | -0.499 | 0.338 | -0.275 | 0.171 | 3.001 | 4 s |
+| 32 | -0.872 | 0.639 | -0.470 | 0.350 | -0.251 | 0.188 | 2.995 | 9 s |
+| 64 | -0.866 | 0.640 | -0.464 | 0.351 | -0.246 | 0.189 | 2.996 | 40 s |
 | Linear theory | -0.867 | 0.635 | -0.465 | 0.346 | -0.257 | 0.191 | 2.988 | |
 
 Times are in periods of 0.76 s, the measured one. The theory is for deep water and small
@@ -554,8 +565,11 @@ motions. It uses the mass and the damping of the water around a half sphere at e
 frequency, which agree with the two values in the paper. The measured curves were not at
 hand.
 
-With a drop of half a diameter the first turns come later, at 0.554 and 1.076 periods, with
--0.853 and 0.675 of the drop at 32 cubes.
+Steps of half and a quarter of the usual length change these heights by less than 0.002 at 64
+cubes. Add the part after the drop to try this, as in `64 0.1 0.25 cuda`.
+
+With a drop of half a diameter the first turns come later, at 0.554 and 1.074 periods, with
+-0.842 and 0.668 of the drop at 32 cubes.
 
 The [buoy](../../examples/voxel_flow_buoy.rs) is the same sphere in waves of 2% of their
 length in height, where it can only heave. Zones on all four sides keep up the waves. Heave
@@ -567,13 +581,13 @@ cargo run --release --features parallel,cuda --example voxel_flow_buoy -- 32 1.5
 
 | Length of the waves in m | Period in s | Heave | Linear theory | Time on the GPU |
 | ---: | ---: | ---: | ---: | ---: |
-| 0.9 | 0.759 | 1.76 | 1.86 | 64 s |
-| 1.2 | 0.876 | 1.48 | 1.45 | 83 s |
-| 1.5 | 0.980 | 1.20 | 1.21 | 117 s |
+| 0.9 | 0.759 | 1.75 | 1.86 | 64 s |
+| 1.2 | 0.876 | 1.45 | 1.45 | 83 s |
+| 1.5 | 0.980 | 1.19 | 1.21 | 117 s |
 | 2.0 | 1.135 | 1.09 | 1.09 | 172 s |
 
 The shortest waves meet the sphere at its own period, where small losses count most. With 16
-cubes the heave in waves of 1.5 m is 1.19.
+cubes the heave in waves of 1.5 m is 1.20.
 
 ## Limits
 
