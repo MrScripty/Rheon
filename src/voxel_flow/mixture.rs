@@ -438,19 +438,18 @@ impl VoxelFlow {
             };
             let outer = &water.boxes[f.patch.parent];
             for j in &f.joints {
-                let sum = |v: &dyn Fn(usize) -> f64| -> f64 {
-                    (0..4).map(|k| j.share[k] * v(j.cells[k])).sum()
-                };
-                let inside = sum(&|q| density(w.f[q], water.air));
-                let change = density(outer.f[j.outer], water.air) - inside;
-                let weight = if change == 0. {
+                let density = |f: f64| density(f, water.air);
+                let outside = density(outer.f[j.outer]);
+                let changes = j.seen(|q| density(w.f[q])).map(|v| outside - v);
+                let weight = if changes == [0.; 4] {
                     0.
                 } else {
                     w.joint_weight(f, outer, parent, &water.set, j)
                 };
-                let pressure = parent.p[j.outer] - sum(&|q| f.p[q]);
-                let pull = j.inward * (pressure + change * weight) / 1.5;
-                for q in j.faces {
+                let inside = j.seen(|q| f.p[q]);
+                for (k, q) in j.faces.into_iter().enumerate() {
+                    let pressure = parent.p[j.outer] - inside[k];
+                    let pull = j.inward * (pressure + changes[k] * weight) / 1.5;
                     f.u[j.axis][q] += scale * f.give[j.axis][q] * pull;
                 }
             }

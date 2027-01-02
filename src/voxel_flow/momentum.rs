@@ -17,9 +17,18 @@ fn face_rows(s: Shape, d: usize, k: usize, mut f: impl FnMut(usize, usize, usize
 }
 
 impl Joint {
-    fn mean(&self, v: &[f64]) -> f64 {
-        (0..4).map(|k| self.share[k] * v[self.cells[k]]).sum()
+    /// What each of the four faces sees of the values in the cells behind them.
+    /// Their mean is exact to a higher order than each value, but the cells can
+    /// not even out their differences when a body leaves only thin parts of
+    /// them. The flow through all four faces only depends on the mean.
+    pub(super) fn seen(&self, v: impl Fn(usize) -> f64) -> [f64; 4] {
+        seen(&self.share, self.apart, self.cells.map(v))
     }
+}
+
+pub(super) fn seen(share: &[f64; 4], apart: f64, v: [f64; 4]) -> [f64; 4] {
+    let mean: f64 = (0..4).map(|k| share[k] * v[k]).sum();
+    v.map(|v| mean + apart * (v - mean))
 }
 
 impl Fields {
@@ -147,8 +156,8 @@ impl Fields {
     pub(super) fn push_joints(&mut self, phi: &[f64], outer: &[f64]) {
         let r = 1. / (1.5 * self.patch.h);
         for j in &self.joints {
-            let change = r * j.inward * (outer[j.outer] - j.mean(phi));
-            for q in j.faces {
+            for (q, own) in j.faces.into_iter().zip(j.seen(|q| phi[q])) {
+                let change = r * j.inward * (outer[j.outer] - own);
                 self.u[j.axis][q] += change * self.give[j.axis][q];
             }
         }
@@ -282,8 +291,8 @@ impl Fields {
         let (s, h) = (self.patch.shape, self.patch.h);
         for j in &self.joints {
             let t = s.stride[j.axis];
-            let right = j.inward * (parent.p[j.outer] - j.mean(&self.p)) / 1.5;
-            for q in j.faces {
+            for (q, own) in j.faces.into_iter().zip(j.seen(|q| self.p[q])) {
+                let right = j.inward * (parent.p[j.outer] - own) / 1.5;
                 let wrong = self.p[q - t] - self.p[q];
                 self.next[j.axis][q] += dt / h * self.give[j.axis][q] * (right - wrong);
             }

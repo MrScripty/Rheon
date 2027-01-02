@@ -231,33 +231,6 @@ struct RestrictCover {
     }
 };
 
-// Four faces towards the parent share one pressure difference. A cell with
-// hardly any other opening would force its flow on the other three, so its
-// face moves with the body.
-struct CloseJoints {
-    Level a;
-    __device__ void operator()(int i) const {
-        const Joint& j = a.joint[i];
-        const int d = j.axis;
-        for (int k = 0; k < 4; ++k) {
-            const int q = j.faces[k], cell = j.cells[k];
-            const double open = a.open[d][q], base = a.base_open[d][q];
-            if (open == 0 || open == base) continue;
-            const int c[3] = {cell % a.s.m[0] - pad, cell / a.s.m[0] % a.s.m[1] - pad,
-                              cell / a.s.stride[2] - pad};
-            double others = 0;
-            for (int e = 0; e < 3; ++e) {
-                if (!(a.end[e][0] && c[e] == 0)) others += a.open[e][cell];
-                if (!(a.end[e][1] && c[e] == a.s.n[e] - 1))
-                    others += a.open[e][cell + a.s.stride[e]];
-            }
-            if (others < open) {
-                a.open[d][q] = 0;
-            }
-        }
-    }
-};
-
 struct MirrorOpen {
     Level a;
     __device__ void operator()(int i) const {

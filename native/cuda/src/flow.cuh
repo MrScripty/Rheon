@@ -65,7 +65,7 @@ struct Box {
 // Side of a parent cell with the four cells behind it.
 struct Joint {
     int outer, axis, cells[4], faces[4];
-    double inward, ease, share[4];
+    double inward, ease, apart, share[4];
 };
 
 struct Wall {
@@ -157,10 +157,18 @@ __device__ double third(double flow, double l2, double l1, double r1, double r2)
     return flow > 0 ? up : down;
 }
 __device__ double both(double a, double b) { return a * b > 0 ? 0.5 * (a + b) : 0.0; }
-__device__ double joined(const Joint& j, const double* v) {
-    double sum = 0;
-    for (int k = 0; k < 4; ++k) sum += j.share[k] * v[j.cells[k]];
-    return sum;
+// What each of the four faces sees of the values behind them. The flow through
+// all of them only depends on the mean.
+struct Seen {
+    double v[4];
+    __device__ Seen(const Joint& j, const double (&own)[4]) {
+        double mean = 0;
+        for (int k = 0; k < 4; ++k) mean += j.share[k] * own[k];
+        for (int k = 0; k < 4; ++k) v[k] = mean + j.apart * (own[k] - mean);
+    }
+};
+__device__ Seen seen(const Joint& j, const double* v) {
+    return Seen(j, {v[j.cells[0]], v[j.cells[1]], v[j.cells[2]], v[j.cells[3]]});
 }
 
 struct Viscosity {
@@ -337,8 +345,10 @@ struct JoinPressure {
     __device__ void operator()(int i) const {
         const Joint& j = a.joint[i];
         const int t = a.s.stride[j.axis];
-        const double right = j.inward * (outer.p[j.outer] - joined(j, a.p)) / 1.5;
-        for (int q : j.faces) {
+        const Seen inside = seen(j, a.p);
+        for (int k = 0; k < 4; ++k) {
+            const int q = j.faces[k];
+            const double right = j.inward * (outer.p[j.outer] - inside.v[k]) / 1.5;
             const double wrong = a.p[q - t] - a.p[q];
             a.next[j.axis][q] += dt / a.h * a.give[j.axis][q] * (right - wrong);
         }
@@ -504,9 +514,12 @@ struct PushJoints {
     Level a, outer;
     __device__ void operator()(int i) const {
         const Joint& j = a.joint[i];
-        const double change =
-            j.inward * (outer.phi[j.outer] - joined(j, a.phi)) / (1.5 * a.h);
-        for (int q : j.faces) a.u[j.axis][q] += change * a.give[j.axis][q];
+        const Seen inside = seen(j, a.phi);
+        for (int k = 0; k < 4; ++k) {
+            const int q = j.faces[k];
+            const double change = j.inward * (outer.phi[j.outer] - inside.v[k]) / (1.5 * a.h);
+            a.u[j.axis][q] += change * a.give[j.axis][q];
+        }
     }
 };
 
@@ -651,9 +664,12 @@ struct ApplyJoints {
     int first;
     __device__ void operator()(int i) const {
         const Joint& j = a.joint[first + i];
-        const double flow = j.ease * a.h / 1.5 * (outer.d[j.outer] - joined(j, a.d));
-        outer.q[j.outer] += flow;
-        for (int k = 0; k < 4; ++k) a.q[j.cells[k]] -= j.share[k] * flow;
+        const Seen inside = seen(j, a.d);
+        for (int k = 0; k < 4; ++k) {
+            const double flow = j.ease * a.h / 1.5 * j.share[k] * (outer.d[j.outer] - inside.v[k]);
+            outer.q[j.outer] += flow;
+            a.q[j.cells[k]] -= flow;
+        }
     }
 };
 struct Correct {
@@ -915,7 +931,6 @@ struct Owner {
                         each(CoverFaces{a, movers[b], int(b) + 1, d, r}, r.count());
                 }
                 restrict_cover(l, wide, false);
-                each(CloseJoints{a}, a.joints);
                 each(MirrorOpen{a}, a.mirrors);
                 carry(l);
                 for (int d = 0; d < 3; ++d) {

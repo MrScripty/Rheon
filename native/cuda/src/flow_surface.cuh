@@ -507,6 +507,8 @@ struct Rejoin {
         }
         j.ease = sum;
         for (double& v : j.share) v = sum > 0 ? v / sum : 0.25;
+        const double *u = a.open[(j.axis + 1) % 3], *v = a.open[(j.axis + 2) % 3];
+        j.apart = 1 - fmin(fmin(u[j.cells[1]], u[j.cells[3]]), fmin(v[j.cells[2]], v[j.cells[3]]));
     }
 };
 
@@ -527,11 +529,13 @@ struct PushWaterJoints {
     double dt;
     __device__ void operator()(int i) const {
         const Joint& j = a.joint[i];
-        double inside = 0;
-        for (int k = 0; k < 4; ++k) inside += j.share[k] * density(a, a.f[j.cells[k]]);
-        const double change = density(outer, outer.f[j.outer]) - inside;
+        double own[4];
+        for (int k = 0; k < 4; ++k) own[k] = density(a, a.f[j.cells[k]]);
+        const Seen heavy(j, own);
+        const double outside = density(outer, outer.f[j.outer]);
         double weight = 0;
-        if (change != 0) {
+        if (heavy.v[0] != outside || heavy.v[1] != outside || heavy.v[2] != outside ||
+            heavy.v[3] != outside) {
             double sum = 0, count = 0, z;
             for (int q : j.cells)
                 if (foot(a, q, z)) {
@@ -549,9 +553,13 @@ struct PushWaterJoints {
                               : outer.base + (layer + 0.5) * outer.h;
             weight = -a.gravity * height;
         }
-        const double pressure = outer.p[j.outer] - joined(j, a.p);
-        const double pull = j.inward * (pressure + change * weight) / 1.5;
-        for (int q : j.faces) a.u[j.axis][q] += dt / a.h * a.give[j.axis][q] * pull;
+        const Seen inside = seen(j, a.p);
+        for (int k = 0; k < 4; ++k) {
+            const int q = j.faces[k];
+            const double pressure = outer.p[j.outer] - inside.v[k];
+            const double pull = j.inward * (pressure + (outside - heavy.v[k]) * weight) / 1.5;
+            a.u[j.axis][q] += dt / a.h * a.give[j.axis][q] * pull;
+        }
     }
 };
 

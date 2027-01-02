@@ -212,6 +212,53 @@ fn nearly_closed_cells_at_the_end_of_a_box_stay_calm() {
     }
 }
 
+#[test]
+fn thin_slices_at_the_end_of_a_box_solve_fast() {
+    // The top of the block lies just below that of the small cubes, which
+    // leaves slices of 1% of them over it.
+    let mut grid = super::surface_tests::tank([3.; 3], 0.125);
+    grid.refine(0, [[-0.75, 0.75], [-0.75, 0.75], [-1., 0.5]])
+        .unwrap();
+    let h = 0.0625;
+    let top = 0.5 - 0.01 * h;
+    let points = [0, 1, 2, 3, 4, 5, 6, 7].map(|k| {
+        let at = |bit: usize, low: f64, high: f64| if k >> bit & 1 == 0 { low } else { high };
+        [at(0, -0.42, 0.42), at(1, -0.43, 0.43), at(2, -0.5, top)]
+    });
+    let faces = [
+        [0, 2, 1],
+        [1, 2, 3],
+        [4, 5, 6],
+        [5, 7, 6],
+        [0, 1, 4],
+        [1, 5, 4],
+        [2, 6, 3],
+        [3, 6, 7],
+        [0, 4, 2],
+        [2, 4, 6],
+        [1, 3, 5],
+        [3, 7, 5],
+    ];
+    let block = CollisionMesh::new(
+        points.to_vec(),
+        faces.to_vec(),
+        crate::MeshPolicy::TwoSidedSurface,
+    )
+    .unwrap();
+    let set = super::tests::laminar(100.);
+    let mut flow = VoxelFlow::with_moving(&grid, &[], &[&block], set, MEMORY).unwrap();
+    let along = FlowMotion {
+        velocity_m_s: [1., 0., 0.],
+        ..FlowMotion::default()
+    };
+    for k in 0..5 {
+        flow.set_motion(0, along).unwrap();
+        let step = flow.step(1e-3).unwrap();
+        let most = *step.iterations.iter().max().unwrap();
+        assert!(most <= 8, "{k}: {most}");
+    }
+}
+
 /// Open box with walls of 2.4 cubes of a 16th. Its middle is the origin.
 fn cup() -> CollisionMesh {
     const WALL: f64 = 0.15;
