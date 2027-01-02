@@ -29,6 +29,16 @@ pub(super) struct Water {
     excess: f64,
 }
 
+/// Length of a step, and time by which the water moves in it. The water goes
+/// from `behind` the present time to half a step after it, but never further
+/// than the limit of a step. If this leaves it behind, short steps follow until
+/// it has caught up.
+pub(super) fn split(longest: f64, limit: f64, behind: f64) -> [f64; 2] {
+    let catching = (2. * (limit - behind)).max(0.5 * limit);
+    let dt = longest.min(limit).min(catching);
+    [dt, (behind + 0.5 * dt).min(limit)]
+}
+
 /// Cells with less water count as air for the length of a step.
 const DRY: f64 = 0.01;
 
@@ -465,14 +475,11 @@ impl VoxelFlow {
         if let Some(moving) = &self.moving {
             limit = limit.min(moving.longest(&self.levels));
         }
-        // The way of the water must stay within the limit too.
-        let dt = longest
-            .min(limit)
-            .min((2. * limit - self.last).max(0.5 * limit));
+        let [dt, moved] = split(longest, limit, self.behind);
         if dt.is_nan() || dt <= 0. {
             return Err(FlowError::Unstable);
         }
-        let moved = 0.5 * (self.last + dt);
+        self.behind += dt - moved;
         if let Some(sea) = &self.sea {
             for (f, w) in self.levels.iter().zip(&mut water.boxes) {
                 sea.raise(f, w, self.time + 0.5 * dt);

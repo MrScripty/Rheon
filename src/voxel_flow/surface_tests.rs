@@ -205,3 +205,18 @@ fn steps_that_swing_with_a_wave_leave_its_height() {
     );
     assert!((a / b - 1.).abs() < 1e-3, "{a} {b}");
 }
+
+#[test]
+fn water_never_moves_further_than_a_step_may() {
+    // The limit falls at once to a tenth. Then the water has to catch up.
+    let mut behind = 0.;
+    for k in 0..60 {
+        let limit = if k < 10 { 1. } else { 0.1 };
+        let [dt, moved] = super::mixture::split(f64::MAX, limit, behind);
+        assert!(dt > 0. && dt <= limit && moved > 0. && moved <= limit);
+        behind += dt - moved;
+        if (1..10).contains(&k) || k > 40 {
+            assert!((behind - 0.5 * limit).abs() < 1e-12, "{k}: {behind}");
+        }
+    }
+}

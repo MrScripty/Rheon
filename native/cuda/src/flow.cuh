@@ -1314,13 +1314,11 @@ struct Owner {
             each(MixViscosity{a, nu}, int(a.s.values()));
         }
         const double fastest = over<Largest>([](const Level& a) { return WaterRate{a}; });
-        // The water moves from half a step before the present time to half a
-        // step after it. Both this and the step must stay within the limit.
-        const double limit = 0.5 * set[3] / fastest;
-        const double dt =
-            std::min({set[5], limit, std::max(2.0 * limit - set[7], 0.5 * limit)});
+        // The same as `split` on the host.
+        const double limit = std::min(0.5 * set[3] / fastest, set[8]), behind = set[7];
+        const double dt = std::min({set[5], limit, std::max(2.0 * (limit - behind), 0.5 * limit)});
         report[0] = dt;
-        moved = 0.5 * (set[7] + dt);
+        report[6] = moved = std::min(behind + 0.5 * dt, limit);
         if (code || !(dt > 0)) return code ? code : -1;
         if (waves && sea.count)
             for (Level& a : levels) each(Raise{a, sea, set[6] + 0.5 * dt}, a.edges);
@@ -1436,7 +1434,7 @@ struct Owner {
         }
         const double fastest = over<Largest>([](const Level& a) { return Rate{a}; });
         const double dt = std::min(set[5], set[3] / fastest);
-        report[0] = dt;
+        report[0] = report[6] = dt;
         return code || dt > 0 ? code : -1;
     }
     int finish(const double* set, double* report) {

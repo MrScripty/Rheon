@@ -204,8 +204,10 @@ pub struct FlowParameters {
     pub longest: f64,
     /// Time before the step, for the waves of a [FlowSea].
     pub time: f64,
-    /// Length of the step before, or zero.
-    pub last: f64,
+    /// Time by which the water is behind the speeds.
+    pub behind: f64,
+    /// Longest step that the moving bodies allow.
+    pub limit: f64,
 }
 
 /// A wave in the frame of the tank.
@@ -236,7 +238,7 @@ pub struct FlowSea {
 }
 
 impl FlowParameters {
-    fn settings(&self) -> [f64; 8] {
+    fn settings(&self) -> [f64; 9] {
         [
             self.speed,
             self.viscosity,
@@ -245,7 +247,8 @@ impl FlowParameters {
             self.tolerance,
             self.longest,
             self.time,
-            self.last,
+            self.behind,
+            self.limit,
         ]
     }
 }
@@ -258,6 +261,8 @@ pub struct FlowReport {
     pub rest: f64,
     /// Rest of the last pressure, in parts of its tolerance.
     pub missed: f64,
+    /// Time by which the water moved, if no bodies move.
+    pub moved: f64,
 }
 
 unsafe extern "C" {
@@ -726,10 +731,11 @@ impl FlowDevice {
     }
 
     /// Find the length of the next step of a flow with moving bodies. With
-    /// water the loads then hold the friction of this step.
-    pub fn start(&mut self, p: FlowParameters) -> Result<f64, Error> {
-        let mut out = [0.; 6];
-        // SAFETY: The settings have seven values, the report six, and the
+    /// water the loads then hold the friction of this step. The second value
+    /// is the time by which water and bodies move.
+    pub fn start(&mut self, p: FlowParameters) -> Result<[f64; 2], Error> {
+        let mut out = [0.; 7];
+        // SAFETY: The settings have nine values, the report seven, and the
         // loads twelve per body.
         status("flow step", unsafe {
             rheon_flow_start(
@@ -742,7 +748,7 @@ impl FlowDevice {
                     .as_mut_ptr(),
             )
         })?;
-        Ok(out[0])
+        Ok([out[0], out[6]])
     }
 
     /// Advance all boxes. Fills the forces and pressures at the walls. The
@@ -759,7 +765,7 @@ impl FlowDevice {
         }
         let bodies: Vec<i32> = free.iter().map(|f| f.body as i32).collect();
         let mut values: Vec<_> = free.iter().map(|f| f.motion).collect();
-        let mut out = [0.; 6];
+        let mut out = [0.; 7];
         out[0] = p.longest;
         // SAFETY: Forces, pressures and loads have room for the lists of all
         // boxes and for all bodies. Each free body has 45 values.
@@ -787,6 +793,7 @@ impl FlowDevice {
             iterations: [out[1], out[2], out[3]].map(|n| n as usize),
             rest: out[4],
             missed: out[5],
+            moved: out[6],
         };
         (report, status("flow step", code))
     }

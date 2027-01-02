@@ -248,8 +248,8 @@ pub struct VoxelFlow {
     /// Order of the sweeps of the water.
     odd: bool,
     time: f64,
-    /// Length of the last step, or zero before the first one.
-    last: f64,
+    /// Time by which water and the bodies in it are behind the speeds.
+    behind: f64,
     #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
     device: Option<cuda::Device>,
     /// Whether the GPU holds newer fields.
@@ -329,7 +329,7 @@ impl VoxelFlow {
             bodies,
             levels,
             time: 0.,
-            last: 0.,
+            behind: 0.,
             #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
             device: None,
             stale: false,
@@ -374,7 +374,7 @@ impl VoxelFlow {
             return Err(FlowError::InvalidSettings);
         }
         mover.ok_or(FlowError::InvalidSettings)?.pose = pose;
-        self.last = 0.;
+        self.behind = 0.;
         self.move_bodies(0., 1.);
         self.poisson.refresh(&self.levels);
         self.load_water();
@@ -427,13 +427,7 @@ impl VoxelFlow {
     pub fn pose(&self, body: usize) -> Option<FlowPose> {
         let id = body.checked_sub(self.fixed_count())?;
         let mover = self.moving.as_ref()?.movers.get(id)?;
-        // With water the places are half a step behind the speeds.
-        let behind = if self.water.is_some() {
-            0.5 * self.last
-        } else {
-            0.
-        };
-        Some(mover.pose_after(behind))
+        Some(mover.pose_after(self.behind))
     }
 
     fn fixed_count(&self) -> usize {
@@ -548,22 +542,20 @@ impl VoxelFlow {
         self.stale = true;
         let whole = longest;
         let mut longest = longest;
-        let last = self.last;
+        let (mut limit, mut way) = (f64::INFINITY, None);
         let mut free = Vec::new();
         if let Some(moving) = &mut self.moving {
-            let most = longest.min(moving.longest(&self.levels));
-            let started = device.start(&self.settings, [most, self.time, last]);
-            longest = started.map_err(|e| match e {
+            limit = moving.longest(&self.levels);
+            let times = [longest.min(limit), self.time, self.behind, limit];
+            let started = device.start(&self.settings, times);
+            let moved;
+            [longest, moved] = started.map_err(|e| match e {
                 rheon_cuda::Error::Breakdown => FlowError::Unstable,
                 e => FlowError::Cuda(e.to_string()),
             })?;
             let before = moving.poses().to_vec();
             let part = longest / whole;
-            let moved = if self.water.is_some() {
-                0.5 * (last + longest)
-            } else {
-                longest
-            };
+            way = Some(moved);
             let placed = device.place(moving, &self.levels, moved, part);
             placed.map_err(|e| FlowError::Cuda(e.to_string()))?;
             if let Some(set) = &self.settings.surface {
@@ -573,7 +565,7 @@ impl VoxelFlow {
         }
         let (report, friction) = device.step(
             &self.settings,
-            [longest, self.time, last],
+            [longest, self.time, self.behind, limit],
             &mut self.levels,
             &self.bodies,
             &mut free,
@@ -590,6 +582,7 @@ impl VoxelFlow {
             rheon_cuda::Error::Breakdown => FlowError::Unstable,
             e => FlowError::Cuda(e.to_string()),
         })?;
+        self.behind += report.dt - way.unwrap_or(report.moved);
         Ok(Some((report.dt, report.iterations, report.rest, friction)))
     }
 
@@ -652,7 +645,6 @@ impl VoxelFlow {
             return Err(FlowError::Unstable);
         }
         self.time += dt;
-        self.last = dt;
         Ok(FlowStep {
             time_s: self.time,
             dt_s: dt,
