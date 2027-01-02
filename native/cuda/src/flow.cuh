@@ -130,9 +130,9 @@ struct Level {
     double origin[3];
     double *base_open[3], *base_light[3], *carry[3], *mean;
     int mirrors, unders, *mirror, *under;
-    // The same with water: room without the bodies, fractions at the start of
-    // a step, and where closed cells take their water from.
-    double *volume, *first;
+    // The same with water: room without the bodies, and where closed cells take
+    // their water from.
+    double* volume;
     unsigned char* source;
     // Number of the moving body whose speed each side has, from one on, and
     // the boxes inside of this one.
@@ -728,6 +728,9 @@ struct Owner {
     size_t partials = 0;
     int code = 0;
     bool odd = false, closed = false, waves = false;
+    // Time over which the bodies still have to move, and water that their motion
+    // has made and that is still to go.
+    double moved = 0, excess = 0;
     Sea sea{};
     std::vector<Mover> movers;
     // For each box: the changed part, then the part and the friction of the
@@ -865,8 +868,40 @@ struct Owner {
         for (Stage& k : chain) each(Invert{k}, k.s.cells());
     }
 
+    // Water next to the bodies, less what the sweeps of a time gave to it.
+    double held_water(double time) {
+        return over<Total>([&](const Level& a) {
+            HeldWater f;
+            f.a = a;
+            f.r = inside(a, places[&a - levels.data()].dirty, 0);
+            f.scale = time / a.h;
+            return f;
+        });
+    }
+    // Remove the water that the motion of bodies has made, as the host does.
+    void even_out() {
+        excess += held_water(0);
+        const double loose = over<Total>([&](const Level& a) {
+            LooseWater f;
+            f.a = a;
+            f.r = inside(a, places[&a - levels.data()].dirty, 0);
+            return f;
+        });
+        if (!(loose > 0)) return;
+        const double part = std::min(std::max(excess / loose, -0.5), 0.5);
+        for (Level& a : levels) {
+            const Range r = inside(a, places[&a - levels.data()].dirty, 0);
+            each(EvenOut{a, r, part}, r.count());
+        }
+        excess -= part * loose;
+    }
+
     // Put the moving bodies into the boxes.
     void place() {
+        // Only the motion of a step may make water.
+        const double time = moved;
+        moved = 0;
+        if (time > 0) excess -= held_water(time);
         for (size_t l = levels.size(); l-- > 0;) {
             Level& a = levels[l];
             const Place& at = places[l];
@@ -898,6 +933,7 @@ struct Owner {
             each(Rejoin{levels[l]}, levels[l].joints);
         }
         if (levels[0].surface) {
+            if (time > 0) even_out();
             exchange_water();
             load_water();
         } else {
@@ -1057,6 +1093,7 @@ struct Owner {
         Level& a = levels[l];
         Place& at = places[l];
         const Range r = inside(a, at.dirty, 1);
+        if (at.known) each(PackWater{a, r}, r.count());
         each(TakeVolume{a, r}, r.count());
         for (size_t b = 0; b < movers.size(); ++b) {
             const Range part = inside(a, at.parts[b], 0);
@@ -1068,6 +1105,10 @@ struct Owner {
             if (f.parent != int(l)) continue;
             const Range under = r.within(f.low, f.high);
             each(RestrictRoom{f, a, under}, under.count());
+        }
+        if (at.known) {
+            each(UnpackWater{a, r}, r.count());
+            each(Inherit{a, r}, r.count());
         }
         const int first[3] = {0, 0, 0};
         Range near = inside(a, at.dirty, 4);
@@ -1274,7 +1315,7 @@ struct Owner {
         }
         const double fastest = over<Largest>([](const Level& a) { return WaterRate{a}; });
         const double dt = std::min(set[5], 0.5 * set[3] / fastest);
-        report[0] = dt;
+        report[0] = moved = dt;
         if (code || !(dt > 0)) return code ? code : -1;
         if (waves && sea.count)
             for (Level& a : levels) each(Raise{a, sea, set[6] + 0.5 * dt}, a.edges);
@@ -1310,10 +1351,6 @@ struct Owner {
             for (Level& a : levels) {
                 std::swap(a.f, a.last);
                 each(Sweep{a, e, dt}, a.s.cells());
-                if (k == 2 && !places.empty()) {
-                    const Range r = inside(a, places[&a - levels.data()].dirty, 0);
-                    each(Settle{a, r, dt}, r.count());
-                }
             }
             exchange_water();
             for (Level& a : levels)
@@ -1672,7 +1709,6 @@ extern "C" int rheon_flow_movers(FlowOwner* owner, int count, const int* sizes,
         }
         if (a.surface) {
             a.volume = owner->make(size, volumes[l]);
-            a.first = owner->make<double>(size);
             a.source = owner->make<unsigned char>(size);
         }
         a.mean = owner->make<double>(size);

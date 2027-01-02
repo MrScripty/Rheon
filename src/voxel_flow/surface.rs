@@ -4,6 +4,7 @@ use super::{
     FlowSurface,
     fields::{Fields, Joint},
     grid::{End, PAD, Shape},
+    moving::{Region, each_row},
     plane::{PURE, Plane, normal},
 };
 use crate::parallel::{for_each_row_of, map_costly};
@@ -16,11 +17,11 @@ pub(super) struct Surface {
     pub f: Vec<f64>,
     /// The same before the last sweep.
     pub last: Vec<f64>,
-    /// The same at the start of a step.
-    first: Vec<f64>,
     /// One where water fills more than half of a cell at the start of a step.
     full: Vec<f64>,
-    /// Room for fluid in each cell, at least the mean opening of its sides.
+    /// Room for fluid in each cell. It is the open volume, since a larger one would
+    /// lose water where bodies move. Only slivers get more, which bounds the
+    /// change in a step.
     pub room: Vec<f64>,
     pub planes: Vec<Plane>,
     /// Water through each face, as [Fields::flow].
@@ -51,6 +52,11 @@ pub(super) struct Around {
 pub(super) enum Edge {
     Cell(usize),
     Value(f64),
+}
+
+/// Measure of the water and air that can trade places in a cell.
+pub(super) fn loose(f: f64) -> f64 {
+    (f * (1. - f)).max(0.)
 }
 
 /// Density of a cell in parts of that of water.
@@ -224,7 +230,7 @@ fn find_room(f: &Fields, room: &mut [f64]) {
     let s = f.patch.shape;
     each(s, room, cells(s, 0), |_, q| {
         let sides = (0..3).map(|d| f.open[d][q] + f.open[d][q + s.stride[d]]);
-        f.volume[q].max(sides.sum::<f64>() / 6.)
+        f.volume[q].max(sides.sum::<f64>() / 24.)
     });
 }
 
@@ -238,7 +244,6 @@ impl Surface {
         let mut surface = Self {
             f: zero(),
             last: zero(),
-            first: zero(),
             full: zero(),
             room,
             planes: vec![Plane::default(); s.len()],
@@ -261,24 +266,87 @@ impl Surface {
         self.hidden = hidden_cells(f.patch.shape, &self.room);
     }
 
-    /// Let partly filled cells lose the water that a moving body pushes out
-    /// of them. The sweeps treat all cells as full or empty there.
-    pub fn settle(&mut self, f: &Fields, region: [[isize; 2]; 3], dt: f64) {
-        let s = f.patch.shape;
-        let scale = dt / f.patch.h;
-        let range = std::array::from_fn(|d| region[d].map(|v| v.clamp(0, s.n[d] as isize)));
-        let (start, full, room) = (&self.first, &self.full, &self.room);
-        let now = self.f.clone();
-        each(s, &mut self.f, range, |_, q| {
-            // What the body carries into a cell leaves through the open parts.
-            let pushed = (0..3).map(|d| f.carry[d][q] - f.carry[d][q + s.stride[d]]);
-            let pushed: f64 = pushed.sum();
-            if room[q] <= 0. || pushed == 0. {
-                return now[q];
+    /// Keep the volume of the water or of the air, whichever fills less of a
+    /// cell, after bodies have moved. The other one makes up for the change of
+    /// the room, so that full and empty cells stay so. `before` holds the old
+    /// rooms.
+    pub fn keep(&mut self, f: &Fields, before: &[f64]) {
+        let (s, full, room) = (f.patch.shape, &self.full, &self.room);
+        for_each_row_of(&mut self.f, s.plane(), |k, plane| {
+            for (i, f) in plane.iter_mut().enumerate() {
+                let q = k * s.plane() + i;
+                if before[q] <= 0. || room[q] <= 0. || before[q] == room[q] {
+                    continue;
+                }
+                // Slivers may hold a little less than nothing for a while.
+                let change = (*f - full[q]) * before[q] / room[q];
+                *f = full[q] + change.clamp(-1., 1.);
             }
-            let change = scale / room[q] * pushed;
-            (now[q] + (start[q] - full[q]) * change).clamp(0., 1.)
         });
+        self.uncover(f, before);
+    }
+
+    /// Water that the last sweeps gave to a full cell because a body pushes into
+    /// it, in cells.
+    pub fn given(&self, f: &Fields, q: usize) -> f64 {
+        let sides = f.patch.shape.stride.iter().zip(&f.flow);
+        let all: f64 = sides.map(|(t, flow)| flow[q + t] - flow[q]).sum();
+        self.full[q] * all / f.patch.h
+    }
+
+    /// Take a part of the water out of the partly filled cells of a region.
+    pub fn even_out(&mut self, f: &Fields, region: Region, part: f64) {
+        each_row(f.patch.shape.m, region, &mut self.f, |_, out| {
+            for f in out {
+                *f -= part * loose(*f);
+            }
+        });
+    }
+
+    /// Give cells that a body has left the water of the open cells that they
+    /// now touch. What they held inside of a thin wall may come from its other
+    /// side.
+    fn uncover(&mut self, f: &Fields, before: &[f64]) {
+        let (s, room) = (f.patch.shape, &self.room);
+        let planes = map_costly(s.n[2], |k| {
+            let mut found = Vec::new();
+            for j in 0..s.n[1] {
+                let start = s.cell([0, j, k]);
+                for q in start..start + s.n[0] {
+                    if before[q] > 0. || room[q] <= 0. {
+                        continue;
+                    }
+                    let side = |d: usize, high: bool| {
+                        let t = s.stride[d];
+                        let (near, face) = if high { (q + t, q + t) } else { (q - t, q) };
+                        let open = if before[near] > 0. {
+                            f.open[d][face]
+                        } else {
+                            0.
+                        };
+                        (open, self.f[near])
+                    };
+                    let beside =
+                        [(0, false), (0, true), (1, false), (1, true)].map(|(d, h)| side(d, h));
+                    let open: f64 = beside.iter().map(|v| v.0).sum();
+                    let (above, below) = (side(2, true), side(2, false));
+                    let water = if open > 0. {
+                        beside.iter().map(|v| v.0 * v.1).sum::<f64>() / open
+                    } else if above.0 > 0. {
+                        f64::from(above.1 > PURE)
+                    } else if below.0 > 0. {
+                        f64::from(below.1 >= 1. - PURE)
+                    } else {
+                        continue;
+                    };
+                    found.push((q, water));
+                }
+            }
+            found
+        });
+        for (q, water) in planes.into_iter().flatten() {
+            self.f[q] = water;
+        }
     }
 
     /// Put water where a rule says so.
@@ -399,7 +467,6 @@ impl Surface {
 
     /// Note which cells are full, before the sweeps of a step.
     pub fn start(&mut self) {
-        self.first.copy_from_slice(&self.f);
         for (full, f) in self.full.iter_mut().zip(&self.f) {
             *full = f64::from(*f > 0.5);
         }
@@ -466,19 +533,25 @@ impl Surface {
         });
     }
 
-    /// Mass of the fluid of a face in parts of a cell of water.
-    fn mass(&self, f: &[f64], air: f64, q: usize, t: usize) -> f64 {
-        0.5 * (self.room[q - t] * density(f[q - t], air) + self.room[q] * density(f[q], air))
-    }
-
-    /// Move the momentum with the water and the air along one axis.
-    pub fn carry(&mut self, f: &mut Fields, e: usize, air: f64, dt: f64) {
+    /// Move the momentum with the water and the air along one axis. `light` is
+    /// [Fields::light] for the density of water. The pressure moves the same
+    /// masses, or the two would not balance next to bodies.
+    pub fn carry(&mut self, f: &mut Fields, light: &[Vec<f64>; 3], e: usize, air: f64, dt: f64) {
         let (s, t) = (f.patch.shape, f.patch.shape.stride[e]);
         let scale = dt / f.patch.h;
         let mut next = std::mem::take(&mut f.next);
         let mut carried = std::mem::take(&mut self.carried);
         for (d, next) in next.iter_mut().enumerate() {
-            let (back, u) = (s.stride[d], &f.u[d]);
+            let (back, u, light) = (s.stride[d], &f.u[d], &light[d]);
+            // Mass of the fluid of a face in parts of a cell of water.
+            let mass = |f: &[f64], q: usize| {
+                let whole = 0.5 * (density(f[q - back], air) + density(f[q], air));
+                if light[q] > 0. {
+                    whole / light[q]
+                } else {
+                    whole
+                }
+            };
             let flux = |q: usize| air * f.flow[e][q] + (1. - air) * self.wet[e][q];
             let fields = &*f;
             // Mass through the low side of the fluid of a face.
@@ -491,8 +564,7 @@ impl Surface {
             };
             let speed = |flow: f64, q: usize| {
                 let donor = if flow > 0. { q - t } else { q };
-                let mass = self.mass(&self.last, air, donor, back).max(1e-12);
-                let part = (flow.abs() * scale / mass).min(1.);
+                let part = (flow.abs() * scale / mass(&self.last, donor)).min(1.);
                 limited(part, flow, u[q - 2 * t], u[q - t], u[q], u[q + t])
             };
             let mut range = faces(s, d);
@@ -507,9 +579,9 @@ impl Surface {
                     return u[q];
                 }
                 // The mass that the sweep adds keeps the speed of the face.
-                let mass = through(q) - through(q + t);
-                let gain = carried[q] - carried[q + t] - mass * u[q];
-                u[q] + scale * gain / self.mass(&self.f, air, q, back)
+                let more = through(q) - through(q + t);
+                let gain = carried[q] - carried[q + t] - more * u[q];
+                u[q] + scale * gain / mass(&self.f, q)
             });
         }
         self.carried = carried;

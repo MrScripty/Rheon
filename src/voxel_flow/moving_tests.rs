@@ -169,7 +169,7 @@ fn a_sphere_dips_into_water_without_loss() {
         flow.step(longest).unwrap();
     }
     let lost = flow.water_m3() / before - 1.;
-    assert!(lost.abs() < 3e-4, "{lost}");
+    assert!(lost.abs() < 1e-7, "{lost}");
     // Afterwards it rests. The mean force carries the water that it displaces,
     // which has raised the level.
     flow.set_motion(0, FlowMotion::default()).unwrap();
@@ -210,4 +210,66 @@ fn nearly_closed_cells_at_the_end_of_a_box_stay_calm() {
         let most = all.fold(0f64, |m, v| m.max(v.abs()));
         assert!(most < 1.05, "{k}: {most}");
     }
+}
+
+/// Open box with walls of 2.4 cubes of a 16th. Its middle is the origin.
+fn cup() -> CollisionMesh {
+    const WALL: f64 = 0.15;
+    // Corners of four squares: outside below and above, inside above and below.
+    let rings = [
+        [0.5, -0.5],
+        [0.5, 0.5],
+        [0.5 - WALL, 0.5],
+        [0.5 - WALL, WALL - 0.5],
+    ];
+    let square = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
+    let points = rings
+        .iter()
+        .flat_map(|[r, z]| square.map(|[x, y]| [r * x, r * y, *z]));
+    let mut faces = vec![[0, 2, 1], [0, 3, 2], [12, 13, 14], [12, 14, 15]];
+    for ring in 0..3 {
+        for k in 0..4 {
+            let [a, b] = [k, (k + 1) % 4].map(|k| 4 * ring + k);
+            faces.extend([[a, b, b + 4], [a, b + 4, a + 4]]);
+        }
+    }
+    CollisionMesh::new(points.collect(), faces, crate::MeshPolicy::TwoSidedSurface).unwrap()
+}
+
+#[test]
+fn a_cup_that_swings_keeps_its_water() {
+    let h = 1. / 16.;
+    let grid = super::surface_tests::tank([2.; 3], h);
+    let settings = super::surface_tests::water(-2.);
+    let mut flow = VoxelFlow::with_moving(&grid, &[], &[&cup()], settings, MEMORY).unwrap();
+    let inside = |x: [f64; 3]| x[0].abs().max(x[1].abs()) < 0.42 && x[2] > -0.42;
+    flow.fill(|x| inside(x) && x[2] < 0.).unwrap();
+    let before = flow.water_m3();
+    let end = 2.;
+    while flow.time_s() < end {
+        let longest = (end - flow.time_s()).min(0.01);
+        // Half a radian to one side and back, while it goes up and down.
+        let phase = PI * (flow.time_s() + longest) / end;
+        let rate = 0.25 * PI * (2. * phase).sin();
+        let motion = FlowMotion {
+            velocity_m_s: [0.3 * rate, 0., 0.3 * rate],
+            spin_rad_s: [0., rate, 0.],
+        };
+        flow.set_motion(0, motion).unwrap();
+        flow.step(longest).unwrap();
+    }
+    let lost = flow.water_m3() / before - 1.;
+    assert!(lost.abs() < 1e-7, "{lost}");
+    let place = flow.pose(0).unwrap();
+    assert!(place.turn[0][2].abs() < 1e-2, "{place:?}");
+    // Nothing has come through the walls.
+    let mut out = 0.;
+    for q in 0..32usize.pow(3) {
+        let x = [q % 32, q / 32 % 32, q / 1024].map(|i| (i as f64 + 0.5) * h - 1.);
+        let (water, open) = (flow.water_at(x).unwrap(), flow.open_at(x).unwrap());
+        if !inside(x) {
+            out += water * open * h.powi(3);
+        }
+    }
+    assert!(out < 1e-3 * before, "{out} of {before}");
 }

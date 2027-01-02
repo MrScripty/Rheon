@@ -84,7 +84,7 @@ fn the_gpu_moves_water_past_a_body_like_the_host() {
         .unwrap();
     let mut settings = water(0.13);
     settings.eddy_constant = 0.5;
-    settings.tolerance = 1e-9;
+    settings.tolerance = 1e-10;
     let new = || VoxelFlow::new(&grid, &[&sphere()], settings, MEMORY).unwrap();
     same(new(), new(), 20);
 }
