@@ -11,7 +11,7 @@ mod cuda;
 mod cuda_tests;
 mod fields;
 mod floating;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod floating_tests;
 mod grid;
 mod mixture;
@@ -21,6 +21,9 @@ mod moving;
 mod moving_tests;
 mod plane;
 mod poisson;
+mod sea;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod sea_tests;
 mod shape;
 mod sides;
 mod surface;
@@ -34,6 +37,7 @@ use fields::Fields;
 pub use floating::FlowMass;
 pub use grid::{FlowBox, FlowEnd, FlowGrid};
 use poisson::Poisson;
+pub use sea::{FlowSea, FlowWave};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -239,6 +243,7 @@ pub struct VoxelFlow {
     change: Vec<Vec<f64>>,
     loads: Vec<FlowLoad>,
     water: Option<mixture::Water>,
+    sea: Option<sea::Sea>,
     moving: Option<moving::Moving>,
     /// Order of the sweeps of the water.
     odd: bool,
@@ -315,6 +320,7 @@ impl VoxelFlow {
             change: zero(),
             loads: vec![FlowLoad::default(); meshes.len() + moving.len()],
             water: None,
+            sea: None,
             moving: None,
             odd: false,
             settings,
@@ -518,7 +524,7 @@ impl VoxelFlow {
         let mut free = Vec::new();
         if let Some(moving) = &mut self.moving {
             let most = longest.min(moving.longest(&self.levels));
-            let started = device.start(&self.settings, most);
+            let started = device.start(&self.settings, most, self.time);
             longest = started.map_err(|e| match e {
                 rheon_cuda::Error::Breakdown => FlowError::Unstable,
                 e => FlowError::Cuda(e.to_string()),
@@ -534,7 +540,7 @@ impl VoxelFlow {
         }
         let (report, friction) = device.step(
             &self.settings,
-            longest,
+            [longest, self.time],
             &mut self.levels,
             &self.bodies,
             &mut free,
@@ -719,6 +725,9 @@ impl VoxelFlow {
                 moving.bodies[l].extend(&mut b[0]);
             }
             b[0].outside(self.settings.speed_m_s);
+            if let Some(sea) = &self.sea {
+                sea.enter(&mut b[0]);
+            }
         }
     }
 

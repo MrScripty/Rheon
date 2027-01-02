@@ -188,7 +188,9 @@ pub(super) fn normal(f: &[f64; 27]) -> [f64; 3] {
     if sum > 0. {
         let n = n.map(|n| n / sum);
         let most = n.iter().fold(0., |m: f64, n| m.max(n.abs()));
-        if best.1 > most {
+        // Both are equally good at the upright edges of a tank. Rounding must
+        // not decide then.
+        if best.1 > most + 1e-6 {
             return n;
         }
     }

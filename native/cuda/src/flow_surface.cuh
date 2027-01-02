@@ -118,7 +118,8 @@ __device__ void normal(const double* f, double* n) {
     const double sum = fabs(own[0]) + fabs(own[1]) + fabs(own[2]);
     if (sum > 0) {
         for (double& v : own) v /= sum;
-        if (fmax(fabs(own[0]), fmax(fabs(own[1]), fabs(own[2]))) < most)
+        // Rounding must not decide between equally good ones.
+        if (fmax(fabs(own[0]), fmax(fabs(own[1]), fabs(own[2]))) + 1e-6 < most)
             for (int e = 0; e < 3; ++e) n[e] = own[e];
     }
 }

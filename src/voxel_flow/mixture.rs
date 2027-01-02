@@ -61,7 +61,7 @@ impl Water {
     }
 
     /// Fractions and planes of all boxes.
-    fn exchange(&mut self, levels: &[Fields]) {
+    pub fn exchange(&mut self, levels: &[Fields]) {
         for l in (1..levels.len()).rev() {
             let (a, b) = self.boxes.split_at_mut(l);
             let parent = levels[l].patch.parent;
@@ -393,6 +393,11 @@ impl VoxelFlow {
         if dt.is_nan() || dt <= 0. {
             return Err(FlowError::Unstable);
         }
+        if let Some(sea) = &self.sea {
+            for (f, w) in self.levels.iter().zip(&mut water.boxes) {
+                sea.raise(f, w, self.time + 0.5 * dt);
+            }
+        }
         let mut friction = Vec::new();
         let mut drag = vec![FlowLoad::default(); self.loads.len()];
         for (l, (f, body)) in self.levels.iter_mut().zip(&self.bodies).enumerate() {
@@ -414,9 +419,12 @@ impl VoxelFlow {
             moving.drag = drag;
         }
         self.exchange_speeds();
-        // Another order in every other step removes the preference of an axis.
+        // The water moves up and down first. A stream then carries what it gained
+        // by that, as it will carry the push of gravity that follows from it.
+        // Another order would let waves grow or fade in a stream. To alternate
+        // between X and Y removes the preference of one of them.
         self.odd = !self.odd;
-        let order = if self.odd { [0, 1, 2] } else { [2, 1, 0] };
+        let order = if self.odd { [2, 0, 1] } else { [2, 1, 0] };
         for e in order {
             for (f, w) in self.levels.iter().zip(&mut water.boxes) {
                 w.flow(f, e, dt);
@@ -449,6 +457,12 @@ impl VoxelFlow {
         self.move_bodies(dt, dt / longest);
         let mut coupled = self.launch(&poses.unwrap_or_default(), dt, dt / longest)?;
         self.load_water();
+        if let (Some(sea), Some(water)) = (&mut self.sea, &self.water) {
+            sea.now = self.time + dt;
+            for (f, w) in self.levels.iter_mut().zip(&water.boxes) {
+                sea.ease(f, &w.f, dt);
+            }
+        }
         self.push_water(dt);
         self.exchange();
         let iterations = self.project(set.tolerance, &coupled)?;

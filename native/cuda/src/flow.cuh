@@ -114,6 +114,7 @@ struct Level {
     // Water and air, only with a surface. Densities are in parts of that of
     // water, and base is the height of the lowest cells above the level.
     bool surface, end[3][2]; // ends that touch the parent
+    bool inlet;              // whether water enters here, only with waves
     double air, air_nu, gravity, base;
     double *f, *last, *full, *room, *plane, *carried;
     double *normal[3], *wet[3], *jump[3], *water_give[3], *water_light[3];
@@ -712,6 +713,8 @@ struct Largest {
 
 #include "flow_floating.cuh"
 
+#include "flow_sea.cuh"
+
 constexpr float steps[2] = {0.5695f, 1.733f};
 constexpr double stages[3][2] = {{0.0, 1.0}, {0.75, 0.25}, {1.0 / 3.0, 2.0 / 3.0}};
 constexpr int most = 200;
@@ -724,7 +727,8 @@ struct Owner {
     double* partial = nullptr;
     size_t partials = 0;
     int code = 0;
-    bool odd = false, closed = false;
+    bool odd = false, closed = false, waves = false;
+    Sea sea{};
     std::vector<Mover> movers;
     // For each box: the changed part, then the part and the friction of the
     // walls of each moving body.
@@ -1156,6 +1160,11 @@ struct Owner {
             }
             if (!places.empty()) extend(a, places[&a - levels.data()]);
             each(Outside{a}, a.copies);
+            if (waves && sea.count && a.inlet)
+                for (int d = 0; d < 3; ++d) {
+                    const Enter f{a, sea, d};
+                    each(f, f.count());
+                }
         }
     }
 
@@ -1267,6 +1276,8 @@ struct Owner {
         const double dt = std::min(set[5], 0.5 * set[3] / fastest);
         report[0] = dt;
         if (code || !(dt > 0)) return code ? code : -1;
+        if (waves && sea.count)
+            for (Level& a : levels) each(Raise{a, sea, set[6] + 0.5 * dt}, a.edges);
         for (Level& a : levels) {
             each(KeepFlow{a}, int(a.s.values()));
             each(Friction{a, nu}, a.walls);
@@ -1287,7 +1298,7 @@ struct Owner {
         exchange();
         odd = !odd;
         for (int k = 0; k < 3; ++k) {
-            const int e = odd ? k : 2 - k;
+            const int e = k == 0 ? 2 : (k == 1) == odd ? 0 : 1;
             for (Level& a : levels) {
                 const Wet f{a, e, dt};
                 each(f, f.count());
@@ -1321,6 +1332,7 @@ struct Owner {
         const double speed = set[0], dt = report[0];
         // Moving bodies have done this at their new places.
         if (movers.empty()) load_water();
+        sea.now = set[6] + dt;
         find_grips();
         for (size_t k = 0; k < free.size(); ++k) {
             double push[6];
@@ -1329,6 +1341,9 @@ struct Owner {
             free[k].slow(push, dt);
         }
         follow();
+        if (waves)
+            for (Level& a : levels)
+                for (int d = 0; d < 3; ++d) each(Ease{a, sea, d, dt}, a.s.faces(d));
         for (Level& a : levels) {
             for (int d = 0; d < 3; ++d) each(PushWater{a, d, dt}, a.s.faces(d));
             each(PushWaterJoints{a, levels[a.parent], dt}, a.joints);
@@ -1358,9 +1373,10 @@ struct Owner {
         return code;
     }
 
-    // Settings are speed, viscosity, eddy constant, Courant number, tolerance
-    // and the longest step. The report holds the step, the iterations, the
-    // largest net flow and the rest of a pressure that did not converge.
+    // Settings are speed, viscosity, eddy constant, Courant number, tolerance,
+    // the longest step and the time before it. The report holds the step, the
+    // iterations, the largest net flow and the rest of a pressure that did not
+    // converge.
     int step(const double* set, double* report) {
         if (int failed = start(set, report)) return failed;
         return finish(set, report);
@@ -1561,6 +1577,32 @@ extern "C" int rheon_flow_water(FlowOwner* owner, const double* numbers, const i
     a.around = owner->make(a.arounds, around);
     a.edge = owner->make(a.edges, edges);
     owner->closed = counts[11] != 0;
+    return flow_done(owner);
+}
+
+// Waves and zones of the tank. Integers are the number of waves and, for each
+// box, whether the water enters it at the low end of X. Numbers are depth,
+// level, stream, ends, zones and pulls by axis, then the origin of each box.
+extern "C" int rheon_flow_sea(FlowOwner* owner, const int* integers, const double* numbers,
+                              const flow::SeaPart* parts) {
+    DeviceScope scope(0);
+    if (scope.status) return scope.status;
+    flow::Sea& sea = owner->sea;
+    sea.count = integers[0];
+    sea.part = owner->make(sea.count, parts);
+    sea.depth = numbers[0];
+    sea.level = numbers[1];
+    sea.stream = numbers[2];
+    for (int k = 0; k < 4; ++k) {
+        sea.ends[k / 2][k % 2] = numbers[3 + k];
+        sea.zones[k / 2][k % 2] = numbers[7 + k];
+        sea.pulls[k / 2][k % 2] = numbers[11 + k];
+    }
+    for (size_t l = 0; l < owner->levels.size(); ++l) {
+        owner->levels[l].inlet = integers[1 + l] != 0;
+        std::copy(numbers + 15 + 3 * l, numbers + 18 + 3 * l, owner->levels[l].origin);
+    }
+    owner->waves = true;
     return flow_done(owner);
 }
 

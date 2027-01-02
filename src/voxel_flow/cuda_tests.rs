@@ -208,3 +208,40 @@ fn the_gpu_lets_bodies_float_like_the_host() {
     };
     same(run(), run(), 20);
 }
+
+#[test]
+fn the_gpu_keeps_up_a_sea_like_the_host() {
+    let mut grid = tank([4., 2., 2.], 0.125);
+    grid.refine(0, [[-0.7, 0.7]; 3]).unwrap();
+    let wave = |heading_rad, length_m| FlowWave {
+        amplitude_m: 0.05,
+        length_m,
+        heading_rad,
+        phase_rad: 0.3,
+    };
+    let sea = FlowSea {
+        waves: vec![wave(0.2, 2.), wave(-0.5, 1.3)],
+        zones_m: [[1.5, 1.], [0.5, 0.]],
+    };
+    let mut settings = water(0.);
+    settings.tolerance = 1e-10;
+    for stream in [false, true] {
+        if stream {
+            grid.ends[0] = [FlowEnd::Inlet, FlowEnd::Outlet];
+        }
+        let alone = || {
+            let mut flow = VoxelFlow::new(&grid, &[], settings, MEMORY).unwrap();
+            flow.set_sea(&sea).unwrap();
+            flow
+        };
+        same(alone(), alone(), 6);
+        let mesh = sphere();
+        let new = || {
+            let mut flow = VoxelFlow::with_moving(&grid, &[], &[&mesh], settings, MEMORY).unwrap();
+            flow.set_sea(&sea).unwrap();
+            flow.release(0, FlowMass::solid(&mesh, 500.)).unwrap();
+            flow
+        };
+        same(new(), new(), 6);
+    }
+}

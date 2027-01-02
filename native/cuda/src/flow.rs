@@ -202,10 +202,39 @@ pub struct FlowParameters {
     pub courant: f64,
     pub tolerance: f64,
     pub longest: f64,
+    /// Time before the step, for the waves of a [FlowSea].
+    pub time: f64,
+}
+
+/// A wave in the frame of the tank.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FlowSeaPart {
+    pub amplitude: f64,
+    pub along: [f64; 2],
+    pub number: f64,
+    pub rate: f64,
+    pub met: f64,
+    pub phase: f64,
+}
+
+/// Waves of a tank and the zones along its sides, by axis and end.
+#[derive(Clone, Debug)]
+pub struct FlowSea {
+    pub parts: Vec<FlowSeaPart>,
+    pub depth: f64,
+    pub level: f64,
+    pub stream: f64,
+    pub ends: [[f64; 2]; 2],
+    pub zones: [[f64; 2]; 2],
+    pub pulls: [[f64; 2]; 2],
+    /// Lowest corner of each box, and whether water enters it at the low end
+    /// of X.
+    pub boxes: Vec<([f64; 3], bool)>,
 }
 
 impl FlowParameters {
-    fn settings(&self) -> [f64; 6] {
+    fn settings(&self) -> [f64; 7] {
         [
             self.speed,
             self.viscosity,
@@ -213,6 +242,7 @@ impl FlowParameters {
             self.courant,
             self.tolerance,
             self.longest,
+            self.time,
         ]
     }
 }
@@ -277,6 +307,12 @@ unsafe extern "C" {
         settings: *const f64,
         report: *mut f64,
         drag: *mut f64,
+    ) -> i32;
+    fn rheon_flow_sea(
+        flow: *mut c_void,
+        integers: *const i32,
+        numbers: *const f64,
+        parts: *const FlowSeaPart,
     ) -> i32;
     fn rheon_flow_step(
         owner: *mut c_void,
@@ -661,11 +697,37 @@ impl FlowDevice {
         })
     }
 
+    /// Keep up waves at the sides of the tank. Call this at most once.
+    pub fn set_sea(&mut self, sea: &FlowSea) -> Result<(), Error> {
+        let count = i32::try_from(sea.parts.len()).map_err(|_| Error::InvalidInput)?;
+        check(self.water && sea.boxes.len() == self.sizes.len())?;
+        let inlets = sea.boxes.iter().map(|b| i32::from(b.1));
+        let integers: Vec<i32> = std::iter::once(count).chain(inlets).collect();
+        let sides = [sea.ends, sea.zones, sea.pulls];
+        let origins = sea.boxes.iter().flat_map(|b| b.0);
+        let numbers: Vec<f64> = [sea.depth, sea.level, sea.stream]
+            .into_iter()
+            .chain(sides.as_flattened().as_flattened().iter().copied())
+            .chain(origins)
+            .collect();
+        // SAFETY: There is one integer for each box after the count, and 15
+        // numbers come before the three of each box.
+        status("flow sea", unsafe {
+            rheon_flow_sea(
+                self.native.as_ptr(),
+                integers.as_ptr(),
+                numbers.as_ptr(),
+                sea.parts.as_ptr(),
+            )
+        })
+    }
+
     /// Find the length of the next step of a flow with moving bodies. With
     /// water the loads then hold the friction of this step.
     pub fn start(&mut self, p: FlowParameters) -> Result<f64, Error> {
         let mut out = [0.; 6];
-        // SAFETY: Both arrays have six values, and the loads twelve per body.
+        // SAFETY: The settings have seven values, the report six, and the
+        // loads twelve per body.
         status("flow step", unsafe {
             rheon_flow_start(
                 self.native.as_ptr(),
