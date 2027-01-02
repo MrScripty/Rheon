@@ -254,6 +254,9 @@ flow.fill(|[x, _, z]| x < 0.1 && z < 0.2)?;
 - More fluid may pass a nearly closed cube in a step than it holds. The mass that a sweep
   leaves at a face counts at least as what came in, so its speed stays within those around
   it. The part of water in such a cube may leave the range of 0 to 1 for a while.
+- Air that leaves a box through a small gap beside a body forms a jet. It widens in the
+  larger cube behind the gap, so the momentum and the eddies there use the mean over the
+  whole side. The speed in the gap itself would drag along the water on a deck.
 - The pressure leaves out the weight of the water below the still level. What remains of
   gravity acts where the density changes, in proportion to the height of the surface. Still
   water then stays still next to any body and across the ends of boxes, to about
@@ -608,7 +611,33 @@ amplitude of the waves in lengths of the hull. The [older
 solver](voxel-seakeeping.md) has the same case and explains the values. The phase tells how
 far the motion is ahead of the crest at the middle of the hull:
 
-@TABLE@
+| Wave / hull length | Cubes per length | Heave | Phase | Pitch | Phase |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1.0 | Measured | 0.97 | 287° | 0.75 | 141° |
+| | 64 | 1.11 | 292° | 0.80 | 140° |
+| | 128 | 1.07 | 290° | 0.85 | 146° |
+| | 256 | 1.00 | 292° | 0.86 | 144° |
+| 1.25 | Measured | 1.38 | 341° | 1.75 | 191° |
+| | 64 | 1.45 | 348° | 1.91 | 191° |
+| | 128 | 1.33 | 349° | 1.82 | 200° |
+| | 256 | 1.28 | 349° | 1.84 | 206° |
+| 1.5 | Measured | 1.05 | 355° | 1.23 | 246° |
+| | 64 | 1.05 | 358° | 1.31 | 247° |
+| | 128 | 1.04 | 355° | 1.20 | 247° |
+| | 256 | 1.02 | 355° | 1.16 | 248° |
+| 2.0 | Measured | 1.06 | 352° | 0.71 | 256° |
+| | 64 | 1.03 | 359° | 0.67 | 263° |
+| | 128 | 1.03 | 358° | 0.66 | 262° |
+| | 256 | 1.01 | 358° | 0.65 | 262° |
+
+Delft repeated the case of 1.25 and found a heave of 1.28 and a pitch of 1.77, so tests in a
+tank also scatter. At 256 cubes the heave lies within 7% of the first measurement and the
+pitch within 15%. The run at 128 cubes has 364,000 cubes and takes 2 minutes on the GPU. The
+one at 256 has 783,000 and takes 8 minutes.
+
+In waves twice as high, water comes over the bow. Nobody measured this case, so it only shows
+that the solver copes with a wet deck that passes through the end of a box. A folder after
+`cuda` gets volumes for pictures of the last period.
 
 ## Limits
 
