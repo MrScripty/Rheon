@@ -456,9 +456,12 @@ struct Carry {
             a.next[d][q] = u;
             return;
         }
-        const double mass = through(a, d, e, q) - through(a, d, e, q + t);
-        const double gain = a.carried[q] - a.carried[q + t] - mass * u;
-        a.next[d][q] = u + dt / a.h * gain / face_mass(a, a.f, d, q);
+        const double low = through(a, d, e, q), high = through(a, d, e, q + t);
+        const double gain = a.carried[q] - a.carried[q + t] - (low - high) * u;
+        // More may pass a sliver than it holds. Less mass than what came in
+        // would give speeds beyond those around the face.
+        const double came = dt / a.h * (fmax(low, 0.0) - fmin(high, 0.0));
+        a.next[d][q] = u + dt / a.h * gain / fmax(face_mass(a, a.f, d, q), came);
     }
 };
 

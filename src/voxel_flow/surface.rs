@@ -584,9 +584,12 @@ impl Surface {
                     return u[q];
                 }
                 // The mass that the sweep adds keeps the speed of the face.
-                let more = through(q) - through(q + t);
-                let gain = carried[q] - carried[q + t] - more * u[q];
-                u[q] + scale * gain / mass(&self.f, q)
+                let (low, high) = (through(q), through(q + t));
+                let gain = carried[q] - carried[q + t] - (low - high) * u[q];
+                // More may pass a sliver than it holds. Less mass than what came
+                // in would give speeds beyond those around the face.
+                let came = scale * (low.max(0.) - high.min(0.));
+                u[q] + scale * gain / mass(&self.f, q).max(came)
             });
         }
         self.carried = carried;
