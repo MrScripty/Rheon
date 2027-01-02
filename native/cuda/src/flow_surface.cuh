@@ -435,7 +435,11 @@ struct CarryFlux {
         const double next = up ? u[0] : u[-t], back = own - far, ahead = next - own;
         const double b = fabs(back), c = fabs(ahead);
         double size = rest * ((2.0 - part) * c + (1.0 + part) * b) / 6.0;
-        size = fmin(fmin(size, c), b * fmin(rest / fmax(part, 1e-12), 2.0));
+        // Next to cells that a body cuts, this limit would be too steep.
+        const double* light = a.water_light[d] + q;
+        const bool cut = light[-t] != 1.0 || light[0] != 1.0;
+        const double steep = rest / fmax(part, 1e-12);
+        size = fmin(fmin(size, c), b * (cut ? fmin(steep, 2.0) : steep));
         const double sign = 0.5 * (copysign(1.0, back) + copysign(1.0, ahead));
         a.carried[q] = flow * (own + sign * size);
     }
